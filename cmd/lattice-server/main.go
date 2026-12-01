@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/geoip"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/logstore"
 	"github.com/LatticeNet/lattice-server/internal/metricsdb"
 	"github.com/LatticeNet/lattice-server/internal/plugin"
@@ -226,6 +227,19 @@ func main() {
 			log.Printf("trace store: %s (PLAINTEXT — connection metadata includes destination hosts; set a master key to encrypt)", tracePath)
 		}
 	}
+	// Open the rebuildable fact-graph read projection (graph.db, Design 34)
+	// beside trace.db. Because every row is derived or resent by agents, it
+	// carries no secret material and needs no separate backup path.
+	var graphStore *graph.Store
+	if dataPath != "" {
+		graphPath := filepath.Join(dataDir, "graph.db")
+		graphStore, err = graph.Open(graphPath, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer graphStore.Close()
+		log.Printf("graph store: %s (WAL mode, rebuildable projection)", graphPath)
+	}
 	// Open the self-monitoring history (metrics.db) beside the state file.
 	// In-memory mode keeps no history.
 	var selfMonitor server.SelfMonitorOptions
@@ -255,6 +269,7 @@ func main() {
 		Store:         st,
 		LogStore:      logStore,
 		TraceStore:    traceStore,
+		GraphStore:    graphStore,
 		SelfMonitor:   selfMonitor,
 		WebFS:         os.DirFS(webRoot),
 		AdminUsername: os.Getenv("LATTICE_ADMIN_USERNAME"),

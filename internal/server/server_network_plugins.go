@@ -3,23 +3,21 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	ngdomain "github.com/LatticeNet/lattice-server/internal/domains/netguard"
 	wgdomain "github.com/LatticeNet/lattice-server/internal/domains/wireguard"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 )
 
 const (
-	netGuardPluginID         = "latticenet.netguard"
-	netGuardFirewallService  = "latticenet.netguard/firewall"
+	netGuardPluginID         = ngdomain.PluginID
+	netGuardFirewallService  = ngdomain.FirewallService
 	wireGuardPluginID        = wgdomain.PluginID
 	wireGuardNetworksService = wgdomain.NetworksService
 )
@@ -135,19 +133,7 @@ func (s *Server) registerNetworkPluginRPC() {
 	if s.pluginRPC == nil {
 		return
 	}
-	if err := s.pluginRPC.Register(netGuardPluginID, netGuardFirewallService, "v1", []string{
-		"overview", "upsert_group", "delete_group", "upsert_zone", "delete_zone",
-		"upsert_binding", "adopt", "plan",
-		// review and reality have existed on the REST API since the reality
-		// snapshots landed, but the plugin could not reach them: a plugin
-		// speaks only lattice.plugin.call, so an interface it does not name
-		// here is unreachable no matter what the REST surface offers. That is
-		// why the drift panel has never existed despite the backend for it
-		// being finished.
-		"review", "reality",
-		// Security groups bound to node groups (design 32 S4).
-		"node_group_bindings", "upsert_node_group_binding", "delete_node_group_binding", "plan_node_groups",
-	}, s.netGuardFirewallRPC); err != nil {
+	if err := ngdomain.Register(s.pluginRPC, serverNetGuardHost{s: s}); err != nil {
 		s.logger.Printf("netguard: register %s failed: %v", netGuardFirewallService, err)
 	}
 	if err := wgdomain.Register(s.pluginRPC, serverWireGuardHost{s: s}); err != nil {
@@ -155,97 +141,61 @@ func (s *Server) registerNetworkPluginRPC() {
 	}
 }
 
+type serverNetGuardHost struct {
+	s *Server
+}
+
+func (h serverNetGuardHost) ListGroups(ctx context.Context) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodGet, nil, h.s.handleNetGuardGroups)
+}
+func (h serverNetGuardHost) ListZones(ctx context.Context) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodGet, nil, h.s.handleNetGuardZones)
+}
+func (h serverNetGuardHost) ListNodes(ctx context.Context) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodGet, nil, h.s.handleNetGuardNodes)
+}
+func (h serverNetGuardHost) UpsertGroup(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardGroups)
+}
+func (h serverNetGuardHost) DeleteGroup(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleDeleteSecurityGroup)
+}
+func (h serverNetGuardHost) UpsertZone(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardZones)
+}
+func (h serverNetGuardHost) DeleteZone(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleDeleteGuardZone)
+}
+func (h serverNetGuardHost) UpsertBinding(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardBindings)
+}
+func (h serverNetGuardHost) Adopt(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardAdopt)
+}
+func (h serverNetGuardHost) Plan(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardPlan)
+}
+func (h serverNetGuardHost) ListNodeGroupBindings(ctx context.Context) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodGet, nil, h.s.handleNetGuardNodeGroupBindings)
+}
+func (h serverNetGuardHost) UpsertNodeGroupBinding(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardNodeGroupBindings)
+}
+func (h serverNetGuardHost) DeleteNodeGroupBinding(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleDeleteNetGuardNodeGroupBinding)
+}
+func (h serverNetGuardHost) PlanNodeGroups(ctx context.Context, req []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, req, h.s.handleNetGuardNodeGroupPlan)
+}
+func (h serverNetGuardHost) Review(ctx context.Context, query url.Values) ([]byte, error) {
+	return invokePluginQuery(ctx, query, h.s.handleNetGuardReview)
+}
+func (h serverNetGuardHost) Reality(ctx context.Context, query url.Values) ([]byte, error) {
+	return invokePluginQuery(ctx, query, h.s.handleNetGuardReality)
+}
+
 func (s *Server) netGuardFirewallRPC(ctx context.Context, method string, request []byte) ([]byte, error) {
-	switch method {
-	case "overview":
-		groups, err := invokePluginOperation(ctx, http.MethodGet, nil, s.handleNetGuardGroups)
-		if err != nil {
-			return nil, err
-		}
-		zones, err := invokePluginOperation(ctx, http.MethodGet, nil, s.handleNetGuardZones)
-		if err != nil {
-			return nil, err
-		}
-		nodes, err := invokePluginOperation(ctx, http.MethodGet, nil, s.handleNetGuardNodes)
-		if err != nil {
-			return nil, err
-		}
-		var groupResult, zoneResult, nodeResult map[string]json.RawMessage
-		if err := json.Unmarshal(groups, &groupResult); err != nil {
-			return nil, fmt.Errorf("decode netguard groups: %w", err)
-		}
-		if err := json.Unmarshal(zones, &zoneResult); err != nil {
-			return nil, fmt.Errorf("decode netguard zones: %w", err)
-		}
-		if err := json.Unmarshal(nodes, &nodeResult); err != nil {
-			return nil, fmt.Errorf("decode netguard nodes: %w", err)
-		}
-		return json.Marshal(map[string]json.RawMessage{
-			"groups": groupResult["groups"],
-			"zones":  zoneResult["zones"],
-			"nodes":  nodeResult["nodes"],
-		})
-	case "upsert_group":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardGroups)
-	case "delete_group":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleDeleteSecurityGroup)
-	case "upsert_zone":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardZones)
-	case "delete_zone":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleDeleteGuardZone)
-	case "upsert_binding":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardBindings)
-	case "adopt":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardAdopt)
-	case "plan":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardPlan)
-	case "node_group_bindings":
-		return invokePluginOperation(ctx, http.MethodGet, nil, s.handleNetGuardNodeGroupBindings)
-	case "upsert_node_group_binding":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardNodeGroupBindings)
-	case "delete_node_group_binding":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleDeleteNetGuardNodeGroupBinding)
-	case "plan_node_groups":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleNetGuardNodeGroupPlan)
-	case "review":
-		// Both read paths take their parameters from the query string, so the
-		// request body is turned into one here rather than duplicating their
-		// logic. A missing node_id stays the handler's error to report.
-		var req struct {
-			NodeID string `json:"node_id"`
-		}
-		if len(request) > 0 {
-			if err := json.Unmarshal(request, &req); err != nil {
-				return nil, fmt.Errorf("netguard/firewall review: %w", err)
-			}
-		}
-		return invokePluginQuery(ctx, url.Values{"node_id": {req.NodeID}}, s.handleNetGuardReview)
-	case "reality":
-		var req struct {
-			NodeID string `json:"node_id"`
-			Limit  int    `json:"limit,omitempty"`
-			Cursor string `json:"cursor,omitempty"`
-		}
-		if len(request) > 0 {
-			if err := json.Unmarshal(request, &req); err != nil {
-				return nil, fmt.Errorf("netguard/firewall reality: %w", err)
-			}
-		}
-		query := url.Values{}
-		if strings.TrimSpace(req.NodeID) != "" {
-			query.Set("node_id", req.NodeID)
-		} else {
-			if req.Limit > 0 {
-				query.Set("limit", strconv.Itoa(req.Limit))
-			}
-			if strings.TrimSpace(req.Cursor) != "" {
-				query.Set("cursor", req.Cursor)
-			}
-		}
-		return invokePluginQuery(ctx, query, s.handleNetGuardReality)
-	default:
-		return nil, fmt.Errorf("netguard/firewall: unknown method %q", method)
-	}
+	return ngdomain.Dispatch(ctx, serverNetGuardHost{s: s}, method, request)
 }
 
 type serverWireGuardHost struct {

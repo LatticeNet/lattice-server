@@ -24,11 +24,12 @@ type RouteMux interface {
 // endpoints inherit CSRF, rate limits, agent token checks, and RBAC scopes
 // without importing internal/server.
 type Deps struct {
-	Store       *Store
-	AgentAuth   func(r *http.Request, nodeID string) bool
-	WrapAgent   func(http.HandlerFunc) http.HandlerFunc
-	WrapRead    func(scope string, next http.HandlerFunc) http.HandlerFunc
-	ProjectOnce func() // optional lazy projection hook before read queries
+	Store        *Store
+	AgentAuth    func(r *http.Request, nodeID string) bool
+	WrapAgent    func(http.HandlerFunc) http.HandlerFunc
+	WrapRead     func(scope string, next http.HandlerFunc) http.HandlerFunc
+	CanReadCosts func(r *http.Request) bool // gates cost_totals inside /api/graph/summary
+	ProjectOnce  func()                     // optional lazy projection hook before read queries
 }
 
 // Register wires the v1 fact ingestion and graph read endpoints onto mux.
@@ -59,6 +60,12 @@ func Register(mux RouteMux, deps Deps) {
 	}))
 	mux.HandleFunc("/api/graph/drift", wrapRead("node:read", func(w http.ResponseWriter, r *http.Request) {
 		handleQueryDrift(w, r, deps)
+	}))
+	mux.HandleFunc("/api/graph/costs", wrapRead("inventory:read", func(w http.ResponseWriter, r *http.Request) {
+		handleQueryCosts(w, r, deps)
+	}))
+	mux.HandleFunc("/api/graph/summary", wrapRead("node:read", func(w http.ResponseWriter, r *http.Request) {
+		handleGraphSummary(w, r, deps)
 	}))
 }
 
@@ -166,6 +173,44 @@ func handleQueryDrift(w http.ResponseWriter, r *http.Request, deps Deps) {
 		items = []DriftRecord{}
 	}
 	writeGraphJSON(w, http.StatusOK, map[string]any{"drift": items})
+}
+
+func handleQueryCosts(w http.ResponseWriter, r *http.Request, deps Deps) {
+	if r.Method != http.MethodGet {
+		writeGraphError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if deps.ProjectOnce != nil {
+		deps.ProjectOnce()
+	}
+	q := r.URL.Query()
+	limit := parseLimit(q.Get("limit"), 200)
+	items, err := deps.Store.QueryCostLines(r.Context(), strings.TrimSpace(q.Get("entity")), strings.TrimSpace(q.Get("period")), strings.TrimSpace(q.Get("currency")), limit)
+	if err != nil {
+		writeGraphError(w, http.StatusInternalServerError, "graph_query_failed", err.Error())
+		return
+	}
+	if items == nil {
+		items = []CostLine{}
+	}
+	writeGraphJSON(w, http.StatusOK, map[string]any{"costs": items})
+}
+
+func handleGraphSummary(w http.ResponseWriter, r *http.Request, deps Deps) {
+	if r.Method != http.MethodGet {
+		writeGraphError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if deps.ProjectOnce != nil {
+		deps.ProjectOnce()
+	}
+	includeCosts := deps.CanReadCosts != nil && deps.CanReadCosts(r)
+	sum, err := deps.Store.Summary(r.Context(), strings.TrimSpace(r.URL.Query().Get("period")), includeCosts)
+	if err != nil {
+		writeGraphError(w, http.StatusInternalServerError, "graph_query_failed", err.Error())
+		return
+	}
+	writeGraphJSON(w, http.StatusOK, sum)
 }
 
 func parseLimit(raw string, fallback int) int {

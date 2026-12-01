@@ -713,28 +713,20 @@ func (s *Store) QueryEntities(ctx context.Context, kind, scope, idPrefix string,
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	var conds []string
-	var args []any
-	if kind != "" {
-		conds = append(conds, "kind = ?")
-		args = append(args, kind)
-	}
-	if scope != "" {
-		conds = append(conds, "scope = ?")
-		args = append(args, scope)
-	}
+	idLike := ""
 	if idPrefix != "" {
-		conds = append(conds, "id LIKE ?")
-		args = append(args, idPrefix+"%")
+		idLike = idPrefix + "%"
 	}
-	q := `SELECT id, source, kind, name, scope, labels_json, declared, origin, observed_at, expires_at FROM entity`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY id ASC, source ASC LIMIT ?"
-	args = append(args, limit)
+	const q = `
+SELECT id, source, kind, name, scope, labels_json, declared, origin, observed_at, expires_at
+FROM entity
+WHERE (? = '' OR kind = ?)
+  AND (? = '' OR scope = ?)
+  AND (? = '' OR id LIKE ?)
+ORDER BY id ASC, source ASC
+LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.db.QueryContext(ctx, q, kind, kind, scope, scope, idPrefix, idLike, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -773,28 +765,16 @@ func (s *Store) QueryEdges(ctx context.Context, fromID, toID, rel string, limit 
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
-	var conds []string
-	var args []any
-	if fromID != "" {
-		conds = append(conds, "from_id = ?")
-		args = append(args, fromID)
-	}
-	if toID != "" {
-		conds = append(conds, "to_id = ?")
-		args = append(args, toID)
-	}
-	if rel != "" {
-		conds = append(conds, "rel = ?")
-		args = append(args, rel)
-	}
-	q := `SELECT from_id, rel, to_id, seq, source, attrs_json, origin, observed_at, expires_at FROM edge`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY from_id ASC, rel ASC, seq ASC, to_id ASC LIMIT ?"
-	args = append(args, limit)
+	const q = `
+SELECT from_id, rel, to_id, seq, source, attrs_json, origin, observed_at, expires_at
+FROM edge
+WHERE (? = '' OR from_id = ?)
+  AND (? = '' OR to_id = ?)
+  AND (? = '' OR rel = ?)
+ORDER BY from_id ASC, rel ASC, seq ASC, to_id ASC
+LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.db.QueryContext(ctx, q, fromID, fromID, toID, toID, rel, rel, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -832,24 +812,15 @@ func (s *Store) QueryFacts(ctx context.Context, entity, key string, limit int) (
 		limit = 500
 	}
 	nowUnix := s.now().UTC().Unix()
-	var conds []string
-	var args []any
-	if entity != "" {
-		conds = append(conds, "entity = ?")
-		args = append(args, entity)
-	}
-	if key != "" {
-		conds = append(conds, "fact_key = ?")
-		args = append(args, key)
-	}
-	q := `SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at FROM fact_current`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY entity ASC, fact_key ASC, origin ASC, source ASC LIMIT ?"
-	args = append(args, limit)
+	const q = `
+SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at
+FROM fact_current
+WHERE (? = '' OR entity = ?)
+  AND (? = '' OR fact_key = ?)
+ORDER BY entity ASC, fact_key ASC, origin ASC, source ASC
+LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.db.QueryContext(ctx, q, entity, entity, key, key, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -889,25 +860,17 @@ func (s *Store) QueryFacts(ctx context.Context, entity, key string, limit int) (
 //   - "mismatch": fresh observed fact's normalized JSON differs from declared.
 func (s *Store) QueryDrift(ctx context.Context, entityFilter string) ([]DriftRecord, error) {
 	nowUnix := s.now().UTC().Unix()
-	var args []any
-	where := `WHERE d.origin = ?`
-	args = append(args, OriginDeclared)
-	if entityFilter != "" {
-		where += ` AND d.entity = ?`
-		args = append(args, entityFilter)
-	}
-
-	q := `
+	const q = `
 SELECT d.entity, d.fact_key, d.value_json,
        o.value_json, o.observed_at, o.expires_at
 FROM fact_current d
 LEFT JOIN fact_current o
   ON o.entity = d.entity AND o.fact_key = d.fact_key AND o.origin = ?
-` + where + `
+WHERE d.origin = ?
+  AND (? = '' OR d.entity = ?)
 ORDER BY d.entity ASC, d.fact_key ASC`
-	fullArgs := append([]any{OriginObserved}, args...)
 
-	rows, err := s.db.QueryContext(ctx, q, fullArgs...)
+	rows, err := s.db.QueryContext(ctx, q, OriginObserved, OriginDeclared, entityFilter, entityFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,28 +971,17 @@ func (s *Store) QueryCostLines(ctx context.Context, entity, period, currency str
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	var conds []string
-	var args []any
-	if entity != "" {
-		conds = append(conds, "entity = ?")
-		args = append(args, entity)
-	}
-	if period != "" {
-		conds = append(conds, "period = ?")
-		args = append(args, period)
-	}
-	if currency != "" {
-		conds = append(conds, "currency = ?")
-		args = append(args, strings.ToUpper(currency))
-	}
-	q := `SELECT entity, period, currency, basis, source, amount_minor, updated_at FROM cost_line`
-	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
-	}
-	q += " ORDER BY period DESC, currency ASC, entity ASC LIMIT ?"
-	args = append(args, limit)
+	upperCurrency := strings.ToUpper(currency)
+	const q = `
+SELECT entity, period, currency, basis, source, amount_minor, updated_at
+FROM cost_line
+WHERE (? = '' OR entity = ?)
+  AND (? = '' OR period = ?)
+  AND (? = '' OR currency = ?)
+ORDER BY period DESC, currency ASC, entity ASC
+LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.db.QueryContext(ctx, q, entity, entity, period, period, upperCurrency, upperCurrency, limit)
 	if err != nil {
 		return nil, err
 	}

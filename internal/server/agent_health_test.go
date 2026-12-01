@@ -212,3 +212,29 @@ func TestAgentLoopHealthDegradesNodeStatus(t *testing.T) {
 		}
 	}
 }
+
+// Inventory discovery is a workload-level step, not core node liveness: a node
+// without sing-box (pure management, jump, or non-sing-box host) whose
+// inventory step accumulates errors must not be degraded or paged as stalled.
+func TestAgentLoopInventoryErrorsDoNotDegradeNode(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	rec := agentHealthRecord{
+		collectedAt: now,
+		receivedAt:  now,
+		health: model.AgentHealth{
+			StartedAt:        now.Add(-2 * time.Hour),
+			CycleCompletedAt: now.Add(-5 * time.Second),
+			Steps: map[string]model.AgentLoopStep{
+				model.AgentStepConfig: {LastOKAt: now.Add(-5 * time.Second)},
+				model.AgentStepInventory: {
+					ConsecutiveErrors: 400,
+					LastError:         "sb not installed",
+				},
+			},
+		},
+	}
+	problems := agentLoopProblems(rec, now)
+	if len(problems) != 0 {
+		t.Fatalf("inventory errors should not degrade node, got %+v", problems)
+	}
+}

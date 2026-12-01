@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -680,32 +681,108 @@ func TestSubstoreBindExcludesAManagedLine(t *testing.T) {
 	}
 }
 
-// Design 28's check admits a node port inside a line's port-hopping range,
-// but no template carries one: the builder refuses a share URL whose
-// authority holds a range and drops mport, which makes the template lossy so
-// the line never binds. The binder therefore holds a node to the template
-// port.
-func TestSubstoreBindHoldsTheTemplatePortWithoutAHoppingRange(t *testing.T) {
+// Hysteria2 port-hopping (mport) and VLESS XHTTP allowlisted framing extra
+// (Design 34 Wave 2): a template keeps validated mport ranges and safe framing
+// extra parameters, while still refusing port-range authorities and rejecting
+// unsafe extra keys such as downloadSettings or arbitrary headers. The binder
+// admits ports inside the template's mport range and rejects ports outside it.
+func TestSubstoreBindAdmitsPortHoppingAndXHTTPFraming(t *testing.T) {
 	if _, err := lineClientTemplateFromShareURL("hysteria2://hop-secret-pass@203.0.113.9:20000-30000/?sni=h.example", "hysteria2"); err == nil {
-		t.Fatal("a share url with a port range built a template")
+		t.Fatal("a share url with a port range in authority built a template")
 	}
 	tmpl, err := lineClientTemplateFromShareURL("hysteria2://hop-secret-pass@203.0.113.9:443/?sni=h.example&mport=20000-30000", "hysteria2")
-	if err != nil || tmpl.Port != 443 || !tmpl.Lossy() || !slices.Equal(tmpl.Dropped, []string{"mport"}) {
-		t.Fatalf("a share url with mport: %+v %v", tmpl, err)
+	if err != nil || tmpl.Port != 443 || tmpl.Lossy() || tmpl.Params["mport"] != "20000-30000" {
+		t.Fatalf("a share url with valid mport: %+v %v", tmpl, err)
 	}
+	// Invalid mport syntax is dropped so the template fails closed (lossy).
+	badMport, err := lineClientTemplateFromShareURL("hysteria2://hop-secret-pass@203.0.113.9:443/?sni=h.example&mport=30000-20000", "hysteria2")
+	if err != nil || !badMport.Lossy() || !slices.Equal(badMport.Dropped, []string{"mport"}) {
+		t.Fatalf("inverted mport should be dropped: %+v %v", badMport, err)
+	}
+
 	e := bindFixture(t, 1, 1)
 	row := e.rows[0]
-	line := e.lineFor(t, row, store.LineClientTemplate{Protocol: "hysteria2", Host: "203.0.113.9", Port: 443, Params: map[string]string{"sni": "h.example"}})
-	node := func(port int) model.SelectionPlanNode {
+	// Without mport, binder still holds the node strictly to the template port.
+	plainLine := e.lineFor(t, row, store.LineClientTemplate{Protocol: "hysteria2", Host: "203.0.113.9", Port: 443, Params: map[string]string{"sni": "h.example"}})
+	hopLine := e.lineFor(t, row, store.LineClientTemplate{Protocol: "hysteria2", Host: "203.0.113.9", Port: 443, Params: map[string]string{"sni": "h.example", "mport": "20000-30000"}})
+	node := func(port int, portsAttr string) model.SelectionPlanNode {
 		p := bindPlaceholder(t, row.LineUUID, "password")
+		extra := ""
+		if portsAttr != "" {
+			extra = fmt.Sprintf(`,"ports":%q`, portsAttr)
+		}
 		return model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"password": p},
-			Node: json.RawMessage(fmt.Sprintf(`{"name":"hy2","type":"hysteria2","server":"203.0.113.9","port":%d,"password":%q,"sni":"h.example"}`, port, p))}
+			Node: json.RawMessage(fmt.Sprintf(`{"name":"hy2","type":"hysteria2","server":"203.0.113.9","port":%d%s,"password":%q,"sni":"h.example"}`, port, extra, p))}
 	}
-	if got := bindCheck(t, node(443), line); got != "" {
+	if got := bindCheck(t, node(443, ""), plainLine); got != "" {
 		t.Fatalf("the template port: %q", got)
 	}
-	if got := bindCheck(t, node(20001), line); got != "port" {
-		t.Fatalf("a port a hopping range would hold: %q", got)
+	if got := bindCheck(t, node(20001, ""), plainLine); got != "port" {
+		t.Fatalf("port outside plain template should fail: %q", got)
+	}
+	if got := bindCheck(t, node(20001, "20000-30000"), hopLine); got != "" {
+		t.Fatalf("port inside template mport range should pass: %q", got)
+	}
+	if got := bindCheck(t, node(30001, "20000-30000"), hopLine); got != "port" {
+		t.Fatalf("port outside template mport range should fail: %q", got)
+	}
+	if got := bindCheck(t, node(20001, "10000-40000"), hopLine); got != "ports" {
+		t.Fatalf("widened ports range should fail: %q", got)
+	}
+
+	// VLESS XHTTP with allowlisted framing extra succeeds; downloadSettings is dropped (lossy).
+	safeExtra := url.QueryEscape(`{"xPaddingBytes":"100-1000","noGRPCHeader":true,"xmux":{"maxConcurrency":"16-32","hKeepAlivePeriod":1800}}`)
+	xhttpTmpl, err := lineClientTemplateFromShareURL("vless://"+tmplOwnerUUID+"@203.0.113.9:8880?encryption=none&security=none&type=xhttp&path=/x1&mode=packet-up&extra="+safeExtra, "vless")
+	if err != nil || xhttpTmpl.Lossy() || xhttpTmpl.Params["extra"] == "" {
+		t.Fatalf("valid xhttp extra should be kept: %+v %v", xhttpTmpl, err)
+	}
+	unsafeExtra := url.QueryEscape(`{"downloadSettings":{"address":"evil.example","port":443}}`)
+	xhttpBad, err := lineClientTemplateFromShareURL("vless://"+tmplOwnerUUID+"@203.0.113.9:8880?encryption=none&security=none&type=xhttp&path=/x1&extra="+unsafeExtra, "vless")
+	if err != nil || !xhttpBad.Lossy() || !slices.Equal(xhttpBad.Dropped, []string{"extra"}) {
+		t.Fatalf("downloadSettings in extra must fail closed (dropped): %+v %v", xhttpBad, err)
+	}
+
+	// Binder admits xhttp-opts framing keys + reuse-settings, still refuses download-settings.
+	xhttpLine := e.lineFor(t, row, store.LineClientTemplate{Protocol: "vless", Host: "203.0.113.9", Port: 8880, Params: map[string]string{"type": "xhttp", "path": "/x1", "mode": "packet-up", "encryption": "none"}})
+	pUUID := bindPlaceholder(t, row.LineUUID, "uuid")
+	xhttpNodeOK := model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"uuid": pUUID},
+		Node: json.RawMessage(fmt.Sprintf(`{"name":"x1","type":"vless","server":"203.0.113.9","port":8880,"uuid":%q,"network":"xhttp","xhttp-opts":{"path":"/x1","mode":"packet-up","x-padding-bytes":"100-1000","no-grpc-header":true,"reuse-settings":{"max-concurrency":"16-32","h-keep-alive-period":1800}}}`, pUUID))}
+	if got := bindCheck(t, xhttpNodeOK, xhttpLine); got != "" {
+		t.Fatalf("xhttp framing options should pass bindCheck: %q", got)
+	}
+	xhttpNodeEvil := model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"uuid": pUUID},
+		Node: json.RawMessage(fmt.Sprintf(`{"name":"x1","type":"vless","server":"203.0.113.9","port":8880,"uuid":%q,"network":"xhttp","xhttp-opts":{"path":"/x1","download-settings":{"server":"evil.example","port":443}}}`, pUUID))}
+	if got := bindCheck(t, xhttpNodeEvil, xhttpLine); got != "xhttp-opts.download-settings" {
+		t.Fatalf("download-settings must stay refused, got %q", got)
+	}
+
+	// Script-injected upload placement / header keys not declared in template
+	// extra must be refused so upload bytes (starting with UUID) cannot be
+	// steered into an attacker-named header or cookie.
+	xhttpNodeInjectedPlacement := model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"uuid": pUUID},
+		Node: json.RawMessage(fmt.Sprintf(`{"name":"x1","type":"vless","server":"203.0.113.9","port":8880,"uuid":%q,"network":"xhttp","xhttp-opts":{"path":"/x1","uplink-data-placement":"header","uplink-data-key":"X-Leak"}}`, pUUID))}
+	if got := bindCheck(t, xhttpNodeInjectedPlacement, xhttpLine); got != "xhttp-opts.uplink-data-placement" {
+		t.Fatalf("untemplated uplink-data-placement must be refused, got %q", got)
+	}
+
+	// When the template explicitly declares placement/key in extra, exact
+	// match passes and any mismatch fails closed.
+	xhttpExtraLine := e.lineFor(t, row, store.LineClientTemplate{
+		Protocol: "vless", Host: "203.0.113.9", Port: 8880,
+		Params: map[string]string{
+			"type": "xhttp", "path": "/x1", "encryption": "none",
+			"extra": `{"uplinkDataPlacement":"header","uplinkDataKey":"X-Pad"}`,
+		},
+	})
+	xhttpNodeMatchPlacement := model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"uuid": pUUID},
+		Node: json.RawMessage(fmt.Sprintf(`{"name":"x1","type":"vless","server":"203.0.113.9","port":8880,"uuid":%q,"network":"xhttp","xhttp-opts":{"path":"/x1","uplink-data-placement":"header","uplink-data-key":"X-Pad"}}`, pUUID))}
+	if got := bindCheck(t, xhttpNodeMatchPlacement, xhttpExtraLine); got != "" {
+		t.Fatalf("template-matching placement must pass, got %q", got)
+	}
+	xhttpNodeMismatchKey := model.SelectionPlanNode{LineUUID: row.LineUUID, Placeholders: map[string]string{"uuid": pUUID},
+		Node: json.RawMessage(fmt.Sprintf(`{"name":"x1","type":"vless","server":"203.0.113.9","port":8880,"uuid":%q,"network":"xhttp","xhttp-opts":{"path":"/x1","uplink-data-placement":"header","uplink-data-key":"X-Other"}}`, pUUID))}
+	if got := bindCheck(t, xhttpNodeMismatchKey, xhttpExtraLine); got != "xhttp-opts.uplink-data-key" {
+		t.Fatalf("mismatched uplink-data-key must be refused, got %q", got)
 	}
 }
 

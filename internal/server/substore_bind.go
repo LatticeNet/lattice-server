@@ -146,7 +146,7 @@ var (
 	// catalogue row. The transport options objects are checked key by key
 	// (substoreBindTransportOptions).
 	substoreBindComparedFields = map[string]bool{
-		"type": true, "server": true, "port": true, "uuid": true, "password": true, "username": true,
+		"type": true, "server": true, "port": true, "ports": true, "uuid": true, "password": true, "username": true,
 		"network": true, "tls": true, "sni": true, "servername": true, "reality-opts": true,
 		"encryption": true, "cipher": true, "alterId": true, "tls-fingerprint": true, "line_uuid": true,
 		"ws-opts": true, "grpc-opts": true, "h2-opts": true, "http-opts": true, "xhttp-opts": true,
@@ -177,7 +177,27 @@ var (
 			"grpc-service-name": substoreBindOptScalar, "_grpc-type": substoreBindOptScalar}},
 		"xhttp-opts": {network: "xhttp", keys: map[string]substoreBindOptKind{
 			"path": substoreBindOptPath, "host": substoreBindOptHosts, "mode": substoreBindOptScalar,
-			"headers": substoreBindOptHeaders}},
+			"headers":        substoreBindOptHeaders,
+			"no-grpc-header": substoreBindOptScalar, "x-padding-bytes": substoreBindOptScalar,
+			"x-padding-obfs-mode": substoreBindOptScalar, "uplink-chunk-size": substoreBindOptScalar,
+			"session-length": substoreBindOptScalar, "sc-max-each-post-bytes": substoreBindOptScalar,
+			"sc-min-posts-interval-ms": substoreBindOptScalar, "reuse-settings": substoreBindOptReuseSettings,
+			// Placement and header/cookie key options decide where client upload
+			// bytes (starting with the VLESS UUID) are placed on the wire, so they
+			// must match the template's validated `extra` JSON verbatim and are
+			// refused whenever the template did not declare them.
+			"x-padding-key":         substoreBindOptTemplateExtra,
+			"x-padding-header":      substoreBindOptTemplateExtra,
+			"x-padding-placement":   substoreBindOptTemplateExtra,
+			"x-padding-method":      substoreBindOptTemplateExtra,
+			"uplink-http-method":    substoreBindOptTemplateExtra,
+			"session-placement":     substoreBindOptTemplateExtra,
+			"session-key":           substoreBindOptTemplateExtra,
+			"session-table":         substoreBindOptTemplateExtra,
+			"seq-placement":         substoreBindOptTemplateExtra,
+			"seq-key":               substoreBindOptTemplateExtra,
+			"uplink-data-placement": substoreBindOptTemplateExtra,
+			"uplink-data-key":       substoreBindOptTemplateExtra}},
 	}
 	// substoreBindCredentialFields are the credential fields of any protocol.
 	substoreBindCredentialFields = []string{"password", "username", "uuid"}
@@ -677,15 +697,30 @@ func substoreBindCheckNode(raw json.RawMessage, obj substoreNodeObject, node mod
 	if server, _ := obj.string("server"); !substoreBindServerAllowed(server, t, row, line.edgeAddrs) {
 		return "server"
 	}
-	// The port is the template's. Design 28's check admits a port inside the
-	// line's port-hopping range too, but no template carries a range to admit
-	// it from: the template builder keeps one port per share URL, refuses a
-	// URL whose authority holds a range, and drops a hysteria2 mport
-	// parameter, which makes the template lossy so the line never binds. A
-	// hopping range needs a field on the template before this can widen.
+	// The port must equal the template port, or (for hysteria2 templates with a
+	// validated mport hopping range) lie inside that hopping range. If the node
+	// also carries a `ports` string, it must match the template's mport exactly
+	// so a script cannot widen port-hopping onto unrelated ports.
 	var port json.Number
-	if json.Unmarshal(obj.values["port"], &port) != nil || port.String() != strconv.Itoa(t.Port) {
+	if json.Unmarshal(obj.values["port"], &port) != nil {
 		return "port"
+	}
+	portNum, perr := strconv.Atoi(port.String())
+	if perr != nil || portNum <= 0 || portNum > 65535 {
+		return "port"
+	}
+	mportSpec := ""
+	if shape.typ == "hysteria2" {
+		mportSpec = strings.TrimSpace(t.Params["mport"])
+	}
+	if portNum != t.Port && (mportSpec == "" || !portInHoppingSpec(portNum, mportSpec)) {
+		return "port"
+	}
+	if rawPorts, present := obj.values["ports"]; present {
+		var portsText string
+		if shape.typ != "hysteria2" || mportSpec == "" || json.Unmarshal(rawPorts, &portsText) != nil || strings.TrimSpace(portsText) != mportSpec {
+			return "ports"
+		}
 	}
 	network := "tcp"
 	if value, present := obj.values["network"]; present {

@@ -1,0 +1,294 @@
+package graph
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+)
+
+func openTestGraph(t *testing.T, nowFn func() time.Time) *Store {
+	t.Helper()
+	st, err := Open(filepath.Join(t.TempDir(), "graph.db"), nowFn)
+	if err != nil {
+		t.Fatalf("Open graph: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
+	now := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	st := openTestGraph(t, func() time.Time { return now })
+	ctx := context.Background()
+
+	batch := model.FactBatch{
+		NodeID:    "node-gomami-jp",
+		Collector: "sockmem",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "h1-abc",
+		TTLSec:    120,
+		Entities: []model.GraphEntity{
+			{
+				ID:     "listener:node-gomami-jp/udp/37443",
+				Kind:   "listener",
+				Name:   "sing-box :37443",
+				Scope:  "metix",
+				Labels: map[string]string{"proto": "udp"},
+			},
+		},
+		Edges: []model.GraphEdge{
+			{From: "listener:node-gomami-jp/udp/37443", To: "node:node-gomami-jp", Rel: "runs_on"},
+		},
+		Facts: []model.GraphFact{
+			{
+				Entity: "listener:node-gomami-jp/udp/37443",
+				Key:    "socket.skmem",
+				Value:  json.RawMessage(`{"rb":16777216,"tb":16777216,"drops":0}`),
+				TTLSec: 120,
+			},
+		},
+	}
+
+	// 1. First ingest writes rows cleanly.
+	ack1, err := st.IngestFactBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	if !ack1.OK || ack1.Skipped || ack1.StoredHash != "h1-abc" || ack1.EntityCount != 1 || ack1.EdgeCount != 1 || ack1.FactCount != 1 {
+		t.Fatalf("unexpected ack1: %+v", ack1)
+	}
+
+	// 2. Repeated same hash skips rewrite and refreshes TTL.
+	now = now.Add(60 * time.Second)
+	ack2, err := st.IngestFactBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("second ingest: %v", err)
+	}
+	if !ack2.OK || !ack2.Skipped || ack2.StoredHash != "h1-abc" {
+		t.Fatalf("expected skipped ack2, got %+v", ack2)
+	}
+
+	// 3. Hash-only keepalive on matching hash succeeds; on unknown hash requests full resend.
+	ackKA, err := st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID:    "node-gomami-jp",
+		Collector: "sockmem",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "h1-abc",
+		HashOnly:  true,
+		TTLSec:    120,
+	})
+	if err != nil || !ackKA.Skipped || ackKA.NeedsFull {
+		t.Fatalf("unexpected keepalive ack: %+v err=%v", ackKA, err)
+	}
+	ackMiss, err := st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID:    "node-gomami-jp",
+		Collector: "sockmem",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "different-hash",
+		HashOnly:  true,
+	})
+	if err != nil || !ackMiss.NeedsFull || ackMiss.StoredHash != "h1-abc" {
+		t.Fatalf("expected needs_full on hash mismatch, got %+v err=%v", ackMiss, err)
+	}
+
+	// 4. Fresh read returns status=fresh and the value.
+	facts, err := st.QueryFacts(ctx, "listener:node-gomami-jp/udp/37443", "socket.skmem", 10)
+	if err != nil || len(facts) != 1 || facts[0].Status != StatusFresh || len(facts[0].Value) == 0 {
+		t.Fatalf("expected fresh fact, got %+v err=%v", facts, err)
+	}
+
+	// 5. After TTL expires, fact reads as status=unknown with empty Value (never false green).
+	now = now.Add(180 * time.Second)
+	expiredFacts, err := st.QueryFacts(ctx, "listener:node-gomami-jp/udp/37443", "socket.skmem", 10)
+	if err != nil || len(expiredFacts) != 1 {
+		t.Fatalf("expired query: %+v err=%v", expiredFacts, err)
+	}
+	if expiredFacts[0].Status != StatusUnknown || len(expiredFacts[0].Value) != 0 {
+		t.Fatalf("expired fact must read unknown without value, got %+v", expiredFacts[0])
+	}
+
+	// 6. Unregistered fact key and unregistered relation are rejected.
+	badKeyBatch := batch
+	badKeyBatch.Hash = "h2-badkey"
+	badKeyBatch.Facts = []model.GraphFact{
+		{Entity: "node:node-gomami-jp", Key: "secret.raw_token", Value: json.RawMessage(`"leaked"`)},
+	}
+	if _, err := st.IngestFactBatch(ctx, badKeyBatch); err == nil {
+		t.Fatal("expected unregistered fact key to be rejected")
+	}
+
+	badRelBatch := batch
+	badRelBatch.Hash = "h3-badrel"
+	badRelBatch.Edges = []model.GraphEdge{
+		{From: "node:node-gomami-jp", To: "listener:node-gomami-jp/udp/37443", Rel: "invented_edge_type"},
+	}
+	if _, err := st.IngestFactBatch(ctx, badRelBatch); err == nil {
+		t.Fatal("expected unregistered relation to be rejected")
+	}
+
+	// 7. Cross-node writes, agent-declared metadata, and out-of-range TTLs are rejected.
+	crossNodeEntity := batch
+	crossNodeEntity.Hash = "h4-cross-entity"
+	crossNodeEntity.Entities = []model.GraphEntity{{ID: "node:other-node", Kind: "node"}}
+	if _, err := st.IngestFactBatch(ctx, crossNodeEntity); err == nil {
+		t.Fatal("expected cross-node entity write to be rejected")
+	}
+
+	crossNodeFact := batch
+	crossNodeFact.Hash = "h5-cross-fact"
+	crossNodeFact.Facts = []model.GraphFact{{Entity: "node:other-node", Key: "node.status", Value: json.RawMessage(`"offline"`)}}
+	if _, err := st.IngestFactBatch(ctx, crossNodeFact); err == nil {
+		t.Fatal("expected cross-node fact write to be rejected")
+	}
+
+	agentDeclared := batch
+	agentDeclared.Hash = "h6-declared"
+	agentDeclared.Entities = []model.GraphEntity{{
+		ID:       "listener:node-gomami-jp/udp/37443",
+		Kind:     "listener",
+		Declared: json.RawMessage(`{"owner":"spoof"}`),
+	}}
+	if _, err := st.IngestFactBatch(ctx, agentDeclared); err == nil {
+		t.Fatal("expected agent-supplied Declared metadata to be rejected")
+	}
+
+	hugeTTL := batch
+	hugeTTL.Hash = "h7-hugettl"
+	hugeTTL.TTLSec = MaxFactTTLSec + 1
+	if _, err := st.IngestFactBatch(ctx, hugeTTL); err == nil {
+		t.Fatal("expected out-of-range TTLSec to be rejected")
+	}
+}
+
+func TestDriftDetectionAndCostLines(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	st := openTestGraph(t, func() time.Time { return now })
+	ctx := context.Background()
+
+	// Declare desired socket buffer size for Hy2 listener.
+	if err := st.UpsertDeclaredFact(ctx, "listener:node-hk/udp/37443", "socket.skmem", json.RawMessage(`{"rb":16777216,"tb":16777216}`), "plan:p1"); err != nil {
+		t.Fatalf("UpsertDeclaredFact: %v", err)
+	}
+	// Missing observed triggers drift(missing_observed).
+	drifts, err := st.QueryDrift(ctx, "")
+	if err != nil || len(drifts) != 1 || drifts[0].Reason != "missing_observed" {
+		t.Fatalf("expected missing_observed drift, got %+v err=%v", drifts, err)
+	}
+
+	// Observed differs (212992 instead of 16777216) -> drift(mismatch).
+	_, err = st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID:    "node-hk",
+		Collector: "sockmem",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "h-small-buf",
+		TTLSec:    60,
+		Facts: []model.GraphFact{
+			{Entity: "listener:node-hk/udp/37443", Key: "socket.skmem", Value: json.RawMessage(`{"rb":212992,"tb":212992}`), TTLSec: 60},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest small buf: %v", err)
+	}
+	drifts, err = st.QueryDrift(ctx, "listener:node-hk/udp/37443")
+	if err != nil || len(drifts) != 1 || drifts[0].Reason != "mismatch" {
+		t.Fatalf("expected mismatch drift, got %+v err=%v", drifts, err)
+	}
+
+	// Observed matches declared (even with different JSON key order/spacing) -> zero drift.
+	_, err = st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID:    "node-hk",
+		Collector: "sockmem",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "h-good-buf",
+		TTLSec:    60,
+		Facts: []model.GraphFact{
+			{Entity: "listener:node-hk/udp/37443", Key: "socket.skmem", Value: json.RawMessage(`{ "tb": 16777216, "rb": 16777216 }`), TTLSec: 60},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest good buf: %v", err)
+	}
+	drifts, err = st.QueryDrift(ctx, "listener:node-hk/udp/37443")
+	if err != nil || len(drifts) != 0 {
+		t.Fatalf("expected zero drift when matched, got %+v err=%v", drifts, err)
+	}
+
+	// Observed expires -> drift(expired).
+	now = now.Add(90 * time.Second)
+	drifts, err = st.QueryDrift(ctx, "listener:node-hk/udp/37443")
+	if err != nil || len(drifts) != 1 || drifts[0].Reason != "expired" {
+		t.Fatalf("expected expired drift, got %+v err=%v", drifts, err)
+	}
+
+	// CostLine preserves currency separation without implicit FX.
+	if err := st.UpsertCostLine(ctx, CostLine{
+		Entity:      "node:node-hk",
+		Period:      "2026-12",
+		AmountMinor: 1299,
+		Currency:    "USD",
+		Basis:       "declared",
+		Source:      "operator:ledger",
+	}); err != nil {
+		t.Fatalf("UpsertCostLine: %v", err)
+	}
+}
+
+func TestHTTPRegisterEndpoints(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	st := openTestGraph(t, func() time.Time { return now })
+
+	mux := http.NewServeMux()
+	Register(mux, Deps{
+		Store: st,
+		AgentAuth: func(r *http.Request, nodeID string) bool {
+			return r.Header.Get("Authorization") == "Bearer ok-token" && nodeID == "node-a"
+		},
+	})
+
+	body, _ := json.Marshal(model.FactBatch{
+		NodeID:    "node-a",
+		Collector: "kernelnet",
+		Schema:    model.GraphSchemaV1,
+		Hash:      "h-http-1",
+		TTLSec:    60,
+		Entities:  []model.GraphEntity{{ID: "node:node-a", Kind: "node", Name: "Node A", Scope: "cd"}},
+		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "kernel.net_counters", Value: json.RawMessage(`{"udp_sndbuf_errors":0}`)}},
+	})
+
+	// Unauthenticated agent post is rejected with 401.
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/agent/facts", bytes.NewReader(body))
+	recBad := httptest.NewRecorder()
+	mux.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", recBad.Code)
+	}
+
+	// Authenticated post succeeds and entities/facts are queryable.
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/agent/facts", bytes.NewReader(body))
+	reqOK.Header.Set("Authorization", "Bearer ok-token")
+	recOK := httptest.NewRecorder()
+	mux.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+
+	reqEnt := httptest.NewRequest(http.MethodGet, "/api/graph/entities?scope=cd", nil)
+	recEnt := httptest.NewRecorder()
+	mux.ServeHTTP(recEnt, reqEnt)
+	if recEnt.Code != http.StatusOK {
+		t.Fatalf("entities query status %d", recEnt.Code)
+	}
+	var entResp struct {
+		Entities []EntityRecord `json:"entities"`
+	}
+	if err := json.Unmarshal(recEnt.Body.Bytes(), &entResp); err != nil || len(entResp.Entities) != 1 {
+		t.Fatalf("unexpected entities response: %s (%v)", recEnt.Body.String(), err)
+	}
+}

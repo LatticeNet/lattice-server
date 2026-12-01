@@ -40,6 +40,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/cftunnel"
 	"github.com/LatticeNet/lattice-server/internal/ddns"
 	"github.com/LatticeNet/lattice-server/internal/geoip"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/groups"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/logstore"
@@ -75,6 +76,9 @@ type Options struct {
 	// disables tracing: its endpoints return 503 and agents are told to collect
 	// nothing. Injected by main beside LogStore with the same cipher.
 	TraceStore *tracestore.Store
+	// GraphStore is the rebuildable SQLite fact-graph projection (graph.db,
+	// Design 34). Nil disables /api/agent/facts and /api/graph/*.
+	GraphStore *graph.Store
 	// SelfMonitor wires the control plane's own history (metrics.db): its
 	// process and host, store writes, route groups, plugin calls and the
 	// node metrics agents beat in. Its zero value keeps no history.
@@ -186,6 +190,7 @@ type Server struct {
 	store         *store.Store
 	logStore      *logstore.Store   // bounded log-line db (logs.db); nil disables log ingestion
 	traceStore    *tracestore.Store // sing-box connection trace db (trace.db); nil disables tracing
+	graphStore    *graph.Store      // rebuildable asset/fact graph (graph.db); nil disables graph routes
 	webFS         fs.FS
 	secureCookies bool
 	trustProxy    bool
@@ -749,6 +754,7 @@ func New(opts Options) (*Server, error) {
 		store:          opts.Store,
 		logStore:       opts.LogStore,
 		traceStore:     opts.TraceStore,
+		graphStore:     opts.GraphStore,
 		webFS:          opts.WebFS,
 		secureCookies:  opts.SecureCookies,
 		trustProxy:     opts.TrustProxy,
@@ -1683,6 +1689,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/agent/event", s.withAgentLimit(s.handleAgentEvent))
 	mux.HandleFunc(agentBinaryPathPrefix, s.withAgentLimit(s.handleAgentBinary))
 	mux.HandleFunc(agentPrefetchPathPrefix, s.withAgentLimit(s.handleAgentPrefetchBinary))
+	s.registerGraphRoutes(mux)
 	// Self-monitoring (metrics.db): a node's long-term history is a node
 	// read; the control plane's own internals need a full administrator,
 	// which the handlers check (server_selfmon_api.go).

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/geoip"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/logstore"
 	"github.com/LatticeNet/lattice-server/internal/metricsdb"
 	"github.com/LatticeNet/lattice-server/internal/plugin"
@@ -71,6 +74,7 @@ func main() {
 	var taskExecDisabled bool
 	var approvalAutoRules string
 	var printVersion bool
+	var printPluginContract string
 	pluginRuntimePool, err := bindPluginRuntimePoolFlags(flag.CommandLine, os.LookupEnv)
 	if err != nil {
 		log.Fatal(err)
@@ -105,12 +109,49 @@ func main() {
 	flag.BoolVar(&taskExecDisabled, "task-exec-disabled", env("LATTICE_TASK_EXEC_DISABLED", "") == "1", "server-side fleet kill switch: block new task queueing and agent task leases")
 	flag.StringVar(&approvalAutoRules, "approval-auto-rules", env("LATTICE_APPROVAL_AUTO_RULES", ""), "JSON array of approval auto-approve rules (empty keeps approvals fully manual)")
 	flag.BoolVar(&printVersion, "version", false, "print lattice-server version and exit")
+	flag.StringVar(&printPluginContract, "print-plugin-contract", "", "print registered core-backed RPC contracts as JSON (\"all\" or a plugin ID) and exit")
 	flag.Parse()
 	if err := plugin.ValidateSystemPoolConfig(*pluginRuntimePool); err != nil {
 		log.Fatal(err)
 	}
 	if printVersion {
 		fmt.Printf("lattice-server %s (%s, %s)\n", version, commit, date)
+		return
+	}
+	if printPluginContract != "" {
+		memStore, err := store.Open("")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer func() { _ = memStore.Close() }()
+		tmpSrv, err := server.New(server.Options{
+			Store:  memStore,
+			Logger: log.New(io.Discard, "", 0),
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer func() { _ = tmpSrv.Close(context.Background()) }()
+		all := tmpSrv.CorePluginContracts()
+		var out any = all
+		if printPluginContract != "all" {
+			var filtered []server.CorePluginContract
+			for _, c := range all {
+				if c.PluginID == printPluginContract {
+					filtered = append(filtered, c)
+				}
+			}
+			if len(filtered) == 0 {
+				fmt.Fprintf(os.Stderr, "no core-backed contract registered for plugin %q\n", printPluginContract)
+				os.Exit(2)
+			}
+			out = filtered[0]
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(out); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	pluginRuntimeEnvAllowlist, err := parseEnvAllowlist(pluginRuntimeEnv)
@@ -226,6 +267,19 @@ func main() {
 			log.Printf("trace store: %s (PLAINTEXT — connection metadata includes destination hosts; set a master key to encrypt)", tracePath)
 		}
 	}
+	// Open the rebuildable fact-graph read projection (graph.db, Design 34)
+	// beside trace.db. Because every row is derived or resent by agents, it
+	// carries no secret material and needs no separate backup path.
+	var graphStore *graph.Store
+	if dataPath != "" {
+		graphPath := filepath.Join(dataDir, "graph.db")
+		graphStore, err = graph.Open(graphPath, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer graphStore.Close()
+		log.Printf("graph store: %s (WAL mode, rebuildable projection)", graphPath)
+	}
 	// Open the self-monitoring history (metrics.db) beside the state file.
 	// In-memory mode keeps no history.
 	var selfMonitor server.SelfMonitorOptions
@@ -255,6 +309,7 @@ func main() {
 		Store:         st,
 		LogStore:      logStore,
 		TraceStore:    traceStore,
+		GraphStore:    graphStore,
 		SelfMonitor:   selfMonitor,
 		WebFS:         os.DirFS(webRoot),
 		AdminUsername: os.Getenv("LATTICE_ADMIN_USERNAME"),

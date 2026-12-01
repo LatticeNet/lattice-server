@@ -61,12 +61,14 @@ const (
 )
 
 // agentCoreSteps are the loop steps whose failure means the node is not doing
-// what the control plane asks of it.
+// what the control plane asks of it. Sing-box inventory is intentionally
+// excluded so older agents (< 0.3.11) running on pure-management or non-singbox
+// hosts with -singbox-discover left enabled do not falsely degrade node core
+// liveness; newer agents also report status="absent" cleanly when sb is absent.
 var agentCoreSteps = map[string]bool{
-	model.AgentStepConfig:    true,
-	model.AgentStepTasks:     true,
-	model.AgentStepMonitors:  true,
-	model.AgentStepInventory: true,
+	model.AgentStepConfig:   true,
+	model.AgentStepTasks:    true,
+	model.AgentStepMonitors: true,
 }
 
 // agentHealthRecord is the last loop health a node sent.

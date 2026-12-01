@@ -9,12 +9,14 @@ require (
 	github.com/coreos/go-oidc/v3 v3.18.0
 	github.com/descope/virtualwebauthn v1.0.5
 	github.com/go-webauthn/webauthn v0.17.4
-	github.com/gorilla/websocket v1.5.3
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	go.etcd.io/bbolt v1.4.3
 	golang.org/x/oauth2 v0.36.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.57.0
 )
+
+require golang.org/x/net v0.54.0 // indirect
 
 // filippo.io/age encrypts a share body for its recipient in core (design 28).
 require filippo.io/age v1.2.1

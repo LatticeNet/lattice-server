@@ -68,3 +68,33 @@ func TestServerMonolithRatchet(t *testing.T) {
 		t.Fatalf("Server struct grew to %d fields (ratchet ceiling %d): extract state into domain packages instead of adding fields to Server", fields, maxServerStructSize)
 	}
 }
+
+// Domain isolation lint (Design 34): only dedicated registration files in
+// internal/server may import packages under internal/domains/*. This prevents
+// domain handlers from creeping back into core server files.
+func TestDomainImportBoundary(t *testing.T) {
+	allowedImporters := map[string]bool{
+		"server_network_plugins.go": true,
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse imports %s: %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(path, "/internal/domains/") && !allowedImporters[name] {
+				t.Fatalf("%s imports domain package %q; only registration bridge files may import internal/domains/*", name, path)
+			}
+		}
+	}
+}

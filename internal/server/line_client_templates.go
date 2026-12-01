@@ -39,10 +39,157 @@ const lineClientTemplateSyncInterval = time.Minute
 // in the template's Dropped, and lineClientURI builds nothing from such a
 // template: an entry without the parameter may not connect, and a client
 // shown an entry that cannot connect has no way to tell.
+//
+// mport (hysteria2 port-hopping range, validated by parsePortHoppingSpec) and
+// extra (vless/xhttp JSON tuning, strictly validated by validateLineClientExtra
+// to refuse downloadSettings or unknown keys) are handled explicitly alongside
+// this map.
 var lineClientURIParams = map[string]bool{
 	"security": true, "type": true, "sni": true, "pbk": true, "sid": true, "fp": true, "spx": true,
 	"host": true, "path": true, "encryption": true, "alpn": true, "insecure": true, "allowInsecure": true,
 	"pinSHA256": true, "congestion_control": true, "serviceName": true, "headerType": true, "mode": true,
+}
+
+// lineClientExtraAllowedKeys lists the framing-only keys admitted inside a
+// VLESS XHTTP `extra` JSON query parameter. Keys that redirect traffic to a
+// second endpoint (notably `downloadSettings`) or carry arbitrary custom
+// headers are deliberately omitted and fail closed.
+var lineClientExtraAllowedKeys = map[string]bool{
+	"xPaddingBytes":        true,
+	"xPaddingObfsMode":     true,
+	"xPaddingKey":          true,
+	"xPaddingHeader":       true,
+	"xPaddingPlacement":    true,
+	"xPaddingMethod":       true,
+	"noGRPCHeader":         true,
+	"scMaxEachPostBytes":   true,
+	"scMinPostsIntervalMs": true,
+	"scMaxBufferedPosts":   true,
+	"scStreamUpServerSecs": true,
+	"uplinkHTTPMethod":     true,
+	"uplinkChunkSize":      true,
+	"sessionIDPlacement":   true,
+	"sessionPlacement":     true,
+	"sessionIDKey":         true,
+	"sessionKey":           true,
+	"sessionIDTable":       true,
+	"sessionIDLength":      true,
+	"seqPlacement":         true,
+	"seqKey":               true,
+	"uplinkDataPlacement":  true,
+	"uplinkDataKey":        true,
+	"xmux":                 true,
+}
+
+var lineClientXmuxAllowedKeys = map[string]bool{
+	"maxConcurrency":   true,
+	"maxConnections":   true,
+	"cMaxReuseTimes":   true,
+	"hMaxRequestTimes": true,
+	"hMaxReusableSecs": true,
+	"hKeepAlivePeriod": true,
+}
+
+// portRange is an inclusive [min, max] TCP/UDP port interval.
+type portRange struct {
+	min, max int
+}
+
+// parsePortHoppingSpec parses a Hysteria2 mport specification such as
+// "20000-30000" or "20000-25000,30000,35000-40000". Every token must be a valid
+// port or ascending range within [1, 65535].
+func parsePortHoppingSpec(spec string) ([]portRange, bool) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || len(spec) > 128 {
+		return nil, false
+	}
+	parts := strings.Split(spec, ",")
+	if len(parts) > 16 {
+		return nil, false
+	}
+	ranges := make([]portRange, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, false
+		}
+		if loStr, hiStr, hasDash := strings.Cut(part, "-"); hasDash {
+			lo, err1 := strconv.Atoi(loStr)
+			hi, err2 := strconv.Atoi(hiStr)
+			if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
+				return nil, false
+			}
+			ranges = append(ranges, portRange{min: lo, max: hi})
+		} else {
+			p, err := strconv.Atoi(part)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, false
+			}
+			ranges = append(ranges, portRange{min: p, max: p})
+		}
+	}
+	return ranges, len(ranges) > 0
+}
+
+func portInHoppingSpec(port int, spec string) bool {
+	ranges, ok := parsePortHoppingSpec(spec)
+	if !ok {
+		return false
+	}
+	for _, r := range ranges {
+		if port >= r.min && port <= r.max {
+			return true
+		}
+	}
+	return false
+}
+
+// validateLineClientExtra checks that a VLESS XHTTP `extra` JSON string holds
+// only allowlisted framing/padding/xmux parameters (no downloadSettings, no
+// arbitrary headers, no nested secrets) and returns canonical JSON.
+func validateLineClientExtra(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 2048 {
+		return "", false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || len(obj) == 0 {
+		return "", false
+	}
+	for k, v := range obj {
+		if !lineClientExtraAllowedKeys[k] {
+			return "", false
+		}
+		if k == "xmux" {
+			xm, ok := v.(map[string]any)
+			if !ok || len(xm) == 0 {
+				return "", false
+			}
+			for xk, xv := range xm {
+				if !lineClientXmuxAllowedKeys[xk] || !isScalarJSONValue(xv) {
+					return "", false
+				}
+			}
+			continue
+		}
+		if !isScalarJSONValue(v) {
+			return "", false
+		}
+	}
+	canon, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(canon), true
+}
+
+func isScalarJSONValue(v any) bool {
+	switch v.(type) {
+	case string, float64, bool:
+		return true
+	default:
+		return false
+	}
 }
 
 // lineClientVMessFields are the vmess JSON fields a template keeps, as params.
@@ -163,6 +310,24 @@ func lineClientURITemplate(shareURL, protocol string) (store.LineClientTemplate,
 				t.Params = map[string]string{}
 			}
 			t.Params[key] = values[0]
+		case protocol == "hysteria2" && key == "mport":
+			if _, ok := parsePortHoppingSpec(values[0]); ok {
+				if t.Params == nil {
+					t.Params = map[string]string{}
+				}
+				t.Params[key] = strings.TrimSpace(values[0])
+			} else {
+				dropped[key] = true
+			}
+		case protocol == "vless" && key == "extra":
+			if canon, ok := validateLineClientExtra(values[0]); ok {
+				if t.Params == nil {
+					t.Params = map[string]string{}
+				}
+				t.Params[key] = canon
+			} else {
+				dropped[key] = true
+			}
 		case protocol != "socks" && key == "flow":
 			// The identity's payload carries its own flow.
 		default:

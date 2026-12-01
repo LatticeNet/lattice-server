@@ -42,7 +42,42 @@ const (
 	// template. Any other name would put the first bytes of the connection,
 	// the credential among them, in a header of the script's choosing.
 	substoreBindOptEarlyDataHeader
+	// substoreBindOptReuseSettings: the xhttp xmux/reuse-settings object
+	// holding strictly allowlisted framing counters (no endpoints, no headers).
+	substoreBindOptReuseSettings
+	// substoreBindOptTemplateExtra: an xhttp placement/header/key string that
+	// must match the exact value declared in the template's `extra` JSON.
+	// Refused whenever the template does not carry that key, preventing a
+	// script from redirecting upload payloads (including the VLESS UUID) into
+	// an arbitrary header or cookie.
+	substoreBindOptTemplateExtra
 )
+
+// substoreBindXHTTPExtraKeys maps kebab-case xhttp-opts placement/key fields
+// back to the camelCase key names allowed in a template's `extra` JSON.
+var substoreBindXHTTPExtraKeys = map[string][]string{
+	"x-padding-key":         {"xPaddingKey"},
+	"x-padding-header":      {"xPaddingHeader"},
+	"x-padding-placement":   {"xPaddingPlacement"},
+	"x-padding-method":      {"xPaddingMethod"},
+	"uplink-http-method":    {"uplinkHTTPMethod"},
+	"session-placement":     {"sessionIDPlacement", "sessionPlacement"},
+	"session-key":           {"sessionIDKey", "sessionKey"},
+	"session-table":         {"sessionIDTable"},
+	"seq-placement":         {"seqPlacement"},
+	"seq-key":               {"seqKey"},
+	"uplink-data-placement": {"uplinkDataPlacement"},
+	"uplink-data-key":       {"uplinkDataKey"},
+}
+
+var substoreBindReuseKeys = map[string]bool{
+	"max-connections":     true,
+	"max-concurrency":     true,
+	"c-max-reuse-times":   true,
+	"h-max-request-times": true,
+	"h-max-reusable-secs": true,
+	"h-keep-alive-period": true,
+}
 
 // substoreBindOptions is one transport options object: the network it
 // belongs to and its keys.
@@ -72,7 +107,7 @@ func substoreBindCheckTransport(obj substoreNodeObject, network string, t store.
 		}
 		for _, name := range opts.keys {
 			kind, known := spec.keys[name]
-			if !known || !substoreBindOptionValid(kind, opts.values[name], t, row) {
+			if !known || !substoreBindOptionValid(name, kind, opts.values[name], t, row) {
 				return substoreBindOptionField(key, name)
 			}
 		}
@@ -90,8 +125,9 @@ func substoreBindOptionField(object, key string) string {
 }
 
 // substoreBindOptionValid reports whether value is of kind and, where the
-// kind names hosts, whether every host is the line's.
-func substoreBindOptionValid(kind substoreBindOptKind, value json.RawMessage, t store.LineClientTemplate, row model.LineCatalogueRow) bool {
+// kind names hosts or template-derived placement keys, whether it matches the
+// line's template.
+func substoreBindOptionValid(optionKey string, kind substoreBindOptKind, value json.RawMessage, t store.LineClientTemplate, row model.LineCatalogueRow) bool {
 	switch kind {
 	case substoreBindOptScalar:
 		var scalar any
@@ -123,7 +159,7 @@ func substoreBindOptionValid(kind substoreBindOptKind, value json.RawMessage, t 
 			return false
 		}
 		for _, name := range headers.keys {
-			if !strings.EqualFold(name, "host") || !substoreBindOptionValid(substoreBindOptHosts, headers.values[name], t, row) {
+			if !strings.EqualFold(name, "host") || !substoreBindOptionValid(name, substoreBindOptHosts, headers.values[name], t, row) {
 				return false
 			}
 		}
@@ -131,6 +167,46 @@ func substoreBindOptionValid(kind substoreBindOptKind, value json.RawMessage, t 
 	case substoreBindOptEarlyDataHeader:
 		var name string
 		return json.Unmarshal(value, &name) == nil && strings.EqualFold(name, substoreBindEarlyDataHeader)
+	case substoreBindOptReuseSettings:
+		reuse, err := parseSubstoreNodeObject(value)
+		if err != nil {
+			return false
+		}
+		for _, name := range reuse.keys {
+			if !substoreBindReuseKeys[name] || !substoreBindOptionValid(name, substoreBindOptScalar, reuse.values[name], t, row) {
+				return false
+			}
+		}
+		return true
+	case substoreBindOptTemplateExtra:
+		var got string
+		if json.Unmarshal(value, &got) != nil {
+			return false
+		}
+		return substoreBindTemplateExtraMatches(optionKey, got, t)
+	}
+	return false
+}
+
+// substoreBindTemplateExtraMatches verifies that an xhttp placement or header
+// key value equals what the line's template declared in Params["extra"].
+func substoreBindTemplateExtraMatches(optionKey, got string, t store.LineClientTemplate) bool {
+	rawExtra := strings.TrimSpace(t.Params["extra"])
+	if rawExtra == "" {
+		return false
+	}
+	candidates := substoreBindXHTTPExtraKeys[optionKey]
+	if len(candidates) == 0 {
+		return false
+	}
+	var extraObj map[string]any
+	if err := json.Unmarshal([]byte(rawExtra), &extraObj); err != nil {
+		return false
+	}
+	for _, key := range candidates {
+		if want, ok := extraObj[key].(string); ok {
+			return got == want
+		}
 	}
 	return false
 }

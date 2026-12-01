@@ -8,19 +8,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/LatticeNet/lattice-sdk/model"
+	wgdomain "github.com/LatticeNet/lattice-server/internal/domains/wireguard"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 )
 
 const (
 	netGuardPluginID         = "latticenet.netguard"
 	netGuardFirewallService  = "latticenet.netguard/firewall"
-	wireGuardPluginID        = "latticenet.wireguard"
-	wireGuardNetworksService = "latticenet.wireguard/networks"
+	wireGuardPluginID        = wgdomain.PluginID
+	wireGuardNetworksService = wgdomain.NetworksService
 )
 
 type pluginOperatorPrincipalKey struct{}
@@ -149,9 +150,7 @@ func (s *Server) registerNetworkPluginRPC() {
 	}, s.netGuardFirewallRPC); err != nil {
 		s.logger.Printf("netguard: register %s failed: %v", netGuardFirewallService, err)
 	}
-	if err := s.pluginRPC.Register(wireGuardPluginID, wireGuardNetworksService, "v1", []string{
-		"overview", "plan",
-	}, s.wireGuardNetworksRPC); err != nil {
+	if err := wgdomain.Register(s.pluginRPC, serverWireGuardHost{s: s}); err != nil {
 		s.logger.Printf("wireguard: register %s failed: %v", wireGuardNetworksService, err)
 	}
 }
@@ -249,97 +248,34 @@ func (s *Server) netGuardFirewallRPC(ctx context.Context, method string, request
 	}
 }
 
-type wireGuardNetworkView struct {
-	NodeID     string `json:"node_id"`
-	Name       string `json:"name"`
-	Address    string `json:"address,omitempty"`
-	PublicKey  string `json:"public_key,omitempty"`
-	Endpoint   string `json:"endpoint,omitempty"`
-	ListenPort int    `json:"listen_port,omitempty"`
-	PublicIP   string `json:"public_ip,omitempty"`
-	// Status is the agent's liveness in the node status words: disabled,
-	// never_reported, offline or online, by deriveNodeStatus's precedence and
-	// offline threshold, so a never-reported node is told from an offline one
-	// without reading a time. It never says degraded: that evidence (sing-box
-	// liveness, guard reality, agent loop health) is not about the mesh and
-	// this view carries no reason to explain it, so a node in contact reads
-	// online. Online stays for plugin UIs that predate Status.
-	Status        string    `json:"status"`
-	Online        bool      `json:"online"`
-	Disabled      bool      `json:"disabled,omitempty"`
-	LastSeen      time.Time `json:"last_seen,omitzero"`
-	Configuration string    `json:"configuration"`
+type serverWireGuardHost struct {
+	s *Server
+}
+
+func (h serverWireGuardHost) Nodes() []model.Node {
+	return h.s.store.Nodes()
+}
+
+func (h serverWireGuardHost) NodeStatus(node model.Node, now time.Time) string {
+	return deriveNodeStatus(node, now, h.s.store.NodeLastSeenSlack(node.ID), nil).Status
+}
+
+func (h serverWireGuardHost) Now() time.Time {
+	return h.s.now()
+}
+
+func (h serverWireGuardHost) OperatorPrincipal(ctx context.Context) (rbac.Principal, error) {
+	p, err := pluginOperatorPrincipal(ctx)
+	if err != nil {
+		return rbac.Principal{}, err
+	}
+	return p.Principal, nil
+}
+
+func (h serverWireGuardHost) PlanMesh(ctx context.Context, request []byte) ([]byte, error) {
+	return invokePluginOperation(ctx, http.MethodPost, request, h.s.handleWireGuardPlan)
 }
 
 func (s *Server) wireGuardNetworksRPC(ctx context.Context, method string, request []byte) ([]byte, error) {
-	switch method {
-	case "overview":
-		p, err := pluginOperatorPrincipal(ctx)
-		if err != nil {
-			return nil, err
-		}
-		rows := make([]wireGuardNetworkView, 0)
-		now := s.now()
-		for _, node := range s.store.Nodes() {
-			if !rbac.Allows(p.Principal, "wireguard:read", node.ID) {
-				continue
-			}
-			configuration := "missing"
-			switch {
-			case strings.TrimSpace(node.WireGuardIP) != "" && strings.TrimSpace(node.WireGuardPublicKey) != "":
-				configuration = "ready"
-			case strings.TrimSpace(node.WireGuardIP) != "" || strings.TrimSpace(node.WireGuardPublicKey) != "":
-				configuration = "partial"
-			}
-			rows = append(rows, wireGuardNetworkView{
-				NodeID: node.ID, Name: node.Name, Address: node.WireGuardIP,
-				PublicKey: node.WireGuardPublicKey, Endpoint: node.WireGuardEndpoint,
-				ListenPort: node.WireGuardPort, PublicIP: node.PublicIP,
-				Status: deriveNodeStatus(node, now, s.store.NodeLastSeenSlack(node.ID), nil).Status,
-				Online: node.Online, Disabled: node.Disabled, LastSeen: node.LastSeen,
-				Configuration: configuration,
-			})
-		}
-		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].Name == rows[j].Name {
-				return rows[i].NodeID < rows[j].NodeID
-			}
-			return rows[i].Name < rows[j].Name
-		})
-		ready := 0
-		for _, row := range rows {
-			if row.Configuration == "ready" {
-				ready++
-			}
-		}
-		// The mesh totals, unfiltered, so a scope-limited operator is not shown
-		// a subset that looks like the whole thing.
-		//
-		// `rows` is filtered per node by wireguard:read, but a plan is compiled
-		// from every node in the store, so the config that gets written can
-		// contain peers these rows never mentioned. Reporting only len(rows)
-		// made the view claim a completeness it does not have. These two numbers
-		// let it say "showing 12 of 35" instead. They are counts, not identities:
-		// nothing here names a node the caller could not already list.
-		meshTotal, meshReady := 0, 0
-		for _, node := range s.store.Nodes() {
-			hasIP := strings.TrimSpace(node.WireGuardIP) != ""
-			hasKey := strings.TrimSpace(node.WireGuardPublicKey) != ""
-			if !hasIP && !hasKey {
-				continue
-			}
-			meshTotal++
-			if hasIP && hasKey {
-				meshReady++
-			}
-		}
-		return json.Marshal(map[string]any{
-			"nodes": rows, "count": len(rows), "ready": ready,
-			"mesh_total": meshTotal, "mesh_ready": meshReady,
-		})
-	case "plan":
-		return invokePluginOperation(ctx, http.MethodPost, request, s.handleWireGuardPlan)
-	default:
-		return nil, fmt.Errorf("wireguard/networks: unknown method %q", method)
-	}
+	return wgdomain.Dispatch(ctx, serverWireGuardHost{s: s}, method, request)
 }

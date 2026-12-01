@@ -126,4 +126,52 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	if scopedRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for node-restricted token on fleet graph read, got %d: %s", scopedRec.Code, scopedRec.Body.String())
 	}
+
+	// Token with fleet node:read (no inventory:read) gets 403 on /api/graph/costs
+	// and receives no cost_totals in /api/graph/summary.
+	if err := gs.UpsertCostLine(t.Context(), graph.CostLine{
+		Entity: "node:node-jp", Period: "2026-12", AmountMinor: 1200, Currency: "USD", Basis: "declared", Source: "op",
+	}); err != nil {
+		t.Fatalf("UpsertCostLine: %v", err)
+	}
+	nodeOnlyReq := httptest.NewRequest(http.MethodPost, "/api/tokens", bytes.NewBufferString(`{"name":"fleet-node-read","scopes":["node:read"]}`))
+	nodeOnlyReq.Header.Set("Content-Type", "application/json")
+	nodeOnlyReq.Header.Set("X-Lattice-CSRF", csrf)
+	for _, c := range cookies {
+		nodeOnlyReq.AddCookie(c)
+	}
+	nodeOnlyRec := httptest.NewRecorder()
+	h.ServeHTTP(nodeOnlyRec, nodeOnlyReq)
+	if nodeOnlyRec.Code != http.StatusOK && nodeOnlyRec.Code != http.StatusCreated {
+		t.Fatalf("create node-only PAT status=%d body=%s", nodeOnlyRec.Code, nodeOnlyRec.Body.String())
+	}
+	var nodeOnlyPAT struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(nodeOnlyRec.Body.Bytes(), &nodeOnlyPAT); err != nil || nodeOnlyPAT.Token == "" {
+		t.Fatalf("decode node-only PAT: %s (%v)", nodeOnlyRec.Body.String(), err)
+	}
+
+	costDeniedReq := httptest.NewRequest(http.MethodGet, "/api/graph/costs", nil)
+	costDeniedReq.Header.Set("Authorization", "Bearer "+nodeOnlyPAT.Token)
+	costDeniedRec := httptest.NewRecorder()
+	h.ServeHTTP(costDeniedRec, costDeniedReq)
+	if costDeniedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on /api/graph/costs without inventory:read, got %d", costDeniedRec.Code)
+	}
+
+	sumNoCostReq := httptest.NewRequest(http.MethodGet, "/api/graph/summary", nil)
+	sumNoCostReq.Header.Set("Authorization", "Bearer "+nodeOnlyPAT.Token)
+	sumNoCostRec := httptest.NewRecorder()
+	h.ServeHTTP(sumNoCostRec, sumNoCostReq)
+	if sumNoCostRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/graph/summary, got %d", sumNoCostRec.Code)
+	}
+	var sumNoCost graph.GraphSummary
+	if err := json.Unmarshal(sumNoCostRec.Body.Bytes(), &sumNoCost); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if len(sumNoCost.CostTotals) != 0 {
+		t.Fatalf("summary leaked cost_totals without inventory:read: %+v", sumNoCost)
+	}
 }

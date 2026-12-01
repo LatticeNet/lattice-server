@@ -75,6 +75,7 @@ func TestServerMonolithRatchet(t *testing.T) {
 func TestDomainImportBoundary(t *testing.T) {
 	allowedImporters := map[string]bool{
 		"server_network_plugins.go": true,
+		"server_vpncore.go":         true,
 	}
 	entries, err := os.ReadDir(".")
 	if err != nil {

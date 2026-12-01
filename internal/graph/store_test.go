@@ -227,7 +227,17 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 		t.Fatalf("expected expired drift, got %+v err=%v", drifts, err)
 	}
 
-	// CostLine preserves currency separation without implicit FX.
+	// Older month + separate basis must not be summed together with 2026-12 declared.
+	if err := st.UpsertCostLine(ctx, CostLine{
+		Entity:      "node:node-hk",
+		Period:      "2026-11",
+		AmountMinor: 9999,
+		Currency:    "USD",
+		Basis:       "invoice",
+		Source:      "operator:ledger",
+	}); err != nil {
+		t.Fatalf("UpsertCostLine older period: %v", err)
+	}
 	if err := st.UpsertCostLine(ctx, CostLine{
 		Entity:      "node:node-hk",
 		Period:      "2026-12",
@@ -236,7 +246,50 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 		Basis:       "declared",
 		Source:      "operator:ledger",
 	}); err != nil {
-		t.Fatalf("UpsertCostLine: %v", err)
+		t.Fatalf("UpsertCostLine USD: %v", err)
+	}
+	if err := st.UpsertCostLine(ctx, CostLine{
+		Entity:      "node:node-hk",
+		Period:      "2026-12",
+		AmountMinor: 1500,
+		Currency:    "USD",
+		Basis:       "estimate",
+		Source:      "aws-ce",
+	}); err != nil {
+		t.Fatalf("UpsertCostLine USD estimate: %v", err)
+	}
+	if err := st.UpsertCostLine(ctx, CostLine{
+		Entity:      "node:node-sh",
+		Period:      "2026-12",
+		AmountMinor: 88000,
+		Currency:    "CNY",
+		Basis:       "declared",
+		Source:      "operator:ledger",
+	}); err != nil {
+		t.Fatalf("UpsertCostLine CNY: %v", err)
+	}
+
+	costs, err := st.QueryCostLines(ctx, "", "2026-12", "", 50)
+	if err != nil || len(costs) != 3 {
+		t.Fatalf("QueryCostLines mismatch: %+v err=%v", costs, err)
+	}
+	// Empty period defaults strictly to latest period (2026-12) and splits by (currency, basis).
+	sum, err := st.Summary(ctx, "", true)
+	if err != nil || sum.CostPeriod != "2026-12" || len(sum.CostTotals) != 3 {
+		t.Fatalf("Summary cost totals mismatch: %+v err=%v", sum, err)
+	}
+	if sum.CostTotals[0].Currency != "CNY" || sum.CostTotals[0].Basis != "declared" || sum.CostTotals[0].TotalMinor != 88000 ||
+		sum.CostTotals[1].Currency != "USD" || sum.CostTotals[1].Basis != "declared" || sum.CostTotals[1].TotalMinor != 1299 ||
+		sum.CostTotals[2].Currency != "USD" || sum.CostTotals[2].Basis != "estimate" || sum.CostTotals[2].TotalMinor != 1500 {
+		t.Fatalf("Summary cost grouping wrong: %+v", sum.CostTotals)
+	}
+	// Without inventory:read (includeCosts=false), cost_totals stays omitted.
+	noCostSum, err := st.Summary(ctx, "", false)
+	if err != nil || len(noCostSum.CostTotals) != 0 || noCostSum.CostPeriod != "" {
+		t.Fatalf("Summary with includeCosts=false leaked costs: %+v err=%v", noCostSum, err)
+	}
+	if sum.DriftCount != 1 {
+		t.Fatalf("Summary drift count expected 1, got %d", sum.DriftCount)
 	}
 }
 

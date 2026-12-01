@@ -13,74 +13,41 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	vpncoredomain "github.com/LatticeNet/lattice-server/internal/domains/vpncore"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/proxycore"
 )
 
 const (
-	// vpnCorePluginID is the first-party proxy/"vpn-core" provider identity. Its
-	// rendering engine stays in core (ADR D5/D6); it exposes node connection info
-	// to other plugins through the inter-plugin RPC bus (design-09 §F).
-	vpnCorePluginID = "latticenet.vpn-core"
-	// vpnCoreNodesService is the inter-plugin service id other plugins call to
-	// import live node data through a signed, active manifest dependency.
-	vpnCoreNodesService = "latticenet.vpn-core/nodes"
-	// vpnCoreLinesService is the read-model the dashboard calls (via the design-10
-	// gateway) to render the unified, node-grouped Lines view (design-12 S1).
-	vpnCoreLinesService = "latticenet.vpn-core/lines"
-	// vpnCoreUsersService is the read side of the identity model (design-12 S2),
-	// scoped proxy:read; vpnCoreUsersAdminService carries the mutations at
-	// proxy:admin so reads and writes are gated independently by the gateway.
-	vpnCoreUsersService      = "latticenet.vpn-core/users"
-	vpnCoreUsersAdminService = "latticenet.vpn-core/users-admin"
-	// vpnCoreUsageService is the 3-D usage read-model (design-12 S3), proxy:read.
-	vpnCoreUsageService = "latticenet.vpn-core/usage"
-	// vpnCoreProfilesService is the per-node runtime read-model (design-12 S4), proxy:read.
-	vpnCoreProfilesService            = "latticenet.vpn-core/profiles"
-	vpnCoreSubscriptionSourcesService = "latticenet.vpn-core/subscription-sources"
-	// vpnCoreProbeService tests a pasted outbound through lattice-probe
-	// (design 27), vpn:probe; see vpncore_probe.go.
-	vpnCoreProbeService = "latticenet.vpn-core/probe"
+	vpnCorePluginID                   = vpncoredomain.PluginID
+	vpnCoreNodesService               = vpncoredomain.NodesService
+	vpnCoreLinesService               = vpncoredomain.LinesService
+	vpnCoreUsersService               = vpncoredomain.UsersService
+	vpnCoreUsersAdminService          = vpncoredomain.UsersAdminService
+	vpnCoreUsageService               = vpncoredomain.UsageService
+	vpnCoreProfilesService            = vpncoredomain.ProfilesService
+	vpnCoreSubscriptionSourcesService = vpncoredomain.SubscriptionSourcesService
+	vpnCoreProbeService               = vpncoredomain.ProbeService
 )
 
 // registerVPNCoreRPC registers the in-core vpn-core services on the server's RPC
-// bus. Called once from New after s.pluginRPC is created. Registration failure is
-// logged, not fatal: a missing inter-plugin service degrades that integration
-// without taking down the server.
+// bus via internal/domains/vpncore. Registration failure is logged, not fatal:
+// a missing inter-plugin service degrades that integration without taking down
+// the server.
 func (s *Server) registerVPNCoreRPC() {
-	if s.pluginRPC == nil {
-		return
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreNodesService, "v1", []string{"export", "list"}, s.vpnCoreNodesRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreNodesService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreLinesService, "v1", []string{"list", "get", "sync_metadata", "reattach", "managed", "rollout", "chains", "plan_chain", "plan_remove_chain",
-		"catalogue"}, s.vpnCoreLinesRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreLinesService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreUsersService, "v1", []string{"list", "get"}, s.vpnCoreUsersRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreUsersService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreUsersAdminService, "v1", []string{"create", "update", "delete", "bind", "unbind", "plan_add", "plan_update", "plan_remove", "rotate", "usage_query",
-		"link_get", "link_issue", "link_set", "link_revoke", "link_rotate", "link_reveal"}, s.vpnCoreUsersAdminRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreUsersAdminService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreUsageService, "v1", []string{"query"}, s.vpnCoreUsageRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreUsageService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreProfilesService, "v1", []string{"query", "settings", "configure"}, s.vpnCoreProfilesRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreProfilesService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreSubscriptionSourcesService, "v1", []string{"compose", "graph_options"}, s.vpnCoreSubscriptionSourcesRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreSubscriptionSourcesService, err)
-	}
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreProbeService, "v1", []string{"health", "targets", "run", "target_create", "target_update", "target_delete"}, s.vpnCoreProbeRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreProbeService, err)
-	}
-	// Sub-Store S0 catalogue lane: the identity pickers' list (vpncore_identities.go).
-	if err := s.pluginRPC.Register(vpnCorePluginID, vpnCoreIdentitiesService, "v1", []string{"list"}, s.vpnCoreIdentitiesRPC); err != nil {
-		s.logger.Printf("vpn-core: register %s failed: %v", vpnCoreIdentitiesService, err)
-	}
+	_ = vpncoredomain.Register(s.pluginRPC, vpncoredomain.Host{
+		Nodes:               s.vpnCoreNodesRPC,
+		Lines:               s.vpnCoreLinesRPC,
+		Users:               s.vpnCoreUsersRPC,
+		UsersAdmin:          s.vpnCoreUsersAdminRPC,
+		Usage:               s.vpnCoreUsageRPC,
+		Profiles:            s.vpnCoreProfilesRPC,
+		SubscriptionSources: s.vpnCoreSubscriptionSourcesRPC,
+		Probe:               s.vpnCoreProbeRPC,
+		Identities:          s.vpnCoreIdentitiesRPC,
+	}, func(service string, err error) {
+		s.logger.Printf("vpn-core: register %s failed: %v", service, err)
+	})
 }
 
 func (s *Server) vpnCoreSubscriptionSourcesRPC(ctx context.Context, method string, request []byte) ([]byte, error) {

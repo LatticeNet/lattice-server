@@ -979,6 +979,160 @@ func normalizeJSON(raw string) string {
 	return string(canon)
 }
 
+// CostSummaryRow aggregates spend for one (currency, basis) pair in the
+// queried period without implicit cross-currency conversion or double-counting
+// across invoice/estimate/declared bases.
+type CostSummaryRow struct {
+	Period     string `json:"period,omitempty"`
+	Currency   string `json:"currency"`
+	Basis      string `json:"basis"`
+	TotalMinor int64  `json:"total_minor"`
+	LineCount  int    `json:"line_count"`
+}
+
+// GraphSummary provides high-level counts across entities, edges, drift, and
+// (when the caller holds inventory:read) multi-currency spend.
+type GraphSummary struct {
+	EntityCounts map[string]int   `json:"entity_counts"`
+	EdgeCount    int              `json:"edge_count"`
+	FreshFacts   int              `json:"fresh_facts"`
+	UnknownFacts int              `json:"unknown_facts"`
+	DriftCount   int              `json:"drift_count"`
+	CostPeriod   string           `json:"cost_period,omitempty"`
+	CostTotals   []CostSummaryRow `json:"cost_totals,omitempty"`
+}
+
+// QueryCostLines returns stored cost lines filtered by optional entity, period,
+// and currency.
+func (s *Store) QueryCostLines(ctx context.Context, entity, period, currency string, limit int) ([]CostLine, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	var conds []string
+	var args []any
+	if entity != "" {
+		conds = append(conds, "entity = ?")
+		args = append(args, entity)
+	}
+	if period != "" {
+		conds = append(conds, "period = ?")
+		args = append(args, period)
+	}
+	if currency != "" {
+		conds = append(conds, "currency = ?")
+		args = append(args, strings.ToUpper(currency))
+	}
+	q := `SELECT entity, period, currency, basis, source, amount_minor, updated_at FROM cost_line`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY period DESC, currency ASC, entity ASC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []CostLine
+	for rows.Next() {
+		var (
+			rec   CostLine
+			updAt int64
+		)
+		if err := rows.Scan(&rec.Entity, &rec.Period, &rec.Currency, &rec.Basis, &rec.Source, &rec.AmountMinor, &updAt); err != nil {
+			return nil, err
+		}
+		rec.UpdatedAt = time.Unix(updAt, 0).UTC()
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// Summary computes aggregate counts by entity kind, fact freshness, drift, and
+// (when includeCosts is true) per-(currency, basis) cost totals for the
+// specified period (or the latest recorded period when period is empty).
+func (s *Store) Summary(ctx context.Context, period string, includeCosts bool) (GraphSummary, error) {
+	nowUnix := s.now().UTC().Unix()
+	sum := GraphSummary{
+		EntityCounts: map[string]int{},
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, COUNT(DISTINCT id) FROM entity GROUP BY kind`)
+	if err != nil {
+		return sum, err
+	}
+	for rows.Next() {
+		var kind string
+		var cnt int
+		if err := rows.Scan(&kind, &cnt); err != nil {
+			_ = rows.Close()
+			return sum, err
+		}
+		sum.EntityCounts[kind] = cnt
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return sum, err
+	}
+	_ = rows.Close()
+
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edge`).Scan(&sum.EdgeCount); err != nil {
+		return sum, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fact_current WHERE expires_at = 0 OR expires_at >= ?`, nowUnix).Scan(&sum.FreshFacts); err != nil {
+		return sum, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fact_current WHERE expires_at > 0 AND expires_at < ?`, nowUnix).Scan(&sum.UnknownFacts); err != nil {
+		return sum, err
+	}
+
+	drifts, err := s.QueryDrift(ctx, "")
+	if err != nil {
+		return sum, err
+	}
+	sum.DriftCount = len(drifts)
+
+	if !includeCosts {
+		return sum, nil
+	}
+
+	sum.CostTotals = []CostSummaryRow{}
+	effectivePeriod := strings.TrimSpace(period)
+	if effectivePeriod == "" {
+		var maxPeriod sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT MAX(period) FROM cost_line`).Scan(&maxPeriod); err != nil {
+			return sum, err
+		}
+		if !maxPeriod.Valid || maxPeriod.String == "" {
+			return sum, nil
+		}
+		effectivePeriod = maxPeriod.String
+	}
+	sum.CostPeriod = effectivePeriod
+
+	crows, err := s.db.QueryContext(ctx, `
+SELECT currency, basis, SUM(amount_minor), COUNT(*)
+FROM cost_line
+WHERE period = ?
+GROUP BY currency, basis
+ORDER BY currency ASC, basis ASC`, effectivePeriod)
+	if err != nil {
+		return sum, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var row CostSummaryRow
+		row.Period = effectivePeriod
+		if err := crows.Scan(&row.Currency, &row.Basis, &row.TotalMinor, &row.LineCount); err != nil {
+			return sum, err
+		}
+		sum.CostTotals = append(sum.CostTotals, row)
+	}
+	return sum, crows.Err()
+}
+
 // SortedAllowedFactKeys returns a sorted copy of registered keys for diagnostics/docs.
 func SortedAllowedFactKeys() []string {
 	keys := make([]string, 0, len(AllowedFactKeys))

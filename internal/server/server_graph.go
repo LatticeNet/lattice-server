@@ -10,7 +10,10 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/rbac"
 )
+
+type graphPrincipalCtxKey struct{}
 
 const graphNodeProjectMinInterval = 5 * time.Second
 
@@ -57,8 +60,16 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 						"graph queries are fleet-wide; this token is restricted to specific nodes"))
 					return
 				}
-				next(w, r)
+				ctx := context.WithValue(r.Context(), graphPrincipalCtxKey{}, p.Principal)
+				next(w, r.WithContext(ctx))
 			})
+		},
+		CanReadCosts: func(r *http.Request) bool {
+			p, ok := r.Context().Value(graphPrincipalCtxKey{}).(rbac.Principal)
+			if !ok {
+				return false
+			}
+			return rbac.Allows(p, "inventory:read", "")
 		},
 		ProjectOnce: s.projectNodesToGraph,
 	})

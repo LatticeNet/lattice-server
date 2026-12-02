@@ -11,6 +11,7 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/sshguard"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 var knockTestPorts = []int{23853, 36932, 24556}
@@ -726,5 +727,128 @@ func TestRejectRecordsTheActorAndTaskFailuresDoNot(t *testing.T) {
 	}
 	if seen["approval_by_task"]["status"] != model.ApprovalRejected {
 		t.Fatalf("the task-failed approval must still read rejected: %v", seen["approval_by_task"])
+	}
+}
+
+// Moving sshd out-of-band (by editing /etc/ssh/sshd_config on the host without
+// re-arming SSH Guard) used to make knock/reveal print `ssh -p 22` from the
+// older arm plan even while /api/sshguard/status reported the new port.
+// Reveal must use the observed port when the planned port is no longer bound,
+// flag port_drift, and explain the mismatch in the note; when the planned port
+// is still among the live listeners, keep the planned port without false drift.
+func TestKnockRevealUsesObservedPortOnOutOfBandDrift(t *testing.T) {
+	_, handler, st := newInventoryServer(t)
+	seedAgentUpdateNode(t, st)
+	enrolSSHGuard(t, st, "node-a")
+	plan, err := sshguard.RenderArmPlan(sshguard.Profile{
+		NodeID: "node-a", GatePorts: []int{22},
+		Hardening: sshguard.DefaultHardening(), MgmtSources: []string{"203.0.113.5"},
+		ConfirmWindowSec: 900,
+		Knock:            &sshguard.KnockPolicy{Ports: knockTestPorts, SeqTimeoutSec: 15, OpenFor: "12h"},
+	}, "Node A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpsertApproval(model.Approval{
+		ID: "approval_arm", NodeID: "node-a", Status: model.ApprovalApplied, CreatedAt: now, UpdatedAt: now,
+		Plugin: sshGuardPlugin, Action: sshGuardArmAction, Plan: plan, ActorID: "admin",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedSSHGuardConfirm(t, st, model.Approval{
+		ID: "approval_confirm", NodeID: "node-a", Status: model.ApprovalApplied,
+		CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(2 * time.Minute),
+	})
+	if _, _, err := st.UpsertGuardRealitySnapshot("", store.GuardRealitySnapshot{
+		Reality: model.GuardNodeReality{
+			NodeID:        "node-a",
+			CollectedAt:   now.Add(3 * time.Minute),
+			ForeignTables: []string{"inet lattice_knock"},
+			SSHD: &model.GuardSSHDFacts{
+				PasswordAuthentication: false,
+				PubkeyAuthentication:   true,
+				PermitRootLogin:        "without-password",
+				Ports:                  []int{28498},
+				ObservedAt:             now.Add(3 * time.Minute),
+			},
+		},
+		ReceivedAt: now.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cookies, csrf := loginSession(t, handler)
+	grant := issueStepUpGrant(t, handler, cookies, csrf)
+
+	stateRes := doJSON(t, handler, http.MethodPost, "/api/sshguard/knock", `{"node_id":"node-a"}`, cookies, csrf)
+	stateOut := knockBody(t, stateRes)
+	stateRes.Body.Close()
+	if stateOut["port_drift"] != true || int(stateOut["login_port"].(float64)) != 28498 {
+		t.Fatalf("knock state must surface drift onto observed port 28498, got %v", stateOut)
+	}
+	if note, _ := stateOut["note"].(string); !strings.Contains(note, "tcp/28498") || !strings.Contains(note, "tcp/22") {
+		t.Fatalf("knock state note must explain the port drift, got %q", note)
+	}
+
+	revealRes := doJSON(t, handler, http.MethodPost, "/api/sshguard/knock/reveal",
+		`{"node_id":"node-a","step_up_grant":"`+grant+`"}`, cookies, csrf)
+	defer revealRes.Body.Close()
+	if revealRes.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(revealRes.Body)
+		t.Fatalf("reveal: want 200, got %d (%s)", revealRes.StatusCode, raw)
+	}
+	out := knockBody(t, revealRes)
+	if out["port_drift"] != true || int(out["login_port"].(float64)) != 28498 {
+		t.Fatalf("reveal must report port_drift and login_port=28498, got %v", out)
+	}
+	commands, _ := out["commands"].([]any)
+	if len(commands) != 2 {
+		t.Fatalf("want two commands, got %v", out["commands"])
+	}
+	for _, raw := range commands {
+		c, _ := raw.(map[string]any)
+		cmd, _ := c["command"].(string)
+		if !strings.Contains(cmd, "&& ssh -p 28498 root@") {
+			t.Fatalf("reveal command must use observed port 28498 when sshd moved off 22, got %q", cmd)
+		}
+	}
+	if note, _ := out["note"].(string); !strings.Contains(note, "tcp/28498") || !strings.Contains(note, "tcp/22") {
+		t.Fatalf("reveal note must warn about out-of-band port drift, got %q", note)
+	}
+
+	// Once sshd still listens on the planned port (even alongside legacy 22),
+	// keep the planned port and do not flag drift.
+	seedArmApproval(t, st, "approval_arm_58394", "node-a", model.ApprovalApplied, knockTestPorts, now.Add(4*time.Minute))
+	if _, _, err := st.UpsertGuardRealitySnapshot("", store.GuardRealitySnapshot{
+		Reality: model.GuardNodeReality{
+			NodeID:        "node-a",
+			CollectedAt:   now.Add(5 * time.Minute),
+			ForeignTables: []string{"inet lattice_knock"},
+			SSHD: &model.GuardSSHDFacts{
+				PasswordAuthentication: false,
+				PubkeyAuthentication:   true,
+				PermitRootLogin:        "without-password",
+				Ports:                  []int{22, 58394},
+				ObservedAt:             now.Add(5 * time.Minute),
+			},
+		},
+		ReceivedAt: now.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reveal2 := doJSON(t, handler, http.MethodPost, "/api/sshguard/knock/reveal",
+		`{"node_id":"node-a","step_up_grant":"`+grant+`"}`, cookies, csrf)
+	defer reveal2.Body.Close()
+	out2 := knockBody(t, reveal2)
+	if _, drifted := out2["port_drift"]; drifted {
+		t.Fatalf("planned port 58394 is still bound alongside 22; must not report drift: %v", out2)
+	}
+	for _, raw := range out2["commands"].([]any) {
+		c, _ := raw.(map[string]any)
+		cmd, _ := c["command"].(string)
+		if !strings.Contains(cmd, "&& ssh -p 58394 root@") {
+			t.Fatalf("must keep planned port 58394 when it is still live, got %q", cmd)
+		}
 	}
 }

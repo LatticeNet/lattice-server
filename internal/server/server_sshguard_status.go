@@ -255,7 +255,7 @@ func (s *Server) sshGuardNodeStatusFor(nodeID string, now time.Time) sshGuardNod
 		Revealable:     knockRevealable(ks.Knowledge),
 		RequiresStepUp: true,
 		Interactive:    true,
-		Note:           knockStateNoteWithGate(ks, out.KnockGate),
+		Note:           knockStateNoteWithReality(ks, out.KnockGate, observedSSHPorts(reality)),
 		ApprovalID:     ks.ApprovalID,
 	}
 	if ks.Knowledge == knockInstalled || ks.Knowledge == knockInstalledSuperseded {

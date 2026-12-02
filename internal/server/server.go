@@ -3505,7 +3505,7 @@ func (s *Server) agentReconfigureCommands(serverURL, nodeID string, launch model
 // download the binary of this tag. A branch ref here (main) once
 // paired a July installer with whatever binary was latest. Move it with each
 // stable agent cut; the site's release-pin check fails on a stale ref.
-const agentInstallerRef = "v0.3.9"
+const agentInstallerRef = "v0.3.10"
 
 func agentInstallScriptURL() string {
 	return "https://raw.githubusercontent.com/LatticeNet/lattice-node-agent/" + agentInstallerRef + "/scripts/install.sh"

@@ -352,12 +352,15 @@ func (s *Server) handleSSHGuardKnockState(w http.ResponseWriter, r *http.Request
 		return
 	}
 	state := s.sshGuardKnockStateFor(req.NodeID)
-	gate := sshGuardKnockGate(s.guardRealityForLint(req.NodeID))
+	reality := s.guardRealityForLint(req.NodeID)
+	gate := sshGuardKnockGate(reality)
+	observedPorts := observedSSHPorts(reality)
+	loginPort, portDrift := resolveKnockLoginPort(state, observedPorts)
 	out := map[string]any{
 		"ok":        true,
 		"node_id":   req.NodeID,
 		"knowledge": string(state.Knowledge),
-		"note":      knockStateNoteWithGate(state, gate),
+		"note":      knockStateNoteWithReality(state, gate, observedPorts),
 		// What the node itself reports: the inet lattice_knock table is on
 		// it right now. Independent of the approvals, so a gate the timer
 		// was supposed to remove and did not still shows as present.
@@ -392,12 +395,95 @@ func (s *Server) handleSSHGuardKnockState(w http.ResponseWriter, r *http.Request
 	if state.SSHPort > 0 {
 		out["ssh_port"] = state.SSHPort
 	}
+	if len(observedPorts) > 0 {
+		out["observed_ssh_ports"] = observedPorts
+	}
+	if portDrift {
+		out["login_port"] = loginPort
+		out["port_drift"] = true
+	}
 	// Mid-rotation: the arm kept the previous sequence alive and no confirm
 	// has retired it yet, so the knock the operator already holds still works.
 	if len(state.Sequence.PreviousPorts) > 0 && !state.Confirmed {
 		out["previous_honoured"] = true
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// observedSSHPorts returns the non-empty list of TCP ports sshd is currently
+// reported to be listening on. Prefers the explicit sshd facts probe and falls
+// back to tcp listeners bound by sshd/dropbear.
+func observedSSHPorts(reality *model.GuardNodeReality) []int {
+	if reality == nil {
+		return nil
+	}
+	if reality.SSHD != nil && len(reality.SSHD.Ports) > 0 {
+		ports := make([]int, 0, len(reality.SSHD.Ports))
+		seen := map[int]bool{}
+		for _, port := range reality.SSHD.Ports {
+			if port <= 0 || port > 65535 || seen[port] {
+				continue
+			}
+			seen[port] = true
+			ports = append(ports, port)
+		}
+		sort.Ints(ports)
+		if len(ports) > 0 {
+			return ports
+		}
+	}
+	return sshListeningPorts(reality)
+}
+
+// resolveKnockLoginPort picks the TCP port to print in a reveal login command
+// and reports whether the node's live sshd listener drifted away from the
+// governing arm plan.
+//
+// When sshd was moved out-of-band (for example by hand in /etc/ssh/sshd_config),
+// the governing arm's LoginPort still names the old port, so printing it hands
+// the operator a dead `ssh -p` command while the same page shows the new port.
+// When the arm's port is still among the live listeners, keep the arm's port
+// (the operator asked for that port, even if legacy 22 is also open). When the
+// arm's port is gone from the live listeners and at least one live port is
+// reported, use the lowest live port and mark drift so the note warns that
+// lattice_knock may still gate the planned port until SSH Guard is re-armed.
+func resolveKnockLoginPort(state sshGuardKnockState, observed []int) (port int, drifted bool) {
+	planned := sshguard.LoginPort(state.SSHPort, state.GatedPorts)
+	if len(observed) == 0 {
+		return planned, false
+	}
+	for _, p := range observed {
+		if p == planned {
+			return planned, false
+		}
+	}
+	return observed[0], true
+}
+
+func formatPortList(ports []int) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func knockStateNoteWithReality(state sshGuardKnockState, gatePresent bool, observed []int) string {
+	note := knockStateNoteWithGate(state, gatePresent)
+	if state.ParseError != "" {
+		return note
+	}
+	if state.Knowledge != knockInstalled && state.Knowledge != knockInstalledSuperseded {
+		return note
+	}
+	planned := sshguard.LoginPort(state.SSHPort, state.GatedPorts)
+	_, drifted := resolveKnockLoginPort(state, observed)
+	if !drifted {
+		return note
+	}
+	return note + " Note: sshd is now observed listening on tcp/" + formatPortList(observed) +
+		", whereas the governing SSH Guard plan targeted tcp/" + strconv.Itoa(planned) +
+		". The login command uses the observed port; re-arm SSH Guard so the knock gate and approval record match."
 }
 
 // handleSSHGuardRevealKnock returns the knock sequence once, to a person.
@@ -463,7 +549,10 @@ func (s *Server) handleSSHGuardRevealKnock(w http.ResponseWriter, r *http.Reques
 			"confirmed":   strconv.FormatBool(state.Confirmed),
 		},
 	})
-	gate := sshGuardKnockGate(s.guardRealityForLint(req.NodeID))
+	reality := s.guardRealityForLint(req.NodeID)
+	gate := sshGuardKnockGate(reality)
+	observedPorts := observedSSHPorts(reality)
+	loginPort, portDrift := resolveKnockLoginPort(state, observedPorts)
 	out := map[string]any{
 		"ok":          true,
 		"node_id":     req.NodeID,
@@ -472,7 +561,7 @@ func (s *Server) handleSSHGuardRevealKnock(w http.ResponseWriter, r *http.Reques
 		// The same sentence the state endpoint shows, so a sequence read out
 		// of a superseded record arrives with the caveat attached rather than
 		// looking like one the control plane watched apply.
-		"note":            knockStateNoteWithGate(state, gate),
+		"note":            knockStateNoteWithReality(state, gate, observedPorts),
 		"gate_present":    gate,
 		"confirmed":       state.Confirmed,
 		"ports":           state.Sequence.Ports,
@@ -482,11 +571,18 @@ func (s *Server) handleSSHGuardRevealKnock(w http.ResponseWriter, r *http.Reques
 		"address":         state.Address,
 		// The knock client first, then the form that needs only bash. Both
 		// are the plan's own commands, rendered by the same function.
-		"commands": state.Sequence.KnockCommands(state.Address, sshguard.LoginPort(state.SSHPort, state.GatedPorts), s.publicURL),
+		"commands": state.Sequence.KnockCommands(state.Address, loginPort, s.publicURL),
 		// What a rotation request hands back as rotate_from_sha256. Returned
 		// here and nowhere else: the ports are already in this response, and
 		// a digest of three ports is not a secret on its own.
 		"sequence_sha256": sshguard.KnockSequenceDigest(state.Sequence.Ports),
+	}
+	if len(observedPorts) > 0 {
+		out["observed_ssh_ports"] = observedPorts
+	}
+	if portDrift {
+		out["login_port"] = loginPort
+		out["port_drift"] = true
 	}
 	if len(state.Sequence.PreviousPorts) > 0 && !state.Confirmed {
 		out["previous_ports"] = state.Sequence.PreviousPorts

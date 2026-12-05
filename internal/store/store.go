@@ -2013,6 +2013,24 @@ func (s *Store) SetNodeProbeFacts(nodeID string, methods []string, refusals map[
 	return s.Save()
 }
 
+func (s *Store) SetNodeSealPublicKey(nodeID, sealPub string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.state.Nodes[nodeID]
+	if !ok {
+		return fmt.Errorf("node %q not found", nodeID)
+	}
+	if n.SealPublicKey == sealPub {
+		return nil
+	}
+	n.SealPublicKey = sealPub
+	s.state.Nodes[nodeID] = n
+	if s.runtimeBoltHot != nil {
+		_ = s.runtimeBoltHot.UpsertNode(n)
+	}
+	return s.Save()
+}
+
 func hostFactsDurableChanged(prev, next model.HostFacts) bool {
 	prevBoot, nextBoot := prev.BootTime, next.BootTime
 	prev.ReportedAt = time.Time{}

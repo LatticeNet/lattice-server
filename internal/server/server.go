@@ -2868,6 +2868,7 @@ type nodeView struct {
 	Labels              map[string]string       `json:"labels,omitempty"`
 	PillarRoles         []string                `json:"pillar_roles,omitempty"`
 	ReachabilitySpec    *model.NodeReachability `json:"reachability_spec,omitempty"`
+	SealPublicKey       string                  `json:"seal_public_key,omitempty"`
 	LatticeIdentityUUID string                  `json:"lattice_identity_uuid,omitempty"`
 	Name                string                  `json:"name"`
 	Comment             string                  `json:"comment,omitempty"`
@@ -2942,7 +2943,7 @@ func (s *Server) toNodeView(n model.Node) nodeView {
 	st := s.nodeStatusFor(n, now)
 	return nodeView{
 		Status: st.Status, StatusSince: st.Since, StatusReason: st.Reason,
-		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability,
+		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability, SealPublicKey: n.SealPublicKey,
 		LatticeIdentityUUID: n.LatticeIdentityUUID, Name: n.Name, Comment: n.Comment, Tags: n.Tags, Role: n.Role, Inventory: n.Inventory,
 		WireGuardIP: n.WireGuardIP, WireGuardPublicKey: n.WireGuardPublicKey,
 		WireGuardEndpoint: n.WireGuardEndpoint, WireGuardPort: n.WireGuardPort,
@@ -9877,6 +9878,9 @@ func (s *Server) handleAgentHello(w http.ResponseWriter, r *http.Request) {
 	if hostFacts, ok := normalizeHostFacts(req.HostFacts, s.now()); ok {
 		n.HostFacts = hostFacts
 	}
+	if spk := clampPrintable(req.SealPublicKey, 128); strings.HasPrefix(spk, "age1") {
+		n.SealPublicKey = spk
+	}
 	n.ProbeMethods, n.ProbeRefusals = normalizeProbeFacts(req.ProbeMethods, req.ProbeRefusals)
 	// The beacon report is replaced on every hello, as probe_methods are.
 	if facts := normalizeBeaconFacts(req.Beacon, s.now()); facts != nil {
@@ -9972,6 +9976,9 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.SetNodeProbeFacts(req.NodeID, methods, refusals); err != nil {
 			s.logger.Printf("agent probe facts for node %s not stored: %v", req.NodeID, err)
 		}
+	}
+	if spk := clampPrintable(req.SealPublicKey, 128); strings.HasPrefix(spk, "age1") && spk != old.SealPublicKey {
+		_ = s.store.SetNodeSealPublicKey(req.NodeID, spk)
 	}
 	s.noteBeaconFacts(req.NodeID, old.Beacon, req.Beacon)
 	if old.PublicIP != v4 || old.PublicIPv6 != v6 {
@@ -10467,18 +10474,19 @@ func (s *Server) validateTaskResultOutput(result model.TaskResult) error {
 }
 
 type agentAuthRequest struct {
-	NodeID       string          `json:"node_id"`
-	Version      string          `json:"version"`
-	Capabilities []string        `json:"capabilities"`
-	PublicIP     string          `json:"public_ip"`
-	PublicIPv6   string          `json:"public_ipv6"`
-	InternalIP   string          `json:"internal_ip"`
-	InternalIPv6 string          `json:"internal_ipv6"`
-	WireGuardIP  string          `json:"wireguard_ip"`
-	WGPublicKey  string          `json:"wireguard_public_key"`
-	WGEndpoint   string          `json:"wireguard_endpoint"`
-	WGPort       int             `json:"wireguard_port"`
-	HostFacts    model.HostFacts `json:"host_facts"`
+	NodeID        string          `json:"node_id"`
+	Version       string          `json:"version"`
+	Capabilities  []string        `json:"capabilities"`
+	PublicIP      string          `json:"public_ip"`
+	PublicIPv6    string          `json:"public_ipv6"`
+	InternalIP    string          `json:"internal_ip"`
+	InternalIPv6  string          `json:"internal_ipv6"`
+	WireGuardIP   string          `json:"wireguard_ip"`
+	WGPublicKey   string          `json:"wireguard_public_key"`
+	WGEndpoint    string          `json:"wireguard_endpoint"`
+	WGPort        int             `json:"wireguard_port"`
+	HostFacts     model.HostFacts `json:"host_facts"`
+	SealPublicKey string          `json:"seal_public_key,omitempty"`
 	// ProbeMethods and ProbeRefusals are the monitor kinds the agent runs
 	// and the ones its host refuses (design 29 M2a); absent from agents
 	// that predate them.
@@ -10540,6 +10548,8 @@ func normalizeHostFacts(in model.HostFacts, now time.Time) (model.HostFacts, boo
 		Arch:            clampPrintable(in.Arch, maxHostFactShort),
 		CPUModel:        clampPrintable(in.CPUModel, maxHostFactLong),
 		Virtualization:  clampPrintable(in.Virtualization, maxHostFactShort),
+		InitSystem:      clampPrintable(in.InitSystem, maxHostFactShort),
+		FlashStorage:    in.FlashStorage,
 	}
 	if in.CPUCores > 0 && in.CPUCores <= maxHostCPUCores {
 		out.CPUCores = in.CPUCores
@@ -10562,7 +10572,7 @@ func hostFactsEmpty(f model.HostFacts) bool {
 	return f.Hostname == "" && f.OS == "" && f.Platform == "" &&
 		f.PlatformVersion == "" && f.KernelVersion == "" && f.Arch == "" &&
 		f.CPUCores == 0 && f.CPUModel == "" && f.MemoryTotal == 0 &&
-		f.SwapTotal == 0 && f.Virtualization == "" && f.BootTime.IsZero() &&
+		f.SwapTotal == 0 && f.Virtualization == "" && f.InitSystem == "" && !f.FlashStorage && f.BootTime.IsZero() &&
 		f.ReportedAt.IsZero()
 }
 

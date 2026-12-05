@@ -65,8 +65,16 @@ type ExtractedBundle struct {
 // immutable tree. Existing cache entries are reused only after byte-for-byte
 // hash, size, type, mode, and tree membership validation against this extraction.
 func ExtractBundleV2(cacheDir string, manifest Manifest, artifact []byte, platform string, limits BundleLimits, policy TrustPolicy) (ExtractedBundle, error) {
-	if manifest.Schema != ManifestSchemaV2 {
-		return ExtractedBundle{}, errors.New("bundle extraction requires manifest schema v2")
+	return extractBundleWithVerify(cacheDir, manifest, artifact, platform, limits, policy, true)
+}
+
+func extractBundleForLoad(cacheDir string, manifest Manifest, artifact []byte, platform string, limits BundleLimits, policy TrustPolicy) (ExtractedBundle, error) {
+	return extractBundleWithVerify(cacheDir, manifest, artifact, platform, limits, policy, false)
+}
+
+func extractBundleWithVerify(cacheDir string, manifest Manifest, artifact []byte, platform string, limits BundleLimits, policy TrustPolicy, enforceSubkeyWindow bool) (ExtractedBundle, error) {
+	if !isManifestV2OrV3(manifest.Schema) {
+		return ExtractedBundle{}, errors.New("bundle extraction requires manifest schema v2 or v3")
 	}
 	if cacheDir == "" {
 		return ExtractedBundle{}, errors.New("bundle extraction requires a cache directory")
@@ -75,14 +83,16 @@ func ExtractBundleV2(cacheDir string, manifest Manifest, artifact []byte, platfo
 	if int64(len(artifact)) > limits.MaxCompressedBytes {
 		return ExtractedBundle{}, fmt.Errorf("bundle compressed size %d exceeds limit %d", len(artifact), limits.MaxCompressedBytes)
 	}
-	// VerifyManifest checks the compressed digest and trusted publisher signature;
-	// both complete before gzip.NewReader sees attacker-controlled bytes.
-	if err := VerifyManifest(manifest, artifact, policy); err != nil {
+	if err := verifyManifestWithMode(manifest, artifact, policy, enforceSubkeyWindow); err != nil {
 		return ExtractedBundle{}, err
 	}
-	runtimeEntry, ok := manifest.Runtime.Entrypoints[platform]
-	if !ok {
-		return ExtractedBundle{}, fmt.Errorf("manifest has no runtime entrypoint for platform %q", platform)
+	runtimeEntry := ""
+	if !isUIDomainRuntimeLess(manifest) {
+		var ok bool
+		runtimeEntry, ok = manifest.Runtime.Entrypoints[platform]
+		if !ok {
+			return ExtractedBundle{}, fmt.Errorf("manifest has no runtime entrypoint for platform %q", platform)
+		}
 	}
 
 	resolvedCache, err := prepareBundleCache(cacheDir)
@@ -108,8 +118,10 @@ func ExtractBundleV2(cacheDir string, manifest Manifest, artifact []byte, platfo
 	if err != nil {
 		return ExtractedBundle{}, err
 	}
-	if _, ok := inventory[runtimeEntry]; !ok {
-		return ExtractedBundle{}, fmt.Errorf("declared runtime entrypoint %q is missing from bundle", runtimeEntry)
+	if runtimeEntry != "" {
+		if _, ok := inventory[runtimeEntry]; !ok {
+			return ExtractedBundle{}, fmt.Errorf("declared runtime entrypoint %q is missing from bundle", runtimeEntry)
+		}
 	}
 	if manifest.UIRuntime != nil {
 		if _, ok := inventory[manifest.UIRuntime.Entrypoint]; !ok {
@@ -473,9 +485,13 @@ func secureDirectoryChain(root, leaf string) error {
 }
 
 func extractedBundleResult(root, runtimeEntry string, ui *UIRuntimeSpec, digest string, inventory map[string]BundleFile) ExtractedBundle {
+	rPath := ""
+	if runtimeEntry != "" {
+		rPath = filepath.Join(root, filepath.FromSlash(runtimeEntry))
+	}
 	result := ExtractedBundle{
 		Root:        root,
-		RuntimePath: filepath.Join(root, filepath.FromSlash(runtimeEntry)),
+		RuntimePath: rPath,
 		Digest:      strings.ToLower(digest),
 		Inventory:   cloneBundleInventory(inventory),
 	}
@@ -498,7 +514,7 @@ func cloneBundleInventory(in map[string]BundleFile) map[string]BundleFile {
 // tree after rechecking path components, type, mode, size, and digest. Callers
 // serve the returned immutable bytes rather than reopening a mutable path.
 func ReadVerifiedBundleFile(loaded Loaded, rel string) ([]byte, BundleFile, error) {
-	if loaded.Manifest.Schema != ManifestSchemaV2 || loaded.ExtractedRoot == "" || !safeBundlePath(rel) {
+	if !IsManifestV2OrV3(loaded.Manifest.Schema) || loaded.ExtractedRoot == "" || !safeBundlePath(rel) {
 		return nil, BundleFile{}, errors.New("invalid extracted bundle file request")
 	}
 	want, ok := loaded.Inventory[rel]

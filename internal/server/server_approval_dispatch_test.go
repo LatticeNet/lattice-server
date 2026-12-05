@@ -39,7 +39,6 @@ func TestEveryApprovalPluginHasADecidedDecisionScope(t *testing.T) {
 	// An entry here is a decision, not an omission: it says the plugin has no
 	// domain of its own beyond the apply itself.
 	intentionallyBare := map[string]string{
-		"wireguard":     "mesh config carries no authority the apply scope does not already imply",
 		lineChainPlugin: "linechain decisions are gated by the durable-protocol capability check",
 	}
 	for _, plugin := range approvalPlugins {
@@ -64,8 +63,6 @@ func TestEveryApprovalPluginHasADecidedApplyTimeout(t *testing.T) {
 	// a local write and a reload, with no download and no package manager.
 	intentionallyDefault := map[string]string{
 		"cftunnel":               "writes a config and reloads cloudflared",
-		"wireguard":              "writes a config and brings an interface up",
-		proxyCorePlugin:          "has its own runtime path and does not use this table",
 		singBoxLineUserPlugin:    "edits a user roster in place",
 		singBoxLineMetaPlugin:    "writes a metadata sidecar",
 		singBoxManagedLinePlugin: "writes a config fragment",

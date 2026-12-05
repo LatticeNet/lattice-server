@@ -24,12 +24,15 @@ type RouteMux interface {
 // endpoints inherit CSRF, rate limits, agent token checks, and RBAC scopes
 // without importing internal/server.
 type Deps struct {
-	Store        *Store
-	AgentAuth    func(r *http.Request, nodeID string) bool
-	WrapAgent    func(http.HandlerFunc) http.HandlerFunc
-	WrapRead     func(scope string, next http.HandlerFunc) http.HandlerFunc
-	CanReadCosts func(r *http.Request) bool // gates cost_totals inside /api/graph/summary
-	ProjectOnce  func()                     // optional lazy projection hook before read queries
+	Store             *Store
+	AgentAuth         func(r *http.Request, nodeID string) bool
+	ResolveNodeID     func(raw string) string // resolves legacy node alias -> canonical node_<id>
+	ExpectedNodeCount func() int              // authoritative fleet count for summary coverage gate
+	ProjectionErrors  func() int              // count of nodes that failed projection validation
+	WrapAgent         func(http.HandlerFunc) http.HandlerFunc
+	WrapRead          func(scope string, next http.HandlerFunc) http.HandlerFunc
+	CanReadCosts      func(r *http.Request) bool // gates cost_totals inside /api/graph/summary
+	ProjectOnce       func()                     // optional lazy projection hook before read queries
 }
 
 // Register wires the v1 fact ingestion and graph read endpoints onto mux.
@@ -84,6 +87,31 @@ func handleAgentFacts(w http.ResponseWriter, r *http.Request, deps Deps) {
 	if deps.AgentAuth == nil || !deps.AgentAuth(r, batch.NodeID) {
 		writeGraphError(w, http.StatusUnauthorized, string(model.APIErrorInvalidNodeToken), "invalid node token")
 		return
+	}
+	if deps.ResolveNodeID != nil {
+		if canonical := deps.ResolveNodeID(batch.NodeID); canonical != "" && canonical != batch.NodeID {
+			oldPrefix := ":" + batch.NodeID + "/"
+			newPrefix := ":" + canonical + "/"
+			oldNodeEnt := "node:" + batch.NodeID
+			newNodeEnt := "node:" + canonical
+			remap := func(id string) string {
+				if id == oldNodeEnt {
+					return newNodeEnt
+				}
+				return strings.Replace(id, oldPrefix, newPrefix, 1)
+			}
+			batch.NodeID = canonical
+			for i := range batch.Entities {
+				batch.Entities[i].ID = remap(batch.Entities[i].ID)
+			}
+			for i := range batch.Edges {
+				batch.Edges[i].From = remap(batch.Edges[i].From)
+				batch.Edges[i].To = remap(batch.Edges[i].To)
+			}
+			for i := range batch.Facts {
+				batch.Facts[i].Entity = remap(batch.Facts[i].Entity)
+			}
+		}
 	}
 	ack, err := deps.Store.IngestFactBatch(r.Context(), batch)
 	if err != nil {
@@ -209,6 +237,16 @@ func handleGraphSummary(w http.ResponseWriter, r *http.Request, deps Deps) {
 	if err != nil {
 		writeGraphError(w, http.StatusInternalServerError, "graph_query_failed", err.Error())
 		return
+	}
+	sum.ProjectedNodes = sum.EntityCounts["node"]
+	if deps.ExpectedNodeCount != nil {
+		sum.ExpectedNodes = deps.ExpectedNodeCount()
+		if sum.ExpectedNodes > sum.ProjectedNodes {
+			sum.MissingNodes = sum.ExpectedNodes - sum.ProjectedNodes
+		}
+	}
+	if deps.ProjectionErrors != nil {
+		sum.ProjectionErrors = deps.ProjectionErrors()
 	}
 	writeGraphJSON(w, http.StatusOK, sum)
 }

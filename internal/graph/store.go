@@ -49,8 +49,8 @@ const (
 	StatusUnknown     = "unknown"
 )
 
-// Closed relation vocabulary (Design 34). Traversal stays generic while
-// preventing ad-hoc relation sprawl.
+// Closed relation vocabulary (Design 34 + v3 edge/cloud extensions). Traversal
+// stays generic while preventing ad-hoc relation sprawl.
 var AllowedRelations = map[string]bool{
 	"runs_on":            true,
 	"listens_on":         true,
@@ -64,33 +64,60 @@ var AllowedRelations = map[string]bool{
 	"billed_by":          true,
 	"member_of":          true,
 	"grants":             true,
+	"routes_subnet":      true,
+	"bridges_to":         true,
+	"attached_to":        true,
 }
 
-// AllowedFactKeys is the strict key allowlist per Design 34. Secrets and raw
-// credentials are never allowed here; tokens/credentials appear only as
-// metadata (scope, expiry, fingerprint, reference ID).
+// AllowedFactKeys is the strict key allowlist per Design 34 + v3 sovereign
+// platform extensions. Secrets and raw credentials are never allowed here;
+// tokens/credentials appear only as metadata (scope, expiry, fingerprint,
+// reference ID).
 var AllowedFactKeys = map[string]bool{
-	"kernel.net_counters": true,
-	"socket.skmem":        true,
-	"nft.summary":         true,
-	"service.state":       true,
-	"service.presence":    true,
-	"tls.cert":            true,
-	"tls.not_after":       true,
-	"tls.fingerprint":     true,
-	"cost.monthly":        true,
-	"node.status":         true,
-	"node.role":           true,
-	"node.region":         true,
-	"node.provider":       true,
-	"node.kernel":         true,
-	"line.slot":           true,
-	"line.probe":          true,
-	"line.segment":        true,
-	"domain.dns":          true,
-	"token.expiry":        true,
-	"token.scope":         true,
-	"aws.sg":              true,
+	"kernel.net_counters":   true,
+	"kernel.sysctl":         true,
+	"socket.skmem":          true,
+	"nft.summary":           true,
+	"service.state":         true,
+	"service.presence":      true,
+	"tls.cert":              true,
+	"tls.not_after":         true,
+	"tls.fingerprint":       true,
+	"cost.monthly":          true,
+	"node.status":           true,
+	"node.role":             true,
+	"node.region":           true,
+	"node.provider":         true,
+	"node.kernel":           true,
+	"node.fitness":          true,
+	"node.reachability":     true,
+	"node.renewal_proof":    true,
+	"line.slot":             true,
+	"line.probe":            true,
+	"line.segment":          true,
+	"domain.dns":            true,
+	"token.expiry":          true,
+	"token.scope":           true,
+	"aws.sg":                true,
+	"aws.instance":          true,
+	"aws.snapshot_age":      true,
+	"cf.zone":               true,
+	"cf.r2_usage":           true,
+	"cf.r2_public":          true,
+	"wg.peer_handshake":     true,
+	"wg.rx_tx_bytes":        true,
+	"ts.gateway_status":     true,
+	"pub.route_health":      true,
+	"workload.unit_state":   true,
+	"workload.image_digest": true,
+	"backup.heartbeat":      true,
+	"net.routes":            true,
+	"net.interfaces":        true,
+	"net.nat_type":          true,
+	"edge.power":            true,
+	"edge.radio":            true,
+	"bridge.state":          true,
+	"sensor.reading":        true,
 }
 
 var (
@@ -212,6 +239,52 @@ func (s *Store) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// VacuumInto writes an atomic, consistent point-in-time copy of graph.db into
+// destPath without stopping the server or blocking concurrent readers.
+func (s *Store) VacuumInto(ctx context.Context, destPath string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_ = os.Remove(destPath)
+	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath)
+	return err
+}
+
+// DeleteNodeCascade purges all entities, edges, facts, cost lines, and
+// collector watermarks belonging to nodeID (e.g. on hard node decommission or
+// rekey cleanup).
+func (s *Store) DeleteNodeCascade(ctx context.Context, nodeID string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(nodeID) == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nodeEntity := "node:" + nodeID
+	srcPrefix := "agent:" + nodeID + "/%"
+	likeSubtree := "%:" + nodeID + "/%"
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM collector_state WHERE node_id = ?`, nodeID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fact_current WHERE entity = ? OR entity LIKE ? OR source LIKE ?`, nodeEntity, likeSubtree, srcPrefix); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM edge WHERE from_id = ? OR to_id = ? OR from_id LIKE ? OR to_id LIKE ? OR source LIKE ?`, nodeEntity, nodeEntity, likeSubtree, likeSubtree, srcPrefix); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cost_line WHERE entity = ? OR entity LIKE ?`, nodeEntity, likeSubtree); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM entity WHERE id = ? OR id LIKE ? OR source LIKE ?`, nodeEntity, likeSubtree, srcPrefix); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func dsn(path string) string {
@@ -650,7 +723,7 @@ func (s *Store) UpsertProjectedEntities(ctx context.Context, source string, enti
 	}
 	for _, e := range entities {
 		if !identRe.MatchString(e.ID) || !kindRe.MatchString(e.Kind) {
-			continue
+			return fmt.Errorf("graph projection %s: invalid entity id %q or kind %q", source, e.ID, e.Kind)
 		}
 		labelsJSON := "{}"
 		if len(e.Labels) > 0 {
@@ -953,16 +1026,20 @@ type CostSummaryRow struct {
 	LineCount  int    `json:"line_count"`
 }
 
-// GraphSummary provides high-level counts across entities, edges, drift, and
-// (when the caller holds inventory:read) multi-currency spend.
+// GraphSummary provides high-level counts across entities, edges, drift,
+// fleet coverage, and (when the caller holds inventory:read) multi-currency spend.
 type GraphSummary struct {
-	EntityCounts map[string]int   `json:"entity_counts"`
-	EdgeCount    int              `json:"edge_count"`
-	FreshFacts   int              `json:"fresh_facts"`
-	UnknownFacts int              `json:"unknown_facts"`
-	DriftCount   int              `json:"drift_count"`
-	CostPeriod   string           `json:"cost_period,omitempty"`
-	CostTotals   []CostSummaryRow `json:"cost_totals,omitempty"`
+	EntityCounts     map[string]int   `json:"entity_counts"`
+	ExpectedNodes    int              `json:"expected_nodes,omitempty"`
+	ProjectedNodes   int              `json:"projected_nodes,omitempty"`
+	MissingNodes     int              `json:"missing_nodes,omitempty"`
+	ProjectionErrors int              `json:"projection_errors,omitempty"`
+	EdgeCount        int              `json:"edge_count"`
+	FreshFacts       int              `json:"fresh_facts"`
+	UnknownFacts     int              `json:"unknown_facts"`
+	DriftCount       int              `json:"drift_count"`
+	CostPeriod       string           `json:"cost_period,omitempty"`
+	CostTotals       []CostSummaryRow `json:"cost_totals,omitempty"`
 }
 
 // QueryCostLines returns stored cost lines filtered by optional entity, period,

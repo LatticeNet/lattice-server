@@ -19,6 +19,7 @@
 package tracestore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -249,6 +250,17 @@ func (s *Store) Close() error {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// VacuumInto writes an atomic, consistent point-in-time copy of trace.db into
+// destPath without stopping the server.
+func (s *Store) VacuumInto(ctx context.Context, destPath string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_ = os.Remove(destPath)
+	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath)
+	return err
 }
 
 // Path returns the on-disk path of the database file.

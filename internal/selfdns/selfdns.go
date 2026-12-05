@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/applyskel"
 	"github.com/LatticeNet/lattice-server/internal/network"
 )
 
@@ -585,38 +586,38 @@ func ApplyScriptFromPlan(plan string) (string, error) {
 	b.WriteString("    false\n")
 	b.WriteString("  fi\n")
 	b.WriteString("}\n")
-	b.WriteString("trap 'rollback; cleanup_watchdog' ERR INT TERM HUP\n")
+	var applyBody strings.Builder
 	for _, zf := range artifacts.ZoneFiles {
-		b.WriteString(heredocWrite(zf.Path+".new", "LATTICE_SELF_DNS_ZONE_EOF", zf.Content))
-		b.WriteString("mv " + shellQuote(zf.Path+".new") + " " + shellQuote(zf.Path) + "\n")
+		applyBody.WriteString(heredocWrite(zf.Path+".new", "LATTICE_SELF_DNS_ZONE_EOF", zf.Content))
+		applyBody.WriteString("mv " + shellQuote(zf.Path+".new") + " " + shellQuote(zf.Path) + "\n")
 	}
-	b.WriteString(heredocWrite(CorefilePath+".new", "LATTICE_SELF_DNS_CORE_EOF", artifacts.Corefile))
-	b.WriteString("mv \"$CORE_CANDIDATE\" " + shellQuote(CorefilePath) + "\n")
-	b.WriteString("\"$COREDNS_BIN\" -conf " + shellQuote(CorefilePath) + " -plugins >/dev/null\n")
+	applyBody.WriteString(heredocWrite(CorefilePath+".new", "LATTICE_SELF_DNS_CORE_EOF", artifacts.Corefile))
+	applyBody.WriteString("mv \"$CORE_CANDIDATE\" " + shellQuote(CorefilePath) + "\n")
+	applyBody.WriteString("\"$COREDNS_BIN\" -conf " + shellQuote(CorefilePath) + " -plugins >/dev/null\n")
 	if firewall {
-		b.WriteString(heredocWrite(NFTGuardPath+".new", "LATTICE_SELF_DNS_NFT_EOF", artifacts.NFTRuleset))
-		b.WriteString("nft -c -f \"$NFT_CANDIDATE\"\n")
+		applyBody.WriteString(heredocWrite(NFTGuardPath+".new", "LATTICE_SELF_DNS_NFT_EOF", artifacts.NFTRuleset))
+		applyBody.WriteString("nft -c -f \"$NFT_CANDIDATE\"\n")
 		// One table only: a `flush ruleset` snapshot would take Docker's tables,
 		// SSH Guard's lattice_knock and every other tenant with it on rollback.
-		b.WriteString("{ echo 'add table inet lattice_guard'; echo 'delete table inet lattice_guard'; nft list table inet lattice_guard 2>/dev/null || true; } > \"$NFT_ROLLBACK\"\n")
-		b.WriteString("start_watchdog\n")
-		b.WriteString("nft -f \"$NFT_CANDIDATE\"\n")
-		b.WriteString("mv \"$NFT_CANDIDATE\" " + shellQuote(NFTGuardPath) + "\n")
+		applyBody.WriteString("{ echo 'add table inet lattice_guard'; echo 'delete table inet lattice_guard'; nft list table inet lattice_guard 2>/dev/null || true; } > \"$NFT_ROLLBACK\"\n")
+		applyBody.WriteString("start_watchdog\n")
+		applyBody.WriteString("nft -f \"$NFT_CANDIDATE\"\n")
+		applyBody.WriteString("mv \"$NFT_CANDIDATE\" " + shellQuote(NFTGuardPath) + "\n")
 	} else {
-		b.WriteString("start_watchdog\n")
+		applyBody.WriteString("start_watchdog\n")
 	}
 	serviceExec := "/usr/bin/env coredns"
 	if artifacts.CoreDNSBinary != nil && artifacts.CoreDNSBinary.Enabled() {
 		serviceExec = CoreDNSPath
 	}
-	b.WriteString(heredocWrite("/etc/systemd/system/lattice-selfdns.service", "LATTICE_SELF_DNS_UNIT_EOF", serviceUnit(serviceExec)))
-	b.WriteString("chmod 0644 \"$UNIT\"\n")
-	b.WriteString("systemctl daemon-reload\n")
-	b.WriteString("systemctl enable --now lattice-selfdns.service\n")
-	b.WriteString("systemctl restart lattice-selfdns.service\n")
-	b.WriteString("systemctl is-active --quiet lattice-selfdns.service\n")
-	b.WriteString("assert_watchdog_clean\n")
-	b.WriteString("trap - ERR INT TERM HUP\n")
+	applyBody.WriteString(heredocWrite("/etc/systemd/system/lattice-selfdns.service", "LATTICE_SELF_DNS_UNIT_EOF", serviceUnit(serviceExec)))
+	applyBody.WriteString("chmod 0644 \"$UNIT\"\n")
+	applyBody.WriteString("systemctl daemon-reload\n")
+	applyBody.WriteString("systemctl enable --now lattice-selfdns.service\n")
+	applyBody.WriteString("systemctl restart lattice-selfdns.service\n")
+	applyBody.WriteString("systemctl is-active --quiet lattice-selfdns.service\n")
+	applyBody.WriteString("assert_watchdog_clean\n")
+	b.WriteString(applyskel.WrapPOSIXExitGuard("rollback\ncleanup_watchdog", applyBody.String()))
 	b.WriteString("cleanup_watchdog\n")
 	b.WriteString("rm -rf \"$CONFIG_BACKUP\"\n")
 	b.WriteString("echo 'lattice selfdns: applied and verified'\n")

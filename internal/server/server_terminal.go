@@ -814,10 +814,12 @@ func (s *Server) handleAgentTerminalSessions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	nodeID := r.URL.Query().Get("node_id")
-	if _, ok := s.authenticateNode(r, nodeID, bearerToken(r)); !ok {
+	node, ok := s.authenticateNode(r, nodeID, bearerToken(r))
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	nodeID = node.ID
 	sessions := s.terminalBroker.pendingForAgent(nodeID, s.now())
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -835,10 +837,12 @@ func (s *Server) handleAgentTerminalSessionPath(w http.ResponseWriter, r *http.R
 			return
 		}
 		nodeID := r.URL.Query().Get("node_id")
-		if _, ok := s.authenticateNode(r, nodeID, bearerToken(r)); !ok {
+		node, ok := s.authenticateNode(r, nodeID, bearerToken(r))
+		if !ok {
 			writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 			return
 		}
+		nodeID = node.ID
 		cursor := parseInt64Query(r, "cursor")
 		session, inputs, ok := s.terminalBroker.inputsAfter(sessionID, nodeID, cursor, s.now())
 		if !ok {
@@ -860,10 +864,12 @@ func (s *Server) handleAgentTerminalSessionPath(w http.ResponseWriter, r *http.R
 		if !decodeAgentJSON(w, r, &req) {
 			return
 		}
-		if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+		node, ok := s.authenticateAgentRequest(r, req.NodeID)
+		if !ok {
 			writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 			return
 		}
+		req.NodeID = node.ID
 		session, err := s.terminalBroker.agentUpdate(sessionID, req.NodeID, req.Status, req.Error, req.Events, s.now())
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)

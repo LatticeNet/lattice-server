@@ -782,10 +782,12 @@ func (s *Server) traceAgentSessionFor(nodeID string, sess model.TraceSession) (m
 
 func (s *Server) handleAgentTraceConfig(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	if _, ok := s.authenticateNode(r, nodeID, bearerToken(r)); !ok {
+	node, ok := s.authenticateNode(r, nodeID, bearerToken(r))
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	nodeID = node.ID
 	if s.traceStore == nil {
 		// Tracing off means "collect nothing", expressed as a disabled policy
 		// rather than an error, so an older or newer agent behaves the same.
@@ -815,10 +817,13 @@ func (s *Server) handleAgentTrace(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, traceBatchBodyLimit, false) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	rawReqNodeID := req.NodeID
+	req.NodeID = node.ID
 	if s.traceStore == nil {
 		writeError(w, http.StatusServiceUnavailable, apiError(model.APIErrorInternal, "connection tracing is not enabled"))
 		return
@@ -835,18 +840,18 @@ func (s *Server) handleAgentTrace(w http.ResponseWriter, r *http.Request) {
 	}
 	// Fail closed on cross-node writes: a node may only report its own traffic.
 	for i := range req.Batch.Records {
-		if req.Batch.Records[i].NodeID != "" && req.Batch.Records[i].NodeID != req.NodeID {
+		if req.Batch.Records[i].NodeID != "" && req.Batch.Records[i].NodeID != rawReqNodeID && req.Batch.Records[i].NodeID != node.ID {
 			writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "record node_id does not match the reporting node"))
 			return
 		}
-		req.Batch.Records[i].NodeID = req.NodeID
+		req.Batch.Records[i].NodeID = node.ID
 	}
 	for i := range req.Batch.Lines {
-		if req.Batch.Lines[i].NodeID != "" && req.Batch.Lines[i].NodeID != req.NodeID {
+		if req.Batch.Lines[i].NodeID != "" && req.Batch.Lines[i].NodeID != rawReqNodeID && req.Batch.Lines[i].NodeID != node.ID {
 			writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "line node_id does not match the reporting node"))
 			return
 		}
-		req.Batch.Lines[i].NodeID = req.NodeID
+		req.Batch.Lines[i].NodeID = node.ID
 	}
 	// A line may only join a session that actually targeted this node.
 	//

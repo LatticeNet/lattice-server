@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,66 +30,75 @@ var (
 	// non-empty: a store whose entries were all deleted looks identical to one
 	// that never migrated, and re-running the migration against the stale JSON
 	// copy would resurrect exactly those deletions.
-	boltKeyKVStaticMigrated    = []byte("kv_static_migrated")
-	boltBucketUsers            = []byte("users")
-	boltBucketTokens           = []byte("tokens")
-	boltBucketNodes            = []byte("nodes")
-	boltBucketTasks            = []byte("tasks")
-	boltBucketResults          = []byte("results")
-	boltBucketAudit            = []byte("audit")
-	boltBucketKV               = []byte("kv")
-	boltBucketPluginSecrets    = []byte("plugin_secrets")
-	boltBucketVpnUsers         = []byte("vpn_users")
-	boltBucketVpnUserSecrets   = []byte("vpn_user_secrets")
-	boltBucketManagedLines     = []byte("managed_lines")
-	boltBucketManagedSecrets   = []byte("managed_line_secrets")
-	boltBucketLineChains       = []byte("line_chain_definitions")
-	boltBucketLineAttempts     = []byte("line_chain_attempts")
-	boltBucketLineAudit        = []byte("line_chain_audit_evidence")
-	boltBucketStatic           = []byte("static")
-	boltBucketStorageBuckets   = []byte("storage_buckets")
-	boltBucketStorageBindings  = []byte("storage_bindings")
-	boltBucketStorageTokens    = []byte("storage_tokens")
-	boltBucketPlugins          = []byte("plugins")
-	boltBucketApprovals        = []byte("approvals")
-	boltBucketSessions         = []byte("sessions")
-	boltBucketDDNS             = []byte("ddns")
-	boltBucketMonitors         = []byte("monitors")
-	boltBucketMonResults       = []byte("monitor_results")
-	boltBucketMonResultRows    = []byte("monitor_result_rows")
-	boltBucketMonResultLatest  = []byte("monitor_result_latest")
-	boltBucketMonRollupFine    = []byte("monitor_rollup_fine")
-	boltBucketMonRollupCoarse  = []byte("monitor_rollup_coarse")
-	boltBucketLogSources       = []byte("log_sources")
-	boltBucketNotifyChannels   = []byte("notify_channels")
-	boltBucketNotifyRules      = []byte("notify_rules")
-	boltBucketTunnels          = []byte("tunnels")
-	boltBucketMachineProfiles  = []byte("machine_profiles")
-	boltBucketMachineVendors   = []byte("machine_vendors")
-	boltBucketNFTInputs        = []byte("nft_inputs")
-	boltBucketGuardReality     = []byte("guard_reality_snapshots")
-	boltBucketSingBoxLiveness  = []byte("singbox_liveness")
-	boltBucketNodeOfflineAlert = []byte("node_offline_alerts")
-	boltBucketLineTemplates    = []byte("line_client_templates")
-	boltBucketDNSDeployments   = []byte("dns_deployments")
-	boltBucketNetPolicies      = []byte("net_policies")
-	boltBucketGroups           = []byte("groups")
-	boltBucketGroupPolicies    = []byte("group_policies")
-	boltBucketGeoRouting       = []byte("geo_routing")
-	boltBucketAgentUpdates     = []byte("agent_updates")
-	boltBucketProxyInbounds    = []byte("proxy_inbounds")
-	boltBucketProxyUsers       = []byte("proxy_users")
-	boltBucketSubShares        = []byte("subscription_shares")
-	boltBucketSubSnapshots     = []byte("subscription_snapshots")
-	boltBucketProxyProfiles    = []byte("proxy_profiles")
-	boltBucketProxyUsage       = []byte("proxy_usage")
-	boltBucketUsageDayNode     = []byte("usage_day_node")
-	boltBucketUsageDayUser     = []byte("usage_day_user")
-	boltBucketNodeStatusEvents = []byte("node_status_events")
-	boltBucketTOTPChallenges   = []byte("totp_challenges")
-	boltBucketOIDCProviders    = []byte("oidc_providers")
-	boltBucketOIDCIdentities   = []byte("oidc_identities")
-	boltBucketOIDCAuthStates   = []byte("oidc_auth_states")
+	// boltKeyKVStaticMigrated records that KV and Static have been moved out of
+	// the JSON state. The move cannot be inferred from the buckets being
+	// non-empty: a store whose entries were all deleted looks identical to one
+	// that never migrated, and re-running the migration against the stale JSON
+	// copy would resurrect exactly those deletions.
+	boltKeyKVStaticMigrated = []byte("kv_static_migrated")
+	// boltKeyAuditValidatedCursor records the highest sequence key in boltBucketAudit
+	// already verified on a previous clean open so startup validates only newly
+	// appended records instead of decoding 1.7M+ immutable historical rows on every boot.
+	boltKeyAuditValidatedCursor = []byte("audit_validated_cursor_v1")
+	boltBucketUsers             = []byte("users")
+	boltBucketTokens            = []byte("tokens")
+	boltBucketNodes             = []byte("nodes")
+	boltBucketTasks             = []byte("tasks")
+	boltBucketResults           = []byte("results")
+	boltBucketAudit             = []byte("audit")
+	boltBucketKV                = []byte("kv")
+	boltBucketPluginSecrets     = []byte("plugin_secrets")
+	boltBucketVpnUsers          = []byte("vpn_users")
+	boltBucketVpnUserSecrets    = []byte("vpn_user_secrets")
+	boltBucketManagedLines      = []byte("managed_lines")
+	boltBucketManagedSecrets    = []byte("managed_line_secrets")
+	boltBucketLineChains        = []byte("line_chain_definitions")
+	boltBucketLineAttempts      = []byte("line_chain_attempts")
+	boltBucketLineAudit         = []byte("line_chain_audit_evidence")
+	boltBucketStatic            = []byte("static")
+	boltBucketStorageBuckets    = []byte("storage_buckets")
+	boltBucketStorageBindings   = []byte("storage_bindings")
+	boltBucketStorageTokens     = []byte("storage_tokens")
+	boltBucketPlugins           = []byte("plugins")
+	boltBucketApprovals         = []byte("approvals")
+	boltBucketSessions          = []byte("sessions")
+	boltBucketDDNS              = []byte("ddns")
+	boltBucketMonitors          = []byte("monitors")
+	boltBucketMonResults        = []byte("monitor_results")
+	boltBucketMonResultRows     = []byte("monitor_result_rows")
+	boltBucketMonResultLatest   = []byte("monitor_result_latest")
+	boltBucketMonRollupFine     = []byte("monitor_rollup_fine")
+	boltBucketMonRollupCoarse   = []byte("monitor_rollup_coarse")
+	boltBucketLogSources        = []byte("log_sources")
+	boltBucketNotifyChannels    = []byte("notify_channels")
+	boltBucketNotifyRules       = []byte("notify_rules")
+	boltBucketTunnels           = []byte("tunnels")
+	boltBucketMachineProfiles   = []byte("machine_profiles")
+	boltBucketMachineVendors    = []byte("machine_vendors")
+	boltBucketNFTInputs         = []byte("nft_inputs")
+	boltBucketGuardReality      = []byte("guard_reality_snapshots")
+	boltBucketSingBoxLiveness   = []byte("singbox_liveness")
+	boltBucketNodeOfflineAlert  = []byte("node_offline_alerts")
+	boltBucketLineTemplates     = []byte("line_client_templates")
+	boltBucketDNSDeployments    = []byte("dns_deployments")
+	boltBucketNetPolicies       = []byte("net_policies")
+	boltBucketGroups            = []byte("groups")
+	boltBucketGroupPolicies     = []byte("group_policies")
+	boltBucketGeoRouting        = []byte("geo_routing")
+	boltBucketAgentUpdates      = []byte("agent_updates")
+	boltBucketProxyInbounds     = []byte("proxy_inbounds")
+	boltBucketProxyUsers        = []byte("proxy_users")
+	boltBucketSubShares         = []byte("subscription_shares")
+	boltBucketSubSnapshots      = []byte("subscription_snapshots")
+	boltBucketProxyProfiles     = []byte("proxy_profiles")
+	boltBucketProxyUsage        = []byte("proxy_usage")
+	boltBucketUsageDayNode      = []byte("usage_day_node")
+	boltBucketUsageDayUser      = []byte("usage_day_user")
+	boltBucketNodeStatusEvents  = []byte("node_status_events")
+	boltBucketTOTPChallenges    = []byte("totp_challenges")
+	boltBucketOIDCProviders     = []byte("oidc_providers")
+	boltBucketOIDCIdentities    = []byte("oidc_identities")
+	boltBucketOIDCAuthStates    = []byte("oidc_auth_states")
 )
 
 var boltKeySubscriptionHotAuthority = []byte("subscription_hot_authority_v1")
@@ -547,7 +558,11 @@ func OpenBoltState(path string, cph secret.Cipher) (*BoltStateStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 2 * time.Second})
+	db, err := bolt.Open(path, 0o600, &bolt.Options{
+		Timeout:        2 * time.Second,
+		FreelistType:   bolt.FreelistMapType,
+		NoFreelistSync: true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -590,6 +605,24 @@ func (bs *BoltStateStore) Close() error {
 	err := bs.db.Close()
 	bs.db = nil
 	return err
+}
+
+// WriteSnapshot streams a consistent read-only point-in-time copy of state-hot.db
+// to w via bbolt Tx.WriteTo without blocking concurrent readers or writers.
+func (bs *BoltStateStore) WriteSnapshot(w io.Writer) (int64, error) {
+	tx, err := bs.BeginReadSnapshot()
+	if err != nil || tx == nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return tx.WriteTo(w)
+}
+
+func (bs *BoltStateStore) BeginReadSnapshot() (*bolt.Tx, error) {
+	if bs == nil || bs.db == nil {
+		return nil, nil
+	}
+	return bs.db.Begin(false)
 }
 
 func (bs *BoltStateStore) ensureBuckets() error {
@@ -898,12 +931,58 @@ func (bs *BoltStateStore) ExportStateWithoutAudit() (State, error) {
 // check: the log is append-only, so records already read cannot change under
 // a running process, and repeating the walk on a health probe buys nothing.
 func (bs *BoltStateStore) ValidateAuditLog() error {
-	return bs.db.View(func(tx *bolt.Tx) error {
+	var verifiedThrough []byte
+	var needBookmarkUpdate bool
+	err := bs.db.View(func(tx *bolt.Tx) error {
 		if err := checkBoltVersion(tx); err != nil {
 			return err
 		}
-		return validateAuditDecodable(tx)
+		b := tx.Bucket(boltBucketAudit)
+		if b == nil {
+			return nil
+		}
+		var resumeAfter []byte
+		if meta := tx.Bucket(boltBucketMeta); meta != nil {
+			resumeAfter = meta.Get(boltKeyAuditValidatedCursor)
+		}
+		c := b.Cursor()
+		var k, v []byte
+		if len(resumeAfter) > 0 {
+			fk, fv := c.Seek(resumeAfter)
+			if fk != nil && string(fk) == string(resumeAfter) {
+				// Confirm the bookmarked record itself still decodes before skipping
+				// everything earlier.
+				var anchorEv model.AuditEvent
+				if err := json.Unmarshal(fv, &anchorEv); err != nil {
+					return fmt.Errorf("decode %s[%s]: %w", boltBucketAudit, string(fk), err)
+				}
+				k, v = c.Next()
+			} else {
+				k, v = c.First()
+			}
+		} else {
+			k, v = c.First()
+		}
+		for ; k != nil; k, v = c.Next() {
+			var event model.AuditEvent
+			if err := json.Unmarshal(v, &event); err != nil {
+				return fmt.Errorf("decode %s[%s]: %w", boltBucketAudit, string(k), err)
+			}
+			verifiedThrough = append(verifiedThrough[:0], k...)
+			needBookmarkUpdate = true
+		}
+		return nil
 	})
+	if err != nil || !needBookmarkUpdate || len(verifiedThrough) == 0 {
+		return err
+	}
+	_ = bs.db.Update(func(tx *bolt.Tx) error {
+		if meta := tx.Bucket(boltBucketMeta); meta != nil {
+			return meta.Put(boltKeyAuditValidatedCursor, verifiedThrough)
+		}
+		return nil
+	})
+	return nil
 }
 
 func (bs *BoltStateStore) exportState(migrate, includeAudit bool) (State, error) {
@@ -1252,6 +1331,122 @@ func (bs *BoltStateStore) UpsertNode(n model.Node) error {
 			return err
 		}
 		return putRecord(tx, boltBucketNodes, n.ID, n)
+	})
+}
+
+func (bs *BoltStateStore) DeleteNodeRecord(nodeID string) error {
+	return bs.db.Update(func(tx *bolt.Tx) error {
+		if err := checkBoltVersion(tx); err != nil {
+			return err
+		}
+		if err := deleteRecord(tx, boltBucketNodes, nodeID); err != nil {
+			return err
+		}
+		if err := deleteRecord(tx, boltBucketProxyProfiles, nodeID); err != nil {
+			return err
+		}
+		if err := deleteRecord(tx, boltBucketProxyUsage, nodeID); err != nil {
+			return err
+		}
+		prefix, err := usageDayPrefix(nodeID)
+		if err != nil {
+			return err
+		}
+		for _, bName := range [][]byte{boltBucketUsageDayNode, boltBucketNodeStatusEvents} {
+			b := tx.Bucket(bName)
+			if b == nil {
+				continue
+			}
+			var keys [][]byte
+			c := b.Cursor()
+			for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+				keys = append(keys, append([]byte(nil), k...))
+			}
+			for _, k := range keys {
+				if err := b.Delete(k); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (bs *BoltStateStore) RekeyNodeHotRecords(oldID, newID string, moved model.Node) error {
+	return bs.db.Update(func(tx *bolt.Tx) error {
+		if err := checkBoltVersion(tx); err != nil {
+			return err
+		}
+		if err := putRecord(tx, boltBucketNodes, newID, moved); err != nil {
+			return err
+		}
+		if err := deleteRecord(tx, boltBucketNodes, oldID); err != nil {
+			return err
+		}
+		var prof model.ProxyNodeProfile
+		if ok, err := getRecord(tx, boltBucketProxyProfiles, oldID, &prof); err != nil {
+			return err
+		} else if ok {
+			prof.NodeID = newID
+			if err := putRecord(tx, boltBucketProxyProfiles, newID, prof); err != nil {
+				return err
+			}
+			_ = deleteRecord(tx, boltBucketProxyProfiles, oldID)
+		}
+		var snap model.ProxyUsageSnapshot
+		if ok, err := getRecord(tx, boltBucketProxyUsage, oldID, &snap); err != nil {
+			return err
+		} else if ok {
+			snap.NodeID = newID
+			if err := putRecord(tx, boltBucketProxyUsage, newID, snap); err != nil {
+				return err
+			}
+			_ = deleteRecord(tx, boltBucketProxyUsage, oldID)
+		}
+		oldPrefix, err := usageDayPrefix(oldID)
+		if err != nil {
+			return err
+		}
+		if b := tx.Bucket(boltBucketUsageDayNode); b != nil {
+			var keys [][]byte
+			c := b.Cursor()
+			for k, _ := c.Seek(oldPrefix); k != nil && bytes.HasPrefix(k, oldPrefix); k, _ = c.Next() {
+				keys = append(keys, append([]byte(nil), k...))
+			}
+			for _, k := range keys {
+				rawKey, err := stringFromBoltKey(k)
+				if err != nil {
+					continue
+				}
+				var row UsageDayNode
+				if err := json.Unmarshal(b.Get(k), &row); err == nil {
+					row.NodeID = newID
+					_, suffix, _ := strings.Cut(rawKey, "/")
+					_ = putRecord(tx, boltBucketUsageDayNode, newID+"/"+suffix, row)
+				}
+				_ = b.Delete(k)
+			}
+		}
+		if b := tx.Bucket(boltBucketNodeStatusEvents); b != nil {
+			var keys [][]byte
+			c := b.Cursor()
+			for k, _ := c.Seek(oldPrefix); k != nil && bytes.HasPrefix(k, oldPrefix); k, _ = c.Next() {
+				keys = append(keys, append([]byte(nil), k...))
+			}
+			for _, k := range keys {
+				rawKey, err := stringFromBoltKey(k)
+				if err != nil {
+					continue
+				}
+				var ev NodeStatusEvent
+				if err := json.Unmarshal(b.Get(k), &ev); err == nil {
+					_, suffix, _ := strings.Cut(rawKey, "/")
+					_ = putRecord(tx, boltBucketNodeStatusEvents, newID+"/"+suffix, ev)
+				}
+				_ = b.Delete(k)
+			}
+		}
+		return nil
 	})
 }
 

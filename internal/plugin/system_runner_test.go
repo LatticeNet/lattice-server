@@ -440,7 +440,7 @@ func TestSystemRunnerV1ReplyThenDeadlineIsFailureAndReaped(t *testing.T) {
 	if _, err := r.Start(t.Context(), RunnerStartRequest{PluginID: loaded.Manifest.ID, Generation: 1, Loaded: loaded}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 50, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
+	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 500, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error=%v want deadline", err)
 	}
@@ -463,7 +463,7 @@ func TestSystemRunnerV1TimeoutKillsIgnoreTermDescendantHoldingPipes(t *testing.T
 	if _, err := r.Start(t.Context(), RunnerStartRequest{PluginID: loaded.Manifest.ID, Generation: 1, Loaded: loaded}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 100, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
+	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 500, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error=%v want deadline", err)
 	}

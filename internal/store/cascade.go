@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -154,6 +155,9 @@ func (s *Store) DeleteNode(nodeID string) (NodeCascadeReport, bool, error) {
 	committed, err := s.persistState(s.jsonPersistStateFrom(staged))
 	if committed {
 		s.state = staged
+		if s.runtimeBoltHot != nil {
+			_ = s.runtimeBoltHot.DeleteNodeRecord(nodeID)
+		}
 		// Its incidents go once the node is gone, so a node enrolled again
 		// under the same id starts with no open problem and owes no
 		// recovery. They go after the commit: before it, a failed commit
@@ -693,6 +697,49 @@ func (s *Store) buildNodeCascadeLocked(nodeID string, mutate bool) (NodeCascadeR
 		for hash, t := range s.state.LineClientTemplates {
 			if t.NodeID == nodeID {
 				delete(s.state.LineClientTemplates, hash)
+			}
+		}
+	}
+
+	// Step 17f: purge remaining composite maps (NodeCapabilities, TaskExecContexts,
+	// TaskTargetStates, UsageDayNodes, NodeStatusEvents, WGMemberships, sg-legacy-*)
+	// and clear any NodeAliases pointing to this deleted node.
+	if mutate {
+		for k, capRec := range s.state.NodeCapabilities {
+			if capRec.NodeID == nodeID {
+				delete(s.state.NodeCapabilities, k)
+			}
+		}
+		for k, ctx := range s.state.TaskExecContexts {
+			if ctx.NodeID == nodeID {
+				delete(s.state.TaskExecContexts, k)
+			}
+		}
+		for k, ts := range s.state.TaskTargetStates {
+			if ts.NodeID == nodeID {
+				delete(s.state.TaskTargetStates, k)
+			}
+		}
+		nodeDayPrefix := nodeID + "/"
+		for k := range s.state.UsageDayNodes {
+			if strings.HasPrefix(k, nodeDayPrefix) {
+				delete(s.state.UsageDayNodes, k)
+			}
+		}
+		for k := range s.state.NodeStatusEvents {
+			if strings.HasPrefix(k, nodeDayPrefix) {
+				delete(s.state.NodeStatusEvents, k)
+			}
+		}
+		for k, wm := range s.state.WGMemberships {
+			if wm.NodeID == nodeID {
+				delete(s.state.WGMemberships, k)
+			}
+		}
+		delete(s.state.SecurityGroups, "sg-legacy-"+nodeID)
+		for alias, target := range s.state.NodeAliases {
+			if alias == nodeID || target == nodeID {
+				delete(s.state.NodeAliases, alias)
 			}
 		}
 	}

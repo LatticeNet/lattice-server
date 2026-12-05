@@ -65,7 +65,7 @@ func (s *Server) handlePluginContributions(w http.ResponseWriter, r *http.Reques
 
 func pluginUIRuntimeForLoaded(loaded plugin.Loaded) *pluginUIRuntimeView {
 	ui := loaded.Manifest.UIRuntime
-	if loaded.Manifest.Schema != plugin.ManifestSchemaV2 || ui == nil || loaded.ArtifactDigest == "" {
+	if !plugin.IsManifestV2OrV3(loaded.Manifest.Schema) || ui == nil || loaded.ArtifactDigest == "" {
 		return nil
 	}
 	return &pluginUIRuntimeView{
@@ -315,7 +315,7 @@ func (s *Server) handlePluginCall(w http.ResponseWriter, r *http.Request, p prin
 	}
 	dispatch := func() {
 		switch {
-		case loadedOK && loaded.Manifest.Schema == plugin.ManifestSchemaV2:
+		case loadedOK && plugin.IsManifestV2OrV3(loaded.Manifest.Schema):
 			out, err = s.dispatchV2PluginCall(ctx, loaded, req.ID, req.Service, req.Method, payload, operatorTargets)
 		case s.pluginRPC == nil:
 			err = errors.New("plugin rpc bus unavailable")
@@ -639,7 +639,7 @@ func (s *Server) pluginCallTimeoutsMS(pluginID string, contracts []plugin.Interf
 
 func (s *Server) pluginMethodBudget(pluginID, service, method string) *plugin.InvokeBudgetSpec {
 	loaded, ok := s.loadedPlugin(pluginID)
-	if !ok || loaded.Manifest.Schema != plugin.ManifestSchemaV2 {
+	if !ok || !plugin.IsManifestV2OrV3(loaded.Manifest.Schema) {
 		return nil
 	}
 	contract, ok := loaded.Manifest.InterfaceFor(service)

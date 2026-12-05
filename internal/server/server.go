@@ -35,6 +35,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/applyskel"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/cftunnel"
@@ -1690,6 +1691,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(agentBinaryPathPrefix, s.withAgentLimit(s.handleAgentBinary))
 	mux.HandleFunc(agentPrefetchPathPrefix, s.withAgentLimit(s.handleAgentPrefetchBinary))
 	s.registerGraphRoutes(mux)
+	s.registerSovereignV3Routes(mux)
 	// Self-monitoring (metrics.db): a node's long-term history is a node
 	// read; the control plane's own internals need a full administrator,
 	// which the handlers check (server_selfmon_api.go).
@@ -1904,7 +1906,14 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	} else {
 		checks["audit_wal"] = walCheck
 	}
-	writeJSON(w, code, map[string]any{"status": status, "checks": checks})
+	respBody := map[string]any{"status": status, "checks": checks}
+	if lease := s.activeWitnessMaintenanceLease(s.now()); lease != nil {
+		respBody["witness_lease"] = lease
+		if raw, err := json.Marshal(lease); err == nil {
+			w.Header().Set("X-Lattice-Witness-Lease", base64.StdEncoding.EncodeToString(raw))
+		}
+	}
+	writeJSON(w, code, respBody)
 }
 
 // auditWALReadiness turns the last chain walk into a readiness line, and says
@@ -2234,6 +2243,10 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 			auth.DummyVerify(secret)
 			return principal{}, errors.New("invalid bearer token")
 		}
+		if !token.ExpiresAt.IsZero() && !s.now().Before(token.ExpiresAt) {
+			auth.DummyVerify(secret)
+			return principal{}, errors.New("bearer token expired")
+		}
 		if !auth.VerifySecret(token.TokenHash, secret) {
 			return principal{}, errors.New("invalid bearer token")
 		}
@@ -2241,10 +2254,11 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 			Principal: rbac.Principal{
 				ActorID:         token.ActorID,
 				TokenID:         token.ID,
+				TokenTier:       token.Tier,
 				Scopes:          token.Scopes,
 				ServerAllowlist: token.ServerAllowlist,
 			},
-			CorrelationID: requestIDFromRequest(r),
+			CorrelationID: correlationIDFromRequest(r),
 			viaBearer:     true,
 		}, nil
 	}
@@ -2277,7 +2291,7 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 			ServerAllowlist: user.ServerAllowlist,
 		},
 		CSRFToken:     session.CSRFToken,
-		CorrelationID: requestIDFromRequest(r),
+		CorrelationID: correlationIDFromRequest(r),
 		sessionID:     session.ID,
 	}, nil
 }
@@ -2848,23 +2862,28 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, p principal) {
 }
 
 type nodeView struct {
-	ID                  string               `json:"id"`
-	LatticeIdentityUUID string               `json:"lattice_identity_uuid,omitempty"`
-	Name                string               `json:"name"`
-	Comment             string               `json:"comment,omitempty"`
-	Tags                []string             `json:"tags"`
-	Role                string               `json:"role"`
-	Inventory           *model.NodeInventory `json:"inventory,omitempty"`
-	WireGuardIP         string               `json:"wireguard_ip"`
-	WireGuardPublicKey  string               `json:"wireguard_public_key,omitempty"`
-	WireGuardEndpoint   string               `json:"wireguard_endpoint,omitempty"`
-	WireGuardPort       int                  `json:"wireguard_port,omitempty"`
-	PublicIP            string               `json:"public_ip"`
-	PublicIPv6          string               `json:"public_ipv6,omitempty"`
-	InternalIP          string               `json:"internal_ip,omitempty"`
-	InternalIPv6        string               `json:"internal_ipv6,omitempty"`
-	AgentVersion        string               `json:"agent_version"`
-	Online              bool                 `json:"online"`
+	ID                  string                  `json:"id"`
+	DisplayName         string                  `json:"display_name,omitempty"`
+	Slug                string                  `json:"slug,omitempty"`
+	Labels              map[string]string       `json:"labels,omitempty"`
+	PillarRoles         []string                `json:"pillar_roles,omitempty"`
+	ReachabilitySpec    *model.NodeReachability `json:"reachability_spec,omitempty"`
+	LatticeIdentityUUID string                  `json:"lattice_identity_uuid,omitempty"`
+	Name                string                  `json:"name"`
+	Comment             string                  `json:"comment,omitempty"`
+	Tags                []string                `json:"tags"`
+	Role                string                  `json:"role"`
+	Inventory           *model.NodeInventory    `json:"inventory,omitempty"`
+	WireGuardIP         string                  `json:"wireguard_ip"`
+	WireGuardPublicKey  string                  `json:"wireguard_public_key,omitempty"`
+	WireGuardEndpoint   string                  `json:"wireguard_endpoint,omitempty"`
+	WireGuardPort       int                     `json:"wireguard_port,omitempty"`
+	PublicIP            string                  `json:"public_ip"`
+	PublicIPv6          string                  `json:"public_ipv6,omitempty"`
+	InternalIP          string                  `json:"internal_ip,omitempty"`
+	InternalIPv6        string                  `json:"internal_ipv6,omitempty"`
+	AgentVersion        string                  `json:"agent_version"`
+	Online              bool                    `json:"online"`
 	// Reachability distinguishes a node that stopped reporting from one that
 	// never has. Online stays for existing consumers; both are derived from the
 	// same fields at view time, so they cannot disagree.
@@ -2923,7 +2942,8 @@ func (s *Server) toNodeView(n model.Node) nodeView {
 	st := s.nodeStatusFor(n, now)
 	return nodeView{
 		Status: st.Status, StatusSince: st.Since, StatusReason: st.Reason,
-		ID: n.ID, LatticeIdentityUUID: n.LatticeIdentityUUID, Name: n.Name, Comment: n.Comment, Tags: n.Tags, Role: n.Role, Inventory: n.Inventory,
+		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability,
+		LatticeIdentityUUID: n.LatticeIdentityUUID, Name: n.Name, Comment: n.Comment, Tags: n.Tags, Role: n.Role, Inventory: n.Inventory,
 		WireGuardIP: n.WireGuardIP, WireGuardPublicKey: n.WireGuardPublicKey,
 		WireGuardEndpoint: n.WireGuardEndpoint, WireGuardPort: n.WireGuardPort,
 		PublicIP: n.PublicIP, PublicIPv6: n.PublicIPv6, InternalIP: n.InternalIP, InternalIPv6: n.InternalIPv6, AgentVersion: n.AgentVersion,
@@ -3960,6 +3980,15 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 		if !s.requireAllNodeScopes(w, p, "task:run", req.Targets) {
 			return
 		}
+		req.Capability = strings.TrimSpace(req.Capability)
+		if p.TokenTier == model.TokenTierAutomation {
+			s.recordPrincipalAudit(p, model.AuditEvent{
+				ID: id.New("audit"), Action: "task.create", Scope: "task:run",
+				Decision: "deny", Reason: "automation tokens cannot dispatch direct tasks; submit a ChangeSet",
+			})
+			writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "automation tokens cannot dispatch direct tasks; submit a ChangeSet"))
+			return
+		}
 		if req.Interpreter == "" {
 			req.Interpreter = "sh"
 		}
@@ -3973,7 +4002,6 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		req.Capability = strings.TrimSpace(req.Capability)
 		if req.Capability != "" {
 			if _, ok := s.capabilitySpecFor(req.Capability); !ok {
 				writeError(w, http.StatusBadRequest, fmt.Errorf("unknown capability %q", req.Capability))
@@ -5663,6 +5691,21 @@ func (s *Server) handleMonitors(w http.ResponseWriter, r *http.Request, p princi
 				return
 			}
 			req = normalized
+		case model.MonitorTypeHeartbeat:
+			if principalHasNodeRestriction(p) {
+				writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "restricted token cannot create a server-evaluated monitor"))
+				return
+			}
+			if req.IntervalSec <= 0 {
+				req.IntervalSec = 300
+			}
+			if req.TimeoutSec <= 0 {
+				req.TimeoutSec = 10
+			}
+			req.Target = strings.TrimSpace(req.Target)
+			if req.Target == "" {
+				req.Target = req.Name
+			}
 		default:
 			writeError(w, http.StatusBadRequest, fieldError("type", errors.New(monitorCreateKinds)))
 			return
@@ -5856,7 +5899,7 @@ func (s *Server) handleAgentMonitors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
-	writeJSON(w, http.StatusOK, s.agentMonitorsFor(node, s.store.MonitorsForNode(nodeID), s.now()))
+	writeJSON(w, http.StatusOK, s.agentMonitorsFor(node, s.store.MonitorsForNode(node.ID), s.now()))
 }
 
 // agentMonitorsFor is the monitor list one agent runs (design 29 D1): the
@@ -6485,10 +6528,12 @@ func (s *Server) handleAgentEvent(w http.ResponseWriter, r *http.Request) {
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	req.NodeID = node.ID
 	switch req.Kind {
 	case "ssh_pressure":
 		s.handleSSHPressure(req.NodeID, req.Pressure)
@@ -7218,9 +7263,11 @@ type tokenView struct {
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
 	ActorID         string     `json:"actor_id"`
+	Tier            string     `json:"tier,omitempty"`
 	Scopes          []string   `json:"scopes"`
 	ServerAllowlist []string   `json:"server_allowlist"`
 	CreatedAt       time.Time  `json:"created_at"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
 	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
 }
 
@@ -7229,9 +7276,14 @@ func toTokenView(t model.Token) tokenView {
 		ID:              t.ID,
 		Name:            t.Name,
 		ActorID:         t.ActorID,
+		Tier:            t.Tier,
 		Scopes:          t.Scopes,
 		ServerAllowlist: t.ServerAllowlist,
 		CreatedAt:       t.CreatedAt,
+	}
+	if !t.ExpiresAt.IsZero() {
+		e := t.ExpiresAt.UTC()
+		v.ExpiresAt = &e
 	}
 	// Serialize empty lists as [] (not null): a nil slice marshals to JSON null,
 	// and clients that do `server_allowlist.length` would throw on it.
@@ -7275,9 +7327,11 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 	case http.MethodPost:
 		var req struct {
 			Name            string   `json:"name"`
+			Tier            string   `json:"tier,omitempty"`
+			TTLHours        int      `json:"ttl_hours,omitempty"`
 			Scopes          []string `json:"scopes"`
 			ServerAllowlist []string `json:"server_allowlist"`
-			// StepUpGrant is required only to grant secrets:reveal.
+			// StepUpGrant is required to grant secrets:reveal or mint break_glass tokens.
 			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
@@ -7287,6 +7341,20 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 			writeError(w, http.StatusBadRequest, errors.New("name and at least one scope are required"))
 			return
 		}
+		req.Tier = strings.TrimSpace(req.Tier)
+		if req.Tier != "" && req.Tier != model.TokenTierAutomation && req.Tier != model.TokenTierBreakGlass {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid token tier %q (want automation or break_glass)", req.Tier))
+			return
+		}
+		if req.Tier == model.TokenTierBreakGlass {
+			if req.TTLHours <= 0 || req.TTLHours > 24 {
+				writeError(w, http.StatusBadRequest, errors.New("break_glass tokens require ttl_hours between 1 and 24"))
+				return
+			}
+			if !s.requireSecretRevealGrantAuthority(w, p, req.StepUpGrant) {
+				return
+			}
+		}
 		// Privilege containment: a caller may only mint a token whose scopes are
 		// a subset of its own, so token creation cannot be used to escalate.
 		// secrets:reveal is the exception with its own door
@@ -7295,6 +7363,10 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 		for _, scope := range req.Scopes {
 			if !rbac.ValidScope(scope) {
 				writeError(w, http.StatusBadRequest, fmt.Errorf("unknown scope %q", scope))
+				return
+			}
+			if req.Tier == model.TokenTierAutomation && rbac.AutomationForbidden(scope) {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("automation tier cannot hold scope %q", scope))
 				return
 			}
 			if rbac.ExplicitOnly(scope) {
@@ -7323,14 +7395,20 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		var expiresAt time.Time
+		if req.TTLHours > 0 {
+			expiresAt = s.now().Add(time.Duration(req.TTLHours) * time.Hour)
+		}
 		tok := model.Token{
 			ID:              id.New("token"),
 			Name:            req.Name,
+			Tier:            req.Tier,
 			TokenHash:       hash,
 			ActorID:         p.ActorID,
 			Scopes:          req.Scopes,
 			ServerAllowlist: req.ServerAllowlist,
-			CreatedAt:       time.Now().UTC(),
+			CreatedAt:       s.now(),
+			ExpiresAt:       expiresAt,
 		}
 		if err := s.store.UpsertToken(tok); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
@@ -8077,42 +8155,10 @@ func (s *Server) approvalPrimaryScopeAllows(p principal, approval model.Approval
 }
 
 func approvalApplyTaskTimeoutSec(plugin string) int {
-	switch plugin {
-	case agentUpdatePlugin:
-		// 600s, and it must stay at or under ten minutes. The download leg
-		// needs minutes for the 14 MB binary on a slow uplink, so this wants
-		// to be generous, but no agent runs a task for longer than ten
-		// minutes. Agents from v0.3.10-alpha.1 clamp a larger value to 600 s
-		// (node-agent c8de23e). Older agents treat it as out of range and
-		// fall back to their 30 s default instead: the previous value here
-		// was 900, so every agent update on those agents ran with a 30 second
-		// deadline and every node slower than ~400 KiB/s failed with "context
-		// deadline exceeded". Raising 300 to 900 to rescue cd-hs-sh is what
-		// broke it.
-		//
-		// 600 is therefore the ceiling for every agent, and it has to hold
-		// for the older ones: a node only receives the clamp by completing an
-		// update under this deadline.
-		return 600
-	case sshGuardPlugin:
-		// An arm may install knockd, which means an apt-get update plus an
-		// install on whatever uplink the node has, and it waits up to ten
-		// seconds for sshd to bind the new port before it will gate anything.
-		// The default of 30s cannot cover that: the hardening-only profiles
-		// fit inside it only because they do neither.
-		//
-		// 600 and not more, for the reason spelled out above: an agent from
-		// v0.3.10-alpha.1 clamps a longer timeout to 600 s and an older one
-		// falls back to 30 s, so asking for more gains nothing on the first
-		// and asks for less on the second.
-		return 600
-	case "nft", "nftpolicy", "selfdns":
-		return networkApplyTaskTimeoutSec
-	case witnessPlugin:
-		return witnessApplyTaskTimeoutSec
-	default:
-		return defaultTaskTimeoutSec
+	if spec, ok := defaultPlanKindRegistry.Lookup(model.Approval{Plugin: plugin}); ok {
+		return spec.ApplyTimeoutSec
 	}
+	return defaultTaskTimeoutSec
 }
 
 func (s *Server) handleTunnels(w http.ResponseWriter, r *http.Request, p principal) {
@@ -8641,13 +8687,12 @@ func nftGuardApplyScriptWithManagedSHA(plan, serverURL string, reportManagedSHA 
 		"nft -c -f \"$CANDIDATE\"\n" +
 		nftTableRollbackSnapshot("lattice_guard", "\"$ROLLBACK\"") +
 		nftRollbackWatchdogScript("nft", "lattice nft: watchdog rollback fired", "lattice nft: rolling back guard ruleset") +
-		"trap 'rollback; cleanup_watchdog' ERR\n" +
-		"start_watchdog\n" +
-		"nft -f \"$CANDIDATE\"\n" +
-		selfcheck +
-		managedSHA +
-		"assert_watchdog_clean\n" +
-		"trap - ERR\n" +
+		applyskel.WrapPOSIXExitGuard("rollback\ncleanup_watchdog",
+			"start_watchdog\n"+
+				"nft -f \"$CANDIDATE\"\n"+
+				selfcheck+
+				managedSHA+
+				"assert_watchdog_clean\n") +
 		"cleanup_watchdog\n" +
 		"mv \"$CANDIDATE\" \"$ACTIVE\"\n" +
 		guardBootPersistenceScript() +
@@ -8675,15 +8720,14 @@ func nftPolicyApplyScript(plan, serverURL string, domainSets []nftPolicyDomainSe
 		"nft -c -f \"$CANDIDATE\"\n" +
 		nftTableRollbackSnapshot("lattice_policy", "\"$ROLLBACK\"") +
 		nftRollbackWatchdogScript("nftpolicy", "lattice nftpolicy: watchdog rollback fired", "lattice nftpolicy: rolling back ruleset") +
-		"trap 'rollback; cleanup_watchdog' ERR\n" +
-		"start_watchdog\n" +
-		"nft -f \"$CANDIDATE\"\n" +
-		"AGENT_BIN=${LATTICE_AGENT_BIN:-lattice-agent}\n" +
-		domainSetUpdate +
-		"\"$AGENT_BIN\" --selfcheck-controlplane -server " + shellQuote(serverURL) + "\n" +
-		domainRefresh +
-		"assert_watchdog_clean\n" +
-		"trap - ERR\n" +
+		applyskel.WrapPOSIXExitGuard("rollback\ncleanup_watchdog",
+			"start_watchdog\n"+
+				"nft -f \"$CANDIDATE\"\n"+
+				"AGENT_BIN=${LATTICE_AGENT_BIN:-lattice-agent}\n"+
+				domainSetUpdate+
+				"\"$AGENT_BIN\" --selfcheck-controlplane -server "+shellQuote(serverURL)+"\n"+
+				domainRefresh+
+				"assert_watchdog_clean\n") +
 		"cleanup_watchdog\n" +
 		"mv \"$CANDIDATE\" \"$ACTIVE\"\n" +
 		"echo 'lattice nftpolicy: applied and verified'\n"
@@ -8736,25 +8780,24 @@ func wireguardApplyScript(plan, serverURL string) string {
 		// $STRIPPED carries the substituted private key. Clear it on every exit
 		// path, not just the happy one, so a failed syncconf cannot leave key
 		// material behind.
-		"trap 'rollback; cleanup_watchdog; rm -f \"$STRIPPED\"' ERR\n" +
-		"start_watchdog\n" +
-		"MODE=restart\n" +
-		"if [ \"$HAD_ACTIVE\" = 1 ] && wg show wg0 >/dev/null 2>&1 && " +
-		"[ \"$(iface_block \"$ACTIVE\")\" = \"$(iface_block \"$CANDIDATE\")\" ]; then\n" +
-		"  MODE=syncconf\n" +
-		"fi\n" +
-		"mv \"$CANDIDATE\" \"$ACTIVE\"\n" +
-		"if [ \"$MODE\" = syncconf ]; then\n" +
-		"  wg-quick strip \"$ACTIVE\" > \"$STRIPPED\"\n" +
-		"  wg syncconf wg0 \"$STRIPPED\"\n" +
-		"  rm -f \"$STRIPPED\"\n" +
-		"else\n" +
-		"  wg-quick down wg0 2>/dev/null || true\n" +
-		"  wg-quick up wg0\n" +
-		"fi\n" +
-		selfcheck +
-		"assert_watchdog_clean\n" +
-		"trap - ERR\n" +
+		applyskel.WrapPOSIXExitGuard("rollback\ncleanup_watchdog\nrm -f \"$STRIPPED\"",
+			"start_watchdog\n"+
+				"MODE=restart\n"+
+				"if [ \"$HAD_ACTIVE\" = 1 ] && wg show wg0 >/dev/null 2>&1 && "+
+				"[ \"$(iface_block \"$ACTIVE\")\" = \"$(iface_block \"$CANDIDATE\")\" ]; then\n"+
+				"  MODE=syncconf\n"+
+				"fi\n"+
+				"mv \"$CANDIDATE\" \"$ACTIVE\"\n"+
+				"if [ \"$MODE\" = syncconf ]; then\n"+
+				"  wg-quick strip \"$ACTIVE\" > \"$STRIPPED\"\n"+
+				"  wg syncconf wg0 \"$STRIPPED\"\n"+
+				"  rm -f \"$STRIPPED\"\n"+
+				"else\n"+
+				"  wg-quick down wg0 2>/dev/null || true\n"+
+				"  wg-quick up wg0\n"+
+				"fi\n"+
+				selfcheck+
+				"assert_watchdog_clean\n") +
 		"cleanup_watchdog\n" +
 		"rm -f \"$ROLLBACK\"\n" +
 		done
@@ -9662,12 +9705,10 @@ func (s *Server) requireApprovalDecisionScopes(w http.ResponseWriter, p principa
 // (TestAgentUpdateApprovalDecisionRequiresNodeAdmin,
 // TestNetGuardApprovalDecisionRequiresNetGuardAdmin).
 func approvalPlanNamesIdentities(approval model.Approval) bool {
-	switch approval.Plugin {
-	case proxyCorePlugin, singBoxLineUserPlugin, singBoxManagedLinePlugin, subStorePlanApprovalPlugin:
-		return true
-	default:
-		return false
+	if spec, ok := defaultPlanKindRegistry.Lookup(approval); ok {
+		return spec.NamesIdentities
 	}
+	return false
 }
 
 // requireApprovalPrimaryRead refuses a decision on an approval whose plan the
@@ -9743,67 +9784,13 @@ func (s *Server) deniedApprovalNodeCount(p principal, approval model.Approval) i
 }
 
 func approvalDecisionExtraScope(approval model.Approval) string {
-	// netguard is keyed on the action, not just the plugin, because plugin
-	// "nft" carries two different approvals with different authoring gates.
-	// handleNetGuardPlan requires netguard:admin to author a ruleset
-	// (server_netguard.go), so deciding one must require it too; without this
-	// case a holder of bare network:apply could dispatch a firewall change they
-	// were not allowed to write. The legacy handleNFTPlan action
-	// ("apply-ruleset") is deliberately NOT covered: it only requires
-	// network:plan to author, so demanding netguard:admin to decide would add a
-	// gate that path never had. Whether legacy nft apply should carry an admin
-	// scope of its own is a separate policy question.
 	if isNetGuardApproval(approval) {
 		return "netguard:admin"
 	}
-	// SSH Guard can take a node off the network for its operator, so deciding
-	// one requires the same scope that authoring it does.
-	//
-	// Keyed on the PLUGIN, unlike netguard above. netguard has to look at the
-	// action because plugin "nft" carries two approvals with genuinely
-	// different authoring gates. Nothing under sshguard is meant to be cheaper
-	// to decide than to write, so an action this function does not recognise is
-	// a future action nobody has classified yet, and the safe answer for that
-	// is the domain scope rather than the bare apply scope.
-	if approval.Plugin == sshGuardPlugin {
-		return "sshguard:admin"
+	if extra, ok := defaultPlanKindRegistry.EffectiveExtraScope(approval); ok {
+		return extra
 	}
-	switch approval.Plugin {
-	case "nftpolicy":
-		return "netpolicy:admin"
-	case agentUpdatePlugin, model.AgentMirrorsApprovalPlugin:
-		return "node:admin"
-	case "selfdns":
-		return "dns:admin"
-	case proxyCorePlugin:
-		return "proxy:admin"
-	case singBoxLineUserPlugin, singBoxLineMetaPlugin:
-		return "vpncore:admin"
-	case singBoxManagedLinePlugin:
-		// A rollout's fragment adds a user to a new line, which grants that
-		// user access as a line-user plan_add does, and its plan names the
-		// user by email. Only a vpn-core admin may read it
-		// (approvalPrimaryScopeAllows), so only one may decide it; under bare
-		// network:apply a decider could approve a grant it was not allowed
-		// to read.
-		return "vpncore:admin"
-	case "cftunnel":
-		return "tunnel:admin"
-	case witnessPlugin:
-		// Approving hands a stored channel's device key to a node.
-		return "notify:admin"
-	case model.BeaconApprovalPlugin:
-		// Approving opens or closes a port on the node; beaconApprove also
-		// asks for node:admin, and netguard:admin when NetGuard rules ride
-		// along.
-		return "monitor:admin"
-	case subStorePlanApprovalPlugin:
-		// Approving changes what existing share holders receive, which the
-		// share API guards with proxy:admin.
-		return "proxy:admin"
-	default:
-		return ""
-	}
+	return ""
 }
 
 func approvalDecisionAuditScope(approval model.Approval) string {
@@ -9814,14 +9801,10 @@ func approvalDecisionAuditScope(approval model.Approval) string {
 }
 
 func approvalRequiresPlanHash(approval model.Approval) bool {
-	switch approval.Plugin {
-	case "nft", "nftpolicy", "wireguard", "cftunnel", "selfdns", "proxycore", "agentupdate", sshGuardPlugin, witnessPlugin:
+	if spec, ok := defaultPlanKindRegistry.Lookup(approval); ok && spec.RequiresPlanHash {
 		return true
-	default:
-		// Approvals are the host-mutation gate. Unknown future plugins carrying a
-		// reviewable plan should fail closed until they make an explicit choice.
-		return strings.TrimSpace(approval.Plan) != ""
 	}
+	return strings.TrimSpace(approval.Plan) != ""
 }
 
 func (s *Server) requireCurrentNetPolicyApproval(approval model.Approval) error {
@@ -9915,22 +9898,22 @@ func (s *Server) handleAgentHello(w http.ResponseWriter, r *http.Request) {
 	}
 	if cameOnline {
 		ev := store.NodeStatusEvent{At: n.LastSeen, To: store.NodeStatusOnline, Cause: store.NodeStatusCauseBeat}
-		if err := s.store.AppendNodeStatusEvent(req.NodeID, ev); err != nil {
+		if err := s.store.AppendNodeStatusEvent(n.ID, ev); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		s.recordNodeOnline(req.NodeID)
+		s.recordNodeOnline(n.ID)
 	}
-	s.replaceAgentCapabilities(req.NodeID, req.Capabilities)
+	s.replaceAgentCapabilities(n.ID, req.Capabilities)
 	if oldV4 != n.PublicIP || oldV6 != n.PublicIPv6 || oldNodeIdentity != n.LatticeIdentityUUID {
 		s.invalidateLineReadModel()
 	}
-	if err := s.reconcileAgentUpdateHeartbeat(r, req.NodeID, req.Version, n.LastSeen); err != nil {
+	if err := s.reconcileAgentUpdateHeartbeat(r, n.ID, req.Version, n.LastSeen); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.maybeTriggerDDNS(req.NodeID, oldV4, oldV6, v4, v6)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	s.maybeTriggerDDNS(n.ID, oldV4, oldV6, v4, v6)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canonical_node_id": n.ID})
 }
 
 func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
@@ -9959,6 +9942,7 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	req.NodeID = old.ID
 	if err := validateAgentNetworkMetadata(req.agentAuthRequest); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -10019,10 +10003,12 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request) {
 	// Token must arrive in the Authorization header only. Accepting it from the
 	// query string would leak the credential into access logs and proxy caches.
 	token := bearerToken(r)
-	if _, ok := s.authenticateNode(r, nodeID, token); !ok {
+	n, ok := s.authenticateNode(r, nodeID, token)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	nodeID = n.ID
 	if s.taskExecutionDisabled {
 		w.Header().Set("X-Lattice-Task-Execution-Disabled", "1")
 		writeJSON(w, http.StatusOK, []agentTaskView{})
@@ -10122,11 +10108,13 @@ func (s *Server) handleAgentTaskResult(w http.ResponseWriter, r *http.Request) {
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	n, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
-	req.Result.NodeID = req.NodeID
+	req.NodeID = n.ID
+	req.Result.NodeID = n.ID
 	task, taskOK := s.store.Task(req.Result.TaskID)
 	approval, netGuardResult := s.store.Approval(task.ApprovalID)
 	netGuardResult = taskOK && netGuardResult && isNetGuardApproval(approval)
@@ -10650,7 +10638,8 @@ func (s *Server) authenticateNode(r *http.Request, nodeID, token string) (model.
 	if nodeID == "" || token == "" {
 		return model.Node{}, false
 	}
-	n, ok := s.store.Node(nodeID)
+	resolvedID := s.store.ResolveNodeID(nodeID)
+	n, ok := s.store.Node(resolvedID)
 	if !ok {
 		// Equal-cost refusal, matching the PAT and login paths: without it an
 		// unknown id answers in microseconds while a known id with a wrong
@@ -10672,21 +10661,21 @@ func (s *Server) authenticateNode(r *http.Request, nodeID, token string) (model.
 		dummyVerifyNodeToken(token)
 		s.recordRequestAudit(r, model.AuditEvent{
 			ID:       id.New("audit"),
-			NodeID:   nodeID,
+			NodeID:   n.ID,
 			Action:   "agent.auth",
 			Decision: "deny",
 			Reason:   "agent source ip denied",
-			Metadata: map[string]string{"source_ip": sourceIP},
+			Metadata: map[string]string{"source_ip": sourceIP, "requested_node_id": nodeID},
 		})
 		return model.Node{}, false
 	}
 	touchedAt := s.now().UTC()
-	if !verifyAgentNodeSecret(nodeID, sourceIP, n.TokenHash, token, touchedAt) {
-		s.auditAgentAuthFailure(r, nodeID, "invalid node token")
+	if !verifyAgentNodeSecret(n.ID, sourceIP, n.TokenHash, token, touchedAt) {
+		s.auditAgentAuthFailure(r, n.ID, "invalid node token")
 		return model.Node{}, false
 	}
-	if touched, err := s.store.TouchNodeToken(nodeID, touchedAt, nodeTokenTouchInterval); err != nil {
-		s.logger.Printf("node token touch failed: node_id=%s: %v", nodeID, err)
+	if touched, err := s.store.TouchNodeToken(n.ID, touchedAt, nodeTokenTouchInterval); err != nil {
+		s.logger.Printf("node token touch failed: node_id=%s: %v", n.ID, err)
 	} else if touched {
 		n.TokenLastUsedAt = touchedAt
 	}
@@ -10741,8 +10730,8 @@ func (s *Server) withRequestID(next http.Handler) http.Handler {
 		requestID := w.Header().Get(requestIDHeader)
 		if requestID == "" {
 			requestID = id.New("req")
-			w.Header().Set(requestIDHeader, requestID)
 		}
+		w.Header().Set(requestIDHeader, requestID)
 		r = r.WithContext(context.WithValue(r.Context(), requestIDContextKey{}, requestID))
 		next.ServeHTTP(w, r)
 	})

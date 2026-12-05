@@ -75,10 +75,13 @@ func (s *Server) handleAgentMonitorResults(w http.ResponseWriter, r *http.Reques
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	rawReqNodeID := req.NodeID
+	req.NodeID = node.ID
 	if len(req.Results) == 0 || len(req.Results) > maxAgentMonitorResultsBatch {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("results must hold 1 to %d entries", maxAgentMonitorResultsBatch))
 		return
@@ -96,6 +99,9 @@ func (s *Server) handleAgentMonitorResults(w http.ResponseWriter, r *http.Reques
 			_ = json.Unmarshal(raw, &named)
 			malformed = append(malformed, agentMonitorResultDrop{Index: i, MonitorID: named.MonitorID, Reason: store.MonitorResultDropInvalid})
 			continue
+		}
+		if res.NodeID == rawReqNodeID {
+			res.NodeID = node.ID
 		}
 		results = append(results, res)
 		positions = append(positions, i)
@@ -128,10 +134,15 @@ func (s *Server) handleAgentMonitorResult(w http.ResponseWriter, r *http.Request
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	if req.Result.NodeID == req.NodeID {
+		req.Result.NodeID = node.ID
+	}
+	req.NodeID = node.ID
 	resp, err := s.ingestAgentMonitorResults(req.NodeID, []model.MonitorResult{req.Result})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)

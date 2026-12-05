@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -77,7 +78,11 @@ func Open(path string, cipher secret.Cipher, maxSourceBytes int64) (*Store, erro
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("logstore: path is required")
 	}
-	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 5 * time.Second})
+	db, err := bolt.Open(path, 0o600, &bolt.Options{
+		Timeout:        5 * time.Second,
+		FreelistType:   bolt.FreelistMapType,
+		NoFreelistSync: true,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("logstore: open %s: %w", path, err)
 	}
@@ -114,6 +119,27 @@ func (s *Store) Path() string {
 		return ""
 	}
 	return s.db.Path()
+}
+
+// WriteSnapshot streams a consistent point-in-time read-only snapshot of logs.db
+// to w without blocking writers (bbolt Tx.WriteTo).
+func (s *Store) WriteSnapshot(w io.Writer) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	var written int64
+	err := s.db.View(func(tx *bolt.Tx) error {
+		n, err := tx.WriteTo(w)
+		written = n
+		return err
+	})
+	return written, err
+}
+
+const timeIdxPrefix = "tidx:"
+
+func timeIdxBucketName(sourceID string) []byte {
+	return []byte(timeIdxPrefix + sourceID)
 }
 
 func dataBucketName(sourceID string) []byte {
@@ -162,6 +188,27 @@ func (s *Store) Append(sourceID string, lines []model.LogLine, rotID string, las
 		if err := data.Put(be64(assigned), chunk); err != nil {
 			return err
 		}
+		if tidx, ierr := tx.CreateBucketIfNotExists(timeIdxBucketName(sourceID)); ierr == nil {
+			var firstAt, lastAt time.Time
+			for _, ln := range lines {
+				if firstAt.IsZero() || (!ln.At.IsZero() && ln.At.Before(firstAt)) {
+					firstAt = ln.At
+				}
+				if !ln.At.IsZero() && ln.At.After(lastAt) {
+					lastAt = ln.At
+				}
+			}
+			if lastAt.IsZero() {
+				lastAt = at.UTC()
+			}
+			if firstAt.IsZero() {
+				firstAt = lastAt
+			}
+			var idxBuf [16]byte
+			binary.BigEndian.PutUint64(idxBuf[0:8], uint64(firstAt.UTC().UnixNano()))
+			binary.BigEndian.PutUint64(idxBuf[8:16], uint64(lastAt.UTC().UnixNano()))
+			_ = tidx.Put(be64(assigned), idxBuf[:])
+		}
 		meta.LastSeq = assigned
 		if meta.FirstSeq == 0 {
 			meta.FirstSeq = assigned
@@ -172,7 +219,7 @@ func (s *Store) Append(sourceID string, lines []model.LogLine, rotID string, las
 		meta.LastOff = lastOff
 		meta.LastIngestAt = at.UTC()
 		// Evict oldest chunks until under the byte cap.
-		if err := s.evictToCap(data, &meta); err != nil {
+		if err := s.evictToCap(data, tx.Bucket(timeIdxBucketName(sourceID)), &meta); err != nil {
 			return err
 		}
 		return s.writeMeta(tx, sourceID, meta)
@@ -187,7 +234,7 @@ func (s *Store) Append(sourceID string, lines []model.LogLine, rotID string, las
 // the same write tx as the append so the store is never observed over cap.
 // The cap is read once per call; a cap lowered by SetSourceBytesCap shrinks a
 // source on its next append, or on EnforceSourceBytesCap.
-func (s *Store) evictToCap(data *bolt.Bucket, meta *Meta) error {
+func (s *Store) evictToCap(data *bolt.Bucket, tidx *bolt.Bucket, meta *Meta) error {
 	limit := s.maxSourceBytes.Load()
 	for meta.Bytes > limit && meta.FirstSeq <= meta.LastSeq {
 		key := be64(meta.FirstSeq)
@@ -203,6 +250,9 @@ func (s *Store) evictToCap(data *bolt.Bucket, meta *Meta) error {
 		}
 		if err := data.Delete(key); err != nil {
 			return err
+		}
+		if tidx != nil {
+			_ = tidx.Delete(key)
 		}
 		if uint64(len(v)) >= meta.Bytes {
 			meta.Bytes = 0
@@ -246,12 +296,27 @@ func (s *Store) Query(f Filter) (Result, error) {
 		if data == nil {
 			return nil
 		}
+		tidx := tx.Bucket(timeIdxBucketName(f.SourceID))
 		c := data.Cursor()
 		// Walk chunks newest -> oldest.
 		for k, v := c.Last(); k != nil; k, v = c.Prev() {
 			seq := binary.BigEndian.Uint64(k)
 			if f.BeforeSeq != 0 && seq >= f.BeforeSeq {
 				continue
+			}
+			if tidx != nil {
+				if idx := tidx.Get(k); len(idx) == 16 {
+					chunkFirst := time.Unix(0, int64(binary.BigEndian.Uint64(idx[0:8]))).UTC() // #nosec G115 -- round-trip of int64 UnixNano written at line 208
+					chunkLast := time.Unix(0, int64(binary.BigEndian.Uint64(idx[8:16]))).UTC() // #nosec G115 -- round-trip of int64 UnixNano written at line 209
+					// Chunks are ingested monotonically: once chunkLast is strictly before
+					// Since, older chunks can also be skipped without decrypting.
+					if !f.Until.IsZero() && chunkFirst.After(f.Until) {
+						continue
+					}
+					if !f.Since.IsZero() && chunkLast.Before(f.Since) {
+						break
+					}
+				}
 			}
 			decoded, derr := s.decodeChunk(v)
 			if derr != nil {
@@ -333,6 +398,9 @@ func (s *Store) PurgeSource(sourceID string) error {
 			if err := tx.DeleteBucket(dataBucketName(sourceID)); err != nil {
 				return err
 			}
+		}
+		if tb := tx.Bucket(timeIdxBucketName(sourceID)); tb != nil {
+			_ = tx.DeleteBucket(timeIdxBucketName(sourceID))
 		}
 		if mb := tx.Bucket([]byte(metaBucketName)); mb != nil {
 			if err := mb.Delete([]byte(sourceID)); err != nil {
@@ -467,7 +535,7 @@ func (s *Store) shrinkToCap(sourceID string) (bool, error) {
 		if meta.Bytes <= s.maxSourceBytes.Load() {
 			return nil
 		}
-		if err := s.evictToCap(data, &meta); err != nil {
+		if err := s.evictToCap(data, tx.Bucket(timeIdxBucketName(sourceID)), &meta); err != nil {
 			return err
 		}
 		changed = true

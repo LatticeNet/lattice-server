@@ -271,6 +271,13 @@ func encryptedState(st State, c secret.Cipher) (State, error) {
 		tasks[id] = enc
 	}
 	out.Tasks = tasks
+	if st.WitnessLeaseSeed != "" {
+		encSeed, err := c.Encrypt(st.WitnessLeaseSeed)
+		if err != nil {
+			return State{}, fmt.Errorf("encrypt witness lease seed: %w", err)
+		}
+		out.WitnessLeaseSeed = encSeed
+	}
 
 	return out, nil
 }
@@ -521,6 +528,13 @@ func decryptState(st *State, c secret.Cipher) error {
 		tasks[id] = dec
 	}
 	st.Tasks = tasks
+	if st.WitnessLeaseSeed != "" {
+		decSeed, err := c.Decrypt(st.WitnessLeaseSeed)
+		if err != nil {
+			return fmt.Errorf("decrypt witness lease seed: %w", err)
+		}
+		st.WitnessLeaseSeed = decSeed
+	}
 
 	return nil
 }
@@ -543,6 +557,9 @@ func stateHasEnvelope(st *State) bool {
 		if secret.IsEnvelope(challenge.ID) {
 			return true
 		}
+	}
+	if secret.IsEnvelope(st.WitnessLeaseSeed) {
+		return true
 	}
 	for _, e := range st.PluginSecrets {
 		if secret.IsEnvelope(e.Value) {

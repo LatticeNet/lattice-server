@@ -73,8 +73,11 @@ func validateManifestVersion(m Manifest) error {
 		}
 		return nil
 	}
-	if m.Schema != ManifestSchemaV2 {
+	if !isManifestV2OrV3(m.Schema) {
 		return fmt.Errorf("unsupported manifest schema %q", m.Schema)
+	}
+	if err := validateManifestV3Taxonomy(m); err != nil {
+		return err
 	}
 	if m.Entrypoint != "" {
 		return errors.New("manifest v2 rejects legacy entrypoint")
@@ -94,21 +97,23 @@ func validateManifestVersion(m Manifest) error {
 	if err := validateDigestString(m.Bundle.DigestSHA256); err != nil {
 		return fmt.Errorf("manifest v2 bundle digest: %w", err)
 	}
-	if m.Runtime == nil {
-		return errors.New("manifest v2 runtime is required")
-	}
-	if m.Runtime.Protocol != RuntimeProtocolStdioJSONV1 && m.Runtime.Protocol != RuntimeProtocolStdioJSONV2 {
-		return fmt.Errorf("manifest v2 runtime protocol must be %q or %q", RuntimeProtocolStdioJSONV1, RuntimeProtocolStdioJSONV2)
-	}
-	if len(m.Runtime.Entrypoints) == 0 {
-		return errors.New("manifest v2 requires at least one platform entrypoint")
-	}
-	for platform, entrypoint := range m.Runtime.Entrypoints {
-		if !runtimePlatformRe.MatchString(platform) {
-			return fmt.Errorf("manifest v2 invalid runtime platform %q", platform)
+	if !isUIDomainRuntimeLess(m) {
+		if m.Runtime == nil {
+			return errors.New("manifest v2 runtime is required")
 		}
-		if !safeBundlePath(entrypoint) || !strings.HasPrefix(entrypoint, "bin/") {
-			return fmt.Errorf("manifest v2 invalid runtime entrypoint %q", entrypoint)
+		if m.Runtime.Protocol != RuntimeProtocolStdioJSONV1 && m.Runtime.Protocol != RuntimeProtocolStdioJSONV2 {
+			return fmt.Errorf("manifest v2 runtime protocol must be %q or %q", RuntimeProtocolStdioJSONV1, RuntimeProtocolStdioJSONV2)
+		}
+		if len(m.Runtime.Entrypoints) == 0 {
+			return errors.New("manifest v2 requires at least one platform entrypoint")
+		}
+		for platform, entrypoint := range m.Runtime.Entrypoints {
+			if !runtimePlatformRe.MatchString(platform) {
+				return fmt.Errorf("manifest v2 invalid runtime platform %q", platform)
+			}
+			if !safeBundlePath(entrypoint) || !strings.HasPrefix(entrypoint, "bin/") {
+				return fmt.Errorf("manifest v2 invalid runtime entrypoint %q", entrypoint)
+			}
 		}
 	}
 	if m.UIRuntime != nil {
@@ -201,7 +206,7 @@ func declaresCoreBackedService(m Manifest, service string) bool {
 }
 
 func manifestArtifactDigest(m Manifest) string {
-	if m.Schema == ManifestSchemaV2 && m.Bundle != nil {
+	if isManifestV2OrV3(m.Schema) && m.Bundle != nil {
 		return m.Bundle.DigestSHA256
 	}
 	return m.DigestSHA256

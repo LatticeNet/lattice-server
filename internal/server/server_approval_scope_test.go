@@ -33,7 +33,7 @@ func TestApprovalDecisionExtraScope(t *testing.T) {
 		{plugin: singBoxManagedLinePlugin, want: "vpncore:admin"},
 		{plugin: "cftunnel", want: "tunnel:admin"},
 		{plugin: "nftpolicy", want: "netpolicy:admin"},
-		{plugin: "wireguard", want: ""},
+		{plugin: "wireguard", want: "wireguard:admin"},
 	}
 	for _, tc := range cases {
 		name := tc.name

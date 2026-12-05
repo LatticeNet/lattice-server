@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -148,7 +149,7 @@ func OpenAnchoredWAL(path, anchorPath string) (*WAL, error) {
 }
 
 func openWAL(path, anchorPath string) (*WAL, error) {
-	res, err := verifyWALPath(path)
+	res, fingerprints, err := verifyAndIndexWALPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("audit wal verify on open: %w", err)
 	}
@@ -161,11 +162,6 @@ func openWAL(path, anchorPath string) (*WAL, error) {
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600) // #nosec G304 -- the path is the server's own state path plus a fixed suffix
 	if err != nil {
-		return nil, err
-	}
-	fingerprints, err := readWALFingerprints(path)
-	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	return &WAL{f: f, seq: res.Count, head: res.Head, anchorPath: anchorPath, fingerprintByID: fingerprints, writeAnchor: writeAnchor}, nil
@@ -182,36 +178,66 @@ func eventFingerprint(ev model.AuditEvent) ([32]byte, error) {
 	return sha256.Sum256(body), nil
 }
 
-func readWALFingerprints(path string) (map[string][32]byte, error) {
+// verifyAndIndexWALPath validates the hash chain AND populates the duplicate-ID
+// fingerprint index in a single streaming pass, marshaling each event at most
+// once instead of reading and JSON-decoding the entire WAL twice on boot.
+func verifyAndIndexWALPath(path string) (Result, map[string][32]byte, error) {
 	f, err := os.Open(path) // #nosec G304 -- the path is the server's own state path plus a fixed suffix
 	if errors.Is(err, os.ErrNotExist) {
-		return map[string][32]byte{}, nil
+		return Result{Count: 0, Head: genesisHash}, map[string][32]byte{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return Result{}, nil, err
 	}
 	defer f.Close()
+
 	fingerprints := map[string][32]byte{}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		var entry Entry
-		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
-			return nil, err
-		}
-		if entry.Event.ID == "" {
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 256*1024), 16*1024*1024)
+	prev := genesisHash
+	count := 0
+	var lineBuf bytes.Buffer
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
 			continue
 		}
-		if _, exists := fingerprints[entry.Event.ID]; exists {
-			return nil, fmt.Errorf("audit wal contains duplicate event id %q", entry.Event.ID)
+		var rec Entry
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return Result{}, nil, fmt.Errorf("record %d: malformed: %w", count+1, err)
 		}
-		fingerprint, err := eventFingerprint(entry.Event)
+		want := count + 1
+		if rec.Seq != want {
+			return Result{}, nil, fmt.Errorf("record %d: out-of-order seq %d", want, rec.Seq)
+		}
+		if rec.PrevHash != prev {
+			return Result{}, nil, fmt.Errorf("record %d: prev_hash mismatch (chain broken)", want)
+		}
+		evBody, err := json.Marshal(rec.Event)
 		if err != nil {
-			return nil, err
+			return Result{}, nil, err
 		}
-		fingerprints[entry.Event.ID] = fingerprint
+		lineBuf.Reset()
+		fmt.Fprintf(&lineBuf, "%s\n%d\n", prev, rec.Seq)
+		lineBuf.Write(evBody)
+		sum := sha256.Sum256(lineBuf.Bytes())
+		hash := hex.EncodeToString(sum[:])
+		if hash != rec.Hash {
+			return Result{}, nil, fmt.Errorf("record %d: hash mismatch (event tampered)", want)
+		}
+		if rec.Event.ID != "" {
+			if _, exists := fingerprints[rec.Event.ID]; exists {
+				return Result{}, nil, fmt.Errorf("audit wal contains duplicate event id %q", rec.Event.ID)
+			}
+			fingerprints[rec.Event.ID] = sha256.Sum256(evBody)
+		}
+		prev = rec.Hash
+		count++
 	}
-	return fingerprints, scanner.Err()
+	if err := sc.Err(); err != nil {
+		return Result{}, nil, err
+	}
+	return Result{Count: count, Head: prev}, fingerprints, nil
 }
 
 // Append writes ev as the next chained record and fsyncs before returning.

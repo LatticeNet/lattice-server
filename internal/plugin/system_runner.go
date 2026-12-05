@@ -755,7 +755,7 @@ func (r *SystemRunner) startLock(pluginID string) *sync.Mutex {
 }
 
 func (r *SystemRunner) verifiedRuntimeBytes(loaded Loaded) ([]byte, error) {
-	if loaded.Manifest.Schema != ManifestSchemaV2 {
+	if !IsManifestV2OrV3(loaded.Manifest.Schema) {
 		artifactPath := loaded.ArtifactPath
 		if artifactPath == "" {
 			artifactPath = filepath.Join(loaded.BundlePath, artifactFileName)

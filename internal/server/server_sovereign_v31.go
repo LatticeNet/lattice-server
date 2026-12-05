@@ -738,3 +738,85 @@ func dedupeDNSListeners(in []model.DNSListener) []model.DNSListener {
 	})
 	return out
 }
+
+type NetworkTopologyEdge struct {
+	FromNodeID string `json:"from_node_id"`
+	ToNodeID   string `json:"to_node_id"`
+	LineCount  int    `json:"line_count"`
+	Kind       string `json:"kind"` // "committed" | "declared" | "inferred"
+}
+
+// handleNetworkLinesTopology returns node-to-node VPN relay edges derived from
+// both committed line-chain definitions and discovered/inferred JumpEdges,
+// filtered so the caller can read both endpoint nodes.
+func (s *Server) handleNetworkLinesTopology(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	groups, _ := s.lineReadModel()
+	ownerByHash := map[string]string{}
+	ownerByUUID := map[string]string{}
+	for _, g := range groups {
+		for _, ln := range g.Lines {
+			ownerByHash[ln.LineHashID] = g.NodeID
+			if u := strings.ToLower(strings.TrimSpace(ln.LineUUID)); u != "" {
+				ownerByUUID[u] = g.NodeID
+			}
+		}
+	}
+
+	type pairKey struct{ from, to string }
+	edges := map[pairKey]*NetworkTopologyEdge{}
+	addEdge := func(from, to, kind string) {
+		if from == "" || to == "" || from == to {
+			return
+		}
+		if !rbac.Allows(p.Principal, "proxy:read", from) || !rbac.Allows(p.Principal, "proxy:read", to) {
+			return
+		}
+		k := pairKey{from: from, to: to}
+		cur := edges[k]
+		if cur == nil {
+			cur = &NetworkTopologyEdge{FromNodeID: from, ToNodeID: to, Kind: kind}
+			edges[k] = cur
+		}
+		cur.LineCount++
+		if kind == "committed" || (kind == "declared" && cur.Kind == "inferred") {
+			cur.Kind = kind
+		}
+	}
+
+	for _, g := range groups {
+		for _, ln := range g.Lines {
+			declaredSet := map[string]bool{}
+			for _, dh := range ln.DeclaredJumpEdges {
+				declaredSet[dh] = true
+			}
+			for _, targetHash := range ln.JumpEdges {
+				kind := "inferred"
+				if declaredSet[targetHash] {
+					kind = "declared"
+				}
+				addEdge(g.NodeID, ownerByHash[targetHash], kind)
+			}
+		}
+	}
+	for srcUUID, def := range s.store.LineChainSnapshot().Definitions {
+		from := ownerByUUID[strings.ToLower(strings.TrimSpace(srcUUID))]
+		to := ownerByUUID[strings.ToLower(strings.TrimSpace(def.TargetLineUUID))]
+		addEdge(from, to, "committed")
+	}
+
+	out := make([]NetworkTopologyEdge, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].FromNodeID != out[j].FromNodeID {
+			return out[i].FromNodeID < out[j].FromNodeID
+		}
+		return out[i].ToNodeID < out[j].ToNodeID
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"edges": out})
+}

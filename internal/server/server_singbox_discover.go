@@ -43,12 +43,14 @@ func (s *Server) handleAgentSingBoxInventory(w http.ResponseWriter, r *http.Requ
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	req.NodeID = node.ID
 	inv := req.Inventory
-	inv.NodeID = req.NodeID // force from auth; never trust the body's node id
+	inv.NodeID = node.ID // force from auth; never trust the body's node id
 	// The mirror's freshness is the control plane's to judge, so the inventory
 	// carries the time it arrived, not the time the node's clock printed.
 	// liveSingBoxInventories and the line-chain snapshot drop an inventory

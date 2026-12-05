@@ -61,7 +61,7 @@ func (s *Server) resolvePluginAssetRequest(r *http.Request) (resolvedPluginAsset
 	}
 	pluginID, digest, assetPath := parts[0], strings.ToLower(parts[1]), parts[2]
 	loaded, ok := s.loadedPlugin(pluginID)
-	if !ok || loaded.Manifest.Schema != plugin.ManifestSchemaV2 || loaded.ArtifactDigest == "" ||
+	if !ok || !plugin.IsManifestV2OrV3(loaded.Manifest.Schema) || loaded.ArtifactDigest == "" ||
 		!strings.EqualFold(loaded.ArtifactDigest, digest) || !strings.HasPrefix(assetPath, "ui/") {
 		return resolvedPluginAsset{}, false
 	}

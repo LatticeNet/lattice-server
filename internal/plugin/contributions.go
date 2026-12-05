@@ -90,6 +90,7 @@ type ViewContribution struct {
 type ManifestUI struct {
 	Nav   []NavContribution  `json:"nav,omitempty"`
 	Views []ViewContribution `json:"views,omitempty"`
+	Slots []SlotContribution `json:"slots,omitempty"`
 }
 
 // Backing names who actually serves an interface's methods.
@@ -269,14 +270,14 @@ func validateContributions(m Manifest) error {
 		if !serviceOwnedByPlugin(m.ID, c.Service) {
 			return fmt.Errorf("interface service %q must be under plugin id %q", c.Service, m.ID)
 		}
-		if m.Schema == ManifestSchemaV2 && contracts[c.Service] != nil {
+		if isManifestV2OrV3(m.Schema) && contracts[c.Service] != nil {
 			return fmt.Errorf("interface service %q is duplicated", c.Service)
 		}
 		methods := c.effectiveMethods()
 		if len(methods) == 0 {
 			return fmt.Errorf("interface %q must declare at least one method", c.Service)
 		}
-		if m.Schema == ManifestSchemaV2 && !c.typedMethods && len(c.MethodSpecs) == 0 {
+		if isManifestV2OrV3(m.Schema) && !c.typedMethods && len(c.MethodSpecs) == 0 {
 			return fmt.Errorf("interface %q manifest v2 requires typed method objects", c.Service)
 		}
 		if m.Schema == "" && (c.typedMethods || len(c.MethodSpecs) > 0) {
@@ -288,14 +289,11 @@ func validateContributions(m Manifest) error {
 			return fmt.Errorf("interface %q has invalid backing %q (want %q or %q)",
 				c.Service, c.Backing, BackingRuntime, BackingCore)
 		}
-		if c.Backing != "" && m.Schema != ManifestSchemaV2 {
+		if c.Backing != "" && !isManifestV2OrV3(m.Schema) {
 			return fmt.Errorf("interface %q backing requires manifest schema v2", c.Service)
 		}
-		// A v2 manifest must say who serves each method. Leaving it out is what let a
-		// plugin declare methods its own artifact could not answer while core quietly
-		// answered them instead. Rejecting the manifest outright is louder, and safer,
-		// than resolving it by inference and failing somewhere further downstream.
-		if m.Schema == ManifestSchemaV2 && c.Backing == "" {
+		// A v2/v3 manifest must say who serves each method.
+		if isManifestV2OrV3(m.Schema) && c.Backing == "" {
 			return fmt.Errorf("interface %q must declare backing (%q or %q)",
 				c.Service, BackingRuntime, BackingCore)
 		}
@@ -323,7 +321,7 @@ func validateContributions(m Manifest) error {
 			}
 			seenMethods[method.Name] = true
 			effectiveScopes := c.Scopes
-			if m.Schema == ManifestSchemaV2 {
+			if isManifestV2OrV3(m.Schema) {
 				if method.Effect != InterfaceEffectRead && method.Effect != InterfaceEffectWrite && method.Effect != InterfaceEffectPlan {
 					return fmt.Errorf("interface %q method %q has invalid effect %q", c.Service, method.Name, method.Effect)
 				}
@@ -367,7 +365,7 @@ func validateContributions(m Manifest) error {
 			contracts[c.Service][method.Name] = effectiveScopes
 		}
 	}
-	if m.Schema == ManifestSchemaV2 && hasOperatorTargetCapability && !usesOperatorTargetBinding {
+	if isManifestV2OrV3(m.Schema) && hasOperatorTargetCapability && !usesOperatorTargetBinding {
 		return fmt.Errorf("manifest v2 capability %s requires a method-bound operator target field", capHTTPOperatorTarget)
 	}
 	if m.UI == nil {
@@ -442,8 +440,8 @@ func validateContributions(m Manifest) error {
 }
 
 func sectionAllowed(m Manifest, section string) bool {
-	if m.Schema == ManifestSchemaV2 {
-		return section == "extensions"
+	if isManifestV2OrV3(m.Schema) {
+		return section == "extensions" || section == "substrate" || section == "services" || section == "connectors"
 	}
 	return pluginNavSections[section] || pluginSectionRe.MatchString(section)
 }

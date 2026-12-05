@@ -218,6 +218,14 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request, p prin
 	s.removeGuardRealityAudit(req.NodeID)
 	s.forgetLineMetaSync(req.NodeID)
 
+	// Step 23: cascade removal from universal fact graph (graph.db).
+	if s.graphStore != nil {
+		if err := s.graphStore.DeleteNodeCascade(r.Context(), req.NodeID); err != nil && s.logger != nil {
+			s.logger.Printf("node.delete: purge graph entity for node %q: %v", req.NodeID, err)
+		}
+		invalidateGraphProjectCache(s.graphStore)
+	}
+
 	// Exactly one node.delete audit event, AFTER all cleanups so counts are
 	// final. Audit rows are append-only and never deleted.
 	s.recordPrincipalAudit(p, model.AuditEvent{

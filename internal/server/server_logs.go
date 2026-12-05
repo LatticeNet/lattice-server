@@ -436,10 +436,12 @@ func (s *Server) handleLogStats(w http.ResponseWriter, r *http.Request, p princi
 
 func (s *Server) handleAgentLogSources(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.URL.Query().Get("node_id")
-	if _, ok := s.authenticateNode(r, nodeID, bearerToken(r)); !ok {
+	node, ok := s.authenticateNode(r, nodeID, bearerToken(r))
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	nodeID = node.ID
 	if s.logStore == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"sources": []model.LogSource{}})
 		return
@@ -475,7 +477,7 @@ func (s *Server) handleAgentLogs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
-	_ = node
+	req.NodeID = node.ID
 	if s.logStore == nil {
 		writeError(w, http.StatusServiceUnavailable, apiError(model.APIErrorInternal, "log ingestion is not enabled"))
 		return

@@ -24,10 +24,11 @@ import (
 // monitors, and the other nodes are outside its domain rather than hidden
 // from it.
 const (
-	expiringKindMachine = "machine_renewal"
-	expiringKindVPNUser = "vpn_user"
-	expiringKindShare   = "share"
-	expiringKindTLS     = "tls_certificate"
+	expiringKindMachine  = "machine_renewal"
+	expiringKindVPNUser  = "vpn_user"
+	expiringKindShare    = "share"
+	expiringKindTLS      = "tls_certificate"
+	expiringKindDeclared = "declared_expiry"
 
 	expiringStateOverdue  = "overdue"
 	expiringStateDue      = "due"
@@ -189,6 +190,29 @@ func (s *Server) expiringFor(p principal, now time.Time, within int) expiringRes
 				Days:     days,
 				State:    expiringState(days),
 				Href:     "/platform/publishing?origin=share&share=" + url.QueryEscape(share.ID),
+			})
+		}
+	}
+
+	if readable[expiringKindMachine] && unrestricted {
+		for _, decl := range s.store.DeclaredExpiryItems() {
+			if decl.ExpiresAt.IsZero() {
+				continue
+			}
+			days := daysUntilRenewal(now, decl.ExpiresAt)
+			state := expiringState(days)
+			if decl.AutoRenewEnabled {
+				state = expiringStateAuto
+			}
+			add(expiringItem{
+				Kind:     expiringKindDeclared,
+				ID:       decl.ID,
+				Title:    decl.Name,
+				Subtitle: joinNonEmpty(" · ", decl.Category, decl.Vendor),
+				DueAt:    decl.ExpiresAt.UTC(),
+				Days:     days,
+				State:    state,
+				Href:     "/inventory?declared=" + url.QueryEscape(decl.ID),
 			})
 		}
 	}

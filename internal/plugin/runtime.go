@@ -315,6 +315,9 @@ func (m *RuntimeManager) Start(ctx context.Context, loaded Loaded) (RuntimeStatu
 	}
 	broker.attachAuthority(newGenerationAuthority())
 	runner := m.runnerFor(loaded.Manifest.Type)
+	if isUIDomainRuntimeLess(loaded.Manifest) {
+		runner = uiDomainRunner{}
+	}
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -1120,5 +1123,30 @@ func (noopRunner) Start(ctx context.Context, req RunnerStartRequest) (RunnerStar
 }
 
 func (noopRunner) Stop(ctx context.Context, req RunnerStopRequest) error {
+	return ctx.Err()
+}
+
+type uiDomainRunner struct{}
+
+func (uiDomainRunner) Name() string { return "ui-domain" }
+
+func (uiDomainRunner) Start(ctx context.Context, req RunnerStartRequest) (RunnerStartResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RunnerStartResult{}, err
+	}
+	return RunnerStartResult{Message: "ui-domain bundle armed (core-backed, no subprocess)"}, nil
+}
+
+func (uiDomainRunner) Stop(ctx context.Context, req RunnerStopRequest) error { return ctx.Err() }
+
+func (uiDomainRunner) Prepare(ctx context.Context, req RunnerStartRequest) (RunnerStartResult, error) {
+	return uiDomainRunner{}.Start(ctx, req)
+}
+
+func (uiDomainRunner) ActivateGeneration(pluginID string, generation uint64) error { return nil }
+func (uiDomainRunner) AbortGeneration(ctx context.Context, pluginID string, generation uint64) error {
+	return ctx.Err()
+}
+func (uiDomainRunner) RetireGeneration(ctx context.Context, pluginID string, generation uint64) error {
 	return ctx.Err()
 }

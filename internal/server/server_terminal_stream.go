@@ -262,10 +262,12 @@ func keepAliveLeg(c *websocketx.Conn, stop <-chan struct{}) {
 // foreign node.
 func (s *Server) handleAgentTerminalStream(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	if _, ok := s.authenticateNode(r, nodeID, bearerToken(r)); !ok {
+	node, ok := s.authenticateNode(r, nodeID, bearerToken(r))
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
+	nodeID = node.ID
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	if sessionID == "" {
 		writeError(w, http.StatusBadRequest, errors.New("session_id is required"))

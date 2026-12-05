@@ -68,6 +68,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -96,9 +97,9 @@ var DefaultTiers = []Tier{
 }
 
 const (
-	// DefaultMaxSeries fits the control plane's own series (about 130) plus
-	// seven per node for a fleet of about 120 nodes.
-	DefaultMaxSeries = 1024
+	// DefaultMaxSeries fits the control plane's own series plus per-node and
+	// edge-gateway series for a 400+ node fleet.
+	DefaultMaxSeries = 4096
 	// DefaultMaxSeriesPerOwner bounds one owner: the route groups, a
 	// plugin's methods, the store's callers.
 	DefaultMaxSeriesPerOwner = 256
@@ -276,8 +277,9 @@ func Open(path string, opts Options) (db *DB, err error) {
 	bdb, err = bolt.Open(path, 0o600, &bolt.Options{
 		Timeout: 2 * time.Second,
 		// The hash-map freelist allocates in constant time however many
-		// pages retention has freed.
-		FreelistType: bolt.FreelistMapType,
+		// pages retention has freed; NoFreelistSync avoids per-tx freelist flushes.
+		FreelistType:   bolt.FreelistMapType,
+		NoFreelistSync: true,
 	})
 	if errors.Is(err, bolt.ErrTimeout) {
 		return nil, fmt.Errorf("%w: %s", ErrLocked, path)
@@ -438,6 +440,21 @@ func (db *DB) Close() error {
 	db.closed = true
 	db.mu.Unlock()
 	return db.bolt.Close()
+}
+
+// WriteSnapshot streams a consistent read-only copy of metrics.db to w via
+// bbolt Tx.WriteTo without blocking concurrent readers or writers.
+func (db *DB) WriteSnapshot(w io.Writer) (int64, error) {
+	if db == nil || db.bolt == nil {
+		return 0, nil
+	}
+	var written int64
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		n, err := tx.WriteTo(w)
+		written = n
+		return err
+	})
+	return written, err
 }
 
 func (db *DB) now() time.Time { return db.opts.Now() }

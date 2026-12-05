@@ -206,6 +206,19 @@ type State struct {
 	// NodeGroupGuardBindings binds security groups to node groups, keyed by
 	// node group id (design 32 S4).
 	NodeGroupGuardBindings map[string]model.NodeGroupGuardBinding `json:"node_group_guard_bindings,omitempty"`
+	// v3 Sovereign Cloud state collections (zero-value omitempty for clean upgrades).
+	WitnessLeaseSeed    string                              `json:"witness_lease_seed,omitempty"`
+	ActiveWitnessLease  *model.WitnessMaintenanceLease      `json:"active_witness_lease,omitempty"`
+	NodeAliases         map[string]string                   `json:"node_aliases,omitempty"`
+	ChangeSets          map[string]model.ChangeSet          `json:"change_sets,omitempty"`
+	WGNetworks          map[string]model.WGNetwork          `json:"wg_networks,omitempty"`
+	WGMemberships       map[string]model.WGMembership       `json:"wg_memberships,omitempty"` // key: "<network_id>/<node_id>"
+	WGExternalPeers     map[string]model.WGExternalPeer     `json:"wg_external_peers,omitempty"`
+	WorkloadUnits       map[string]model.WorkloadUnit       `json:"workload_units,omitempty"`
+	ManagedDatabases    map[string]model.ManagedDatabase    `json:"managed_databases,omitempty"`
+	PublishedRoutes     map[string]model.PublishedRoute     `json:"published_routes,omitempty"`
+	RenewalReceipts     map[string]model.RenewalReceipt     `json:"renewal_receipts,omitempty"`
+	DeclaredExpiryItems map[string]model.DeclaredExpiryItem `json:"declared_expiry_items,omitempty"`
 }
 
 // TaskResultReceipt is the compact, durable idempotency record retained for a
@@ -1262,6 +1275,43 @@ func (st *State) ensureMaps() {
 	if st.AgentArtifactManifests == nil {
 		st.AgentArtifactManifests = map[string]AgentArtifactManifest{}
 	}
+	if st.NodeAliases == nil {
+		st.NodeAliases = map[string]string{}
+	}
+	if st.ChangeSets == nil {
+		st.ChangeSets = map[string]model.ChangeSet{}
+	}
+	if st.WGNetworks == nil {
+		st.WGNetworks = map[string]model.WGNetwork{}
+	}
+	if st.WGMemberships == nil {
+		st.WGMemberships = map[string]model.WGMembership{}
+	}
+	if st.WGExternalPeers == nil {
+		st.WGExternalPeers = map[string]model.WGExternalPeer{}
+	}
+	if st.WorkloadUnits == nil {
+		st.WorkloadUnits = map[string]model.WorkloadUnit{}
+	}
+	if st.ManagedDatabases == nil {
+		st.ManagedDatabases = map[string]model.ManagedDatabase{}
+	}
+	if st.PublishedRoutes == nil {
+		st.PublishedRoutes = map[string]model.PublishedRoute{}
+	}
+	if st.RenewalReceipts == nil {
+		st.RenewalReceipts = map[string]model.RenewalReceipt{}
+	}
+	if st.DeclaredExpiryItems == nil {
+		st.DeclaredExpiryItems = map[string]model.DeclaredExpiryItem{}
+	}
+	// Auto-normalize legacy currency typo ("CHY" -> "CNY") in MachineProfiles.
+	for id, mp := range st.MachineProfiles {
+		if norm := model.NormalizeCurrency(mp.Currency); norm != mp.Currency {
+			mp.Currency = norm
+			st.MachineProfiles[id] = mp
+		}
+	}
 }
 
 func (s *Store) ensureMaps() {
@@ -1300,7 +1350,7 @@ func (s *Store) persistState(st State) (committed bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("encrypt state: %w", err)
 	}
-	data, err := json.MarshalIndent(persist, "", "  ")
+	data, err := json.Marshal(persist)
 	if err != nil {
 		return false, err
 	}

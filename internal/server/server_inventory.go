@@ -649,7 +649,7 @@ func (s *Server) machineProfileFromRequest(req machineProfileRequest, existing m
 		out.PriceCents = req.PriceCents
 	}
 	if create || req.has("currency") {
-		out.Currency = strings.ToUpper(clampPrintable(req.Currency, 12))
+		out.Currency = model.NormalizeCurrency(clampPrintable(req.Currency, 12))
 	}
 	if create || req.has("purchased_at") {
 		out.PurchasedAt = dateOnlyUTC(req.PurchasedAt)
@@ -901,6 +901,7 @@ func (s *Server) evaluateReminders(now time.Time) {
 	}
 	s.evaluateProxyConfigDrift(now)
 	s.evaluateAgentUpdatePolicies(now)
+	s.evaluateHeartbeatMonitors(now)
 }
 
 // applyReminderDefaults is the one-time migration behind default-on

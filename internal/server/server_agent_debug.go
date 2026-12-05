@@ -106,6 +106,8 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request) {
 	s.noteBeaconEgress(node.ID, s.clientIP(r))
 	prefetch := s.agentPrefetchPlanFor(node, false).config
 	writeJSON(w, http.StatusOK, model.AgentConfig{
+		CanonicalNodeID:     node.ID,
+		FallbackServers:     s.fallbackServerURLs(),
 		LatticeIdentityUUID: node.LatticeIdentityUUID,
 		Debug: model.AgentDebugConfig{
 			Enabled:       node.AgentDebug.Enabled,
@@ -386,10 +388,12 @@ func (s *Server) handleAgentDebugEvents(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
-	if req.Batch.NodeID != "" && req.Batch.NodeID != req.NodeID {
+	if req.Batch.NodeID != "" && req.Batch.NodeID != req.NodeID && req.Batch.NodeID != node.ID {
 		writeError(w, http.StatusBadRequest, errors.New("batch node_id does not match request node_id"))
 		return
 	}
+	req.NodeID = node.ID
+	req.Batch.NodeID = node.ID
 	if len(req.Batch.Lines) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": 0})
 		return

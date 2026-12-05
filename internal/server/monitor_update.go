@@ -64,10 +64,10 @@ func validMonitorAlertFor(kind, alert string, degraded *model.MonitorDegradedRul
 	if !validMonitorAlert(alert) {
 		return nil, fieldError("alert", errMonitorAlert)
 	}
-	if kind == model.MonitorTypeTLS && alert == model.MonitorAlertDownAndDegraded {
+	if (kind == model.MonitorTypeTLS || kind == model.MonitorTypeHeartbeat) && alert == model.MonitorAlertDownAndDegraded {
 		return nil, fieldError("alert", errTLSDegraded)
 	}
-	if kind == model.MonitorTypeTLS && degraded != nil {
+	if (kind == model.MonitorTypeTLS || kind == model.MonitorTypeHeartbeat) && degraded != nil {
 		return nil, fieldError("degraded", errTLSDegraded)
 	}
 	if err := model.ValidateDegradedRule(degraded); err != nil {

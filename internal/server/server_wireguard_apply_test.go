@@ -32,7 +32,8 @@ func TestWireGuardApplyHasRollbackWatchdogAndSelfcheck(t *testing.T) {
 		// dead-man switch, armed before the commit
 		"start_watchdog",
 		"WATCHDOG_FIRED=/tmp/lattice-wireguard-watchdog.$$",
-		"trap 'rollback; cleanup_watchdog; rm -f \"$STRIPPED\"' ERR",
+		"trap lattice_on_exit EXIT",
+		"trap 'exit 143' TERM",
 		"sleep 60",
 		// commit
 		"wg-quick up wg0",
@@ -95,8 +96,8 @@ func TestWireGuardApplyUsesSyncconfFastPath(t *testing.T) {
 // cleared on the failure path too, not only on success.
 func TestWireGuardApplyClearsStrippedKeyOnEveryExitPath(t *testing.T) {
 	script := applyScriptForWithServer(model.Approval{Plugin: "wireguard", Plan: testWGPlan}, "")
-	if !strings.Contains(script, `trap 'rollback; cleanup_watchdog; rm -f "$STRIPPED"' ERR`) {
-		t.Fatalf("the ERR trap must remove the stripped key file:\n%s", script)
+	if !strings.Contains(script, `rm -f "$STRIPPED"`) || !strings.Contains(script, `trap lattice_on_exit EXIT`) {
+		t.Fatalf("the POSIX EXIT trap must remove the stripped key file:\n%s", script)
 	}
 	if !strings.Contains(script, "  rm -f \"$STRIPPED\"\n") {
 		t.Fatalf("the success path must remove the stripped key file:\n%s", script)

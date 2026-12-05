@@ -21,6 +21,7 @@ import (
 	"unicode"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/applyskel"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/proxycore"
@@ -470,11 +471,13 @@ func (s *Server) handleAgentProxyUsage(w http.ResponseWriter, r *http.Request) {
 	if !decodeAgentJSON(w, r, &req) {
 		return
 	}
-	if _, ok := s.authenticateAgentRequest(r, req.NodeID); !ok {
+	node, ok := s.authenticateAgentRequest(r, req.NodeID)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
 		return
 	}
-	req.Snapshot.NodeID = req.NodeID
+	req.NodeID = node.ID
+	req.Snapshot.NodeID = node.ID
 	result, err := s.applyProxyUsageSnapshot(req.Snapshot)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -1107,26 +1110,25 @@ func proxyCoreApplyScript(artifact proxycore.Artifact) string {
 		"    service " + service + " restart 2>/dev/null || true\n" +
 		"  fi\n" +
 		"}\n" +
-		"trap 'cleanup_candidate; restore_target; restart_after_restore' ERR\n" +
-		heredocWrite(shellQuote(candidate), marker, artifact.ConfigJSON) +
-		"chmod 0600 \"$CANDIDATE\"\n" +
-		checkCmd + "\n" +
-		"if [ -e \"$TARGET\" ]; then\n" +
-		"  cp -p \"$TARGET\" \"$BACKUP\"\n" +
-		"  RESTORE_TARGET=backup\n" +
-		"else\n" +
-		"  RESTORE_TARGET=remove\n" +
-		"fi\n" +
-		"mv -f \"$CANDIDATE\" \"$TARGET\"\n" +
-		"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n" +
-		"  systemctl reload " + service + " 2>/dev/null || systemctl restart " + service + "\n" +
-		"elif command -v service >/dev/null 2>&1; then\n" +
-		"  service " + service + " reload 2>/dev/null || service " + service + " restart\n" +
-		"else\n" +
-		"  echo " + shellQuote("lattice proxycore: no supported service manager found for "+service+" reload/restart") + " >&2\n" +
-		"  exit 1\n" +
-		"fi\n" +
-		"trap - ERR\n" +
+		applyskel.WrapPOSIXExitGuard("cleanup_candidate\nrestore_target\nrestart_after_restore",
+			heredocWrite(shellQuote(candidate), marker, artifact.ConfigJSON)+
+				"chmod 0600 \"$CANDIDATE\"\n"+
+				checkCmd+"\n"+
+				"if [ -e \"$TARGET\" ]; then\n"+
+				"  cp -p \"$TARGET\" \"$BACKUP\"\n"+
+				"  RESTORE_TARGET=backup\n"+
+				"else\n"+
+				"  RESTORE_TARGET=remove\n"+
+				"fi\n"+
+				"mv -f \"$CANDIDATE\" \"$TARGET\"\n"+
+				"if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then\n"+
+				"  systemctl reload "+service+" 2>/dev/null || systemctl restart "+service+"\n"+
+				"elif command -v service >/dev/null 2>&1; then\n"+
+				"  service "+service+" reload 2>/dev/null || service "+service+" restart\n"+
+				"else\n"+
+				"  echo "+shellQuote("lattice proxycore: no supported service manager found for "+service+" reload/restart")+" >&2\n"+
+				"  exit 1\n"+
+				"fi\n") +
 		"rm -f \"$BACKUP\"\n" +
 		"echo " + shellQuote("lattice proxycore: "+service+" config applied and verified") + "\n"
 }

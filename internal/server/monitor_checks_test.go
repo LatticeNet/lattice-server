@@ -987,7 +987,10 @@ func TestLegacyZeroCertificateRowsAreOmitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := strings.Replace(string(raw), `"latency_ms": 4,`, `"latency_ms": 4, "cert_not_after": "0001-01-01T00:00:00Z",`, 1)
+	legacy := strings.Replace(string(raw), `"latency_ms":4,`, `"latency_ms":4,"cert_not_after":"0001-01-01T00:00:00Z",`, 1)
+	if legacy == string(raw) {
+		legacy = strings.Replace(string(raw), `"latency_ms": 4,`, `"latency_ms": 4, "cert_not_after": "0001-01-01T00:00:00Z",`, 1)
+	}
 	if legacy == string(raw) {
 		t.Fatal("no stored row to age")
 	}

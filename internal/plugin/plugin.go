@@ -12,6 +12,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -25,22 +26,25 @@ const (
 )
 
 type Manifest struct {
-	Schema           string             `json:"schema,omitempty"`
-	ID               string             `json:"id"`
-	Name             string             `json:"name"`
-	Type             string             `json:"type"`
-	Capabilities     []string           `json:"capabilities"`
-	Version          string             `json:"version,omitempty"`
-	Entrypoint       string             `json:"entrypoint,omitempty"`
-	Publisher        string             `json:"publisher,omitempty"`
-	DigestSHA256     string             `json:"digest_sha256,omitempty"`
-	SignatureEd25519 string             `json:"signature_ed25519,omitempty"`
-	Bundle           *BundleSpec        `json:"bundle,omitempty"`
-	Runtime          *RuntimeSpec       `json:"runtime,omitempty"`
-	UIRuntime        *UIRuntimeSpec     `json:"ui_runtime,omitempty"`
-	Compatibility    *CompatibilitySpec `json:"compatibility,omitempty"`
-	MinServer        string             `json:"min_server,omitempty"`
-	HostAccess       *HostAccessSpec    `json:"host_access,omitempty"`
+	Schema           string              `json:"schema,omitempty"`
+	Kind             string              `json:"kind,omitempty"`
+	ID               string              `json:"id"`
+	Name             string              `json:"name"`
+	Type             string              `json:"type"`
+	Capabilities     []string            `json:"capabilities"`
+	Version          string              `json:"version,omitempty"`
+	Entrypoint       string              `json:"entrypoint,omitempty"`
+	Publisher        string              `json:"publisher,omitempty"`
+	DigestSHA256     string              `json:"digest_sha256,omitempty"`
+	SignatureEd25519 string              `json:"signature_ed25519,omitempty"`
+	SigningCert      *SigningCertificate `json:"signing_cert,omitempty"`
+	ProvidesDrivers  []string            `json:"provides_drivers,omitempty"`
+	Bundle           *BundleSpec         `json:"bundle,omitempty"`
+	Runtime          *RuntimeSpec        `json:"runtime,omitempty"`
+	UIRuntime        *UIRuntimeSpec      `json:"ui_runtime,omitempty"`
+	Compatibility    *CompatibilitySpec  `json:"compatibility,omitempty"`
+	MinServer        string              `json:"min_server,omitempty"`
+	HostAccess       *HostAccessSpec     `json:"host_access,omitempty"`
 	// UI + Interfaces are the design-10 dashboard contributions: declarative data
 	// (nav/views) + the interfaces the plugin exposes. They are covered by the
 	// signature (see SigningPayload) so a tampered contribution fails verification.
@@ -64,6 +68,7 @@ type DependencySpec struct {
 
 type TrustPolicy struct {
 	TrustedPublishers map[string]ed25519.PublicKey
+	RevokedSubkeys    map[string]bool
 	// AllowUnsignedHostRisk opts OUT of signature enforcement for host-risk
 	// plugins. The zero value is fail-closed: host-risk plugins require a trusted
 	// publisher signature unless an operator explicitly sets this true (dev only).
@@ -72,6 +77,7 @@ type TrustPolicy struct {
 
 type trustPolicyJSON struct {
 	TrustedPublishers     map[string]string `json:"trusted_publishers"`
+	RevokedSubkeys        []string          `json:"revoked_subkeys,omitempty"`
 	AllowUnsignedHostRisk bool              `json:"allow_unsigned_host_risk"`
 }
 
@@ -235,10 +241,18 @@ func validateDependencies(m Manifest) error {
 }
 
 func VerifyManifest(m Manifest, artifact []byte, policy TrustPolicy) error {
+	return verifyManifestWithMode(m, artifact, policy, true)
+}
+
+func verifyManifestForLoad(m Manifest, artifact []byte, policy TrustPolicy) error {
+	return verifyManifestWithMode(m, artifact, policy, false)
+}
+
+func verifyManifestWithMode(m Manifest, artifact []byte, policy TrustPolicy, enforceSubkeyWindow bool) error {
 	if err := ValidateManifest(m); err != nil {
 		return err
 	}
-	requireSignature := m.Schema == ManifestSchemaV2 || (manifestHasRisk(m, RiskHost) && !policy.AllowUnsignedHostRisk)
+	requireSignature := isManifestV2OrV3(m.Schema) || (manifestHasRisk(m, RiskHost) && !policy.AllowUnsignedHostRisk)
 	digest := manifestArtifactDigest(m)
 	if digest != "" {
 		if err := verifyDigest(digest, artifact); err != nil {
@@ -258,6 +272,17 @@ func VerifyManifest(m Manifest, artifact []byte, policy TrustPolicy) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("trusted publisher %q has invalid ed25519 key", m.Publisher)
 	}
+	verifyPub := pub
+	if m.SigningCert != nil {
+		if m.SigningCert.Publisher != m.Publisher {
+			return fmt.Errorf("signing_cert publisher %q does not match manifest publisher %q", m.SigningCert.Publisher, m.Publisher)
+		}
+		subPub, err := VerifySigningCertificate(*m.SigningCert, pub, policy.RevokedSubkeys, time.Now().UTC(), enforceSubkeyWindow)
+		if err != nil {
+			return err
+		}
+		verifyPub = subPub
+	}
 	if digest == "" {
 		return errors.New("manifest signature requires an artifact digest")
 	}
@@ -268,7 +293,7 @@ func VerifyManifest(m Manifest, artifact []byte, policy TrustPolicy) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(pub, SigningPayload(m), sig) {
+	if !ed25519.Verify(verifyPub, SigningPayload(m), sig) {
 		return errors.New("invalid signature")
 	}
 	return nil
@@ -310,7 +335,13 @@ func ParseTrustPolicyJSON(data []byte) (TrustPolicy, error) {
 	}
 	policy := TrustPolicy{
 		TrustedPublishers:     map[string]ed25519.PublicKey{},
+		RevokedSubkeys:        map[string]bool{},
 		AllowUnsignedHostRisk: in.AllowUnsignedHostRisk,
+	}
+	for _, sub := range in.RevokedSubkeys {
+		if sub != "" {
+			policy.RevokedSubkeys[sub] = true
+		}
 	}
 	for publisher, encoded := range in.TrustedPublishers {
 		if !validPluginID(publisher) {
@@ -331,6 +362,12 @@ func DigestSHA256(artifact []byte) string {
 }
 
 func SigningPayload(m Manifest) []byte {
+	if m.Schema == ManifestSchemaV3 {
+		unsigned := m
+		unsigned.SignatureEd25519 = ""
+		encoded, _ := json.Marshal(unsigned)
+		return append([]byte("LATTICE-PLUGIN-MANIFEST-V3\n"), encoded...)
+	}
 	if m.Schema == ManifestSchemaV2 {
 		unsigned := m
 		unsigned.SignatureEd25519 = ""

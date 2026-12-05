@@ -5,11 +5,47 @@ import "strings"
 type Principal struct {
 	ActorID         string
 	TokenID         string
+	TokenTier       string // "" (legacy/session) | "automation" | "break_glass"
 	Scopes          []string
 	ServerAllowlist []string
 }
 
+// automationForbiddenScopes are scopes a plan-only automation token (MCP / CLI)
+// is structurally forbidden to exercise, regardless of what strings sit in its
+// Scopes slice. Even if a database record were tampered with, the kernel RBAC
+// gate fails closed on every approval decision, direct root task, terminal,
+// secret reveal, and identity/plugin mutation.
+var automationForbiddenScopes = map[string]bool{
+	"network:apply":  true,
+	"secrets:reveal": true,
+	"task:run":       true,
+	"terminal:open":  true,
+	"token:admin":    true,
+	"user:admin":     true,
+	"oidc:admin":     true,
+	"plugin:admin":   true,
+	"backup:admin":   true,
+}
+
+func AutomationForbidden(scope string) bool {
+	if scope == "*" || automationForbiddenScopes[scope] {
+		return true
+	}
+	if strings.HasSuffix(scope, ":*") {
+		prefix := strings.TrimSuffix(scope, "*")
+		for k := range automationForbiddenScopes {
+			if strings.HasPrefix(k, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func Allows(p Principal, scope string, nodeID string) bool {
+	if p.TokenTier == "automation" && automationForbiddenScopes[scope] {
+		return false
+	}
 	if !scopeAllowed(p.Scopes, scope) {
 		return false
 	}
@@ -33,10 +69,16 @@ func Allows(p Principal, scope string, nodeID string) bool {
 //
 // Never test it with Allows, which reads "*" as covering every scope. The
 // server's reveal gate tests it with HoldsExplicitScope.
-const SecretRevealScope = "secrets:reveal"
+const (
+	SecretRevealScope = "secrets:reveal"
+	BackupAdminScope  = "backup:admin"
+)
 
 // explicitOnlyScopes are scopes a principal holds only by naming them.
-var explicitOnlyScopes = map[string]bool{SecretRevealScope: true}
+var explicitOnlyScopes = map[string]bool{
+	SecretRevealScope: true,
+	BackupAdminScope:  true,
+}
 
 // ExplicitOnly reports whether scope is held only by naming it. The server
 // grants such a scope through its own door (a token minted by a full
@@ -96,6 +138,8 @@ func compatibleScopes(required string) []string {
 		// sshguard:admin could author and decide an SSH Guard plan and not be
 		// able to list the approval they just created.
 		return []string{"sshguard:admin"}
+	case "workload:read":
+		return []string{"workload:admin"}
 	case "proxy:read":
 		return []string{"vpncore:read"}
 	case "proxy:admin":
@@ -197,6 +241,10 @@ var KnownScopes = map[string]struct{}{
 	"vpncore:read":    {},
 	"wireguard:admin": {},
 	"wireguard:read":  {},
+	"workload:admin":  {},
+	"workload:read":   {},
+	"changeset:plan":  {},
+	"backup:admin":    {},
 }
 
 // ValidScope reports whether s is a grantable scope: the global superuser "*", a

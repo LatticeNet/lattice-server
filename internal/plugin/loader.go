@@ -183,11 +183,11 @@ func (l Loader) loadBundle(bundle string) (Loaded, error) {
 		return Loaded{}, err
 	}
 	artifactPath := filepath.Join(bundle, artifactFileName)
-	artifact, err := l.readArtifact(artifactPath, m.Schema == ManifestSchemaV2)
+	artifact, err := l.readArtifact(artifactPath, isManifestV2OrV3(m.Schema))
 	if err != nil {
 		return Loaded{}, fmt.Errorf("read artifact: %w", err)
 	}
-	if err := VerifyManifest(m, artifact, l.Policy); err != nil {
+	if err := verifyManifestForLoad(m, artifact, l.Policy); err != nil {
 		return Loaded{}, err
 	}
 	caps := append([]string(nil), m.Capabilities...)
@@ -197,7 +197,7 @@ func (l Loader) loadBundle(bundle string) (Loaded, error) {
 		ArtifactPath: artifactPath, ArtifactDigest: manifestArtifactDigest(m),
 		BundleLimits: l.Limits,
 	}
-	if m.Schema != ManifestSchemaV2 {
+	if !isManifestV2OrV3(m.Schema) {
 		return loaded, nil
 	}
 	if l.CacheDir == "" {
@@ -207,12 +207,14 @@ func (l Loader) loadBundle(bundle string) (Loaded, error) {
 	if platform == "" {
 		platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
-	extracted, err := ExtractBundleV2(l.CacheDir, m, artifact, platform, l.Limits, l.Policy)
+	extracted, err := extractBundleForLoad(l.CacheDir, m, artifact, platform, l.Limits, l.Policy)
 	if err != nil {
 		return Loaded{}, err
 	}
 	loaded.ExtractedRoot = extracted.Root
-	loaded.RuntimeEntry = m.Runtime.Entrypoints[platform]
+	if m.Runtime != nil && m.Runtime.Entrypoints != nil {
+		loaded.RuntimeEntry = m.Runtime.Entrypoints[platform]
+	}
 	loaded.RuntimePath = extracted.RuntimePath
 	loaded.UIRoot = extracted.UIRoot
 	loaded.UIEntry = extracted.UIEntry

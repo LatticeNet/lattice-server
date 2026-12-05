@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	sdkid "github.com/LatticeNet/lattice-sdk/id"
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -17,17 +19,28 @@ type graphPrincipalCtxKey struct{}
 
 const graphNodeProjectMinInterval = 5 * time.Second
 
-// graphProjectState throttles repeated node projections so concurrent graph GET
-// polls do not contend on SQLite write transactions.
+// graphProjectCache throttles repeated node projections and tracks any
+// projection anomalies per graph.Store so /api/graph/summary surfaces silent
+// coverage gaps instead of hiding them.
 var graphProjectCache struct {
 	mu      sync.Mutex
 	byStore map[*graph.Store]time.Time
+	errors  map[*graph.Store][]string
+}
+
+func invalidateGraphProjectCache(gs *graph.Store) {
+	if gs == nil {
+		return
+	}
+	graphProjectCache.mu.Lock()
+	if graphProjectCache.byStore != nil {
+		delete(graphProjectCache.byStore, gs)
+	}
+	graphProjectCache.mu.Unlock()
 }
 
 // principalAllowsFleetGraph returns true only for principals that are not
-// restricted to a subset of nodes. Until per-node graph filtering ships in
-// Wave 2, node-confined tokens fail closed (403) rather than reading other
-// nodes' entities and facts.
+// restricted to a subset of nodes.
 func principalAllowsFleetGraph(p principal) bool {
 	if len(p.Principal.ServerAllowlist) == 0 {
 		return true
@@ -52,6 +65,26 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 			_, ok := s.authenticateAgentRequest(r, nodeID)
 			return ok
 		},
+		ResolveNodeID: func(nodeID string) string {
+			if s.store == nil {
+				return nodeID
+			}
+			return s.store.ResolveNodeID(nodeID)
+		},
+		ExpectedNodeCount: func() int {
+			if s.store == nil {
+				return 0
+			}
+			return len(s.store.Nodes())
+		},
+		ProjectionErrors: func() int {
+			graphProjectCache.mu.Lock()
+			defer graphProjectCache.mu.Unlock()
+			if graphProjectCache.errors == nil {
+				return 0
+			}
+			return len(graphProjectCache.errors[s.graphStore])
+		},
 		WrapAgent: s.withAgentLimit,
 		WrapRead: func(scope string, next http.HandlerFunc) http.HandlerFunc {
 			return s.withAuth(scope, func(w http.ResponseWriter, r *http.Request, p principal) {
@@ -75,9 +108,8 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 	})
 }
 
-// projectNodesToGraph derives rebuildable node entities and metadata facts
-// from the authoritative state.json store into graph.db, rate-limited so
-// concurrent GET requests do not serialize on a SQLite write transaction.
+// projectNodesToGraph derives rebuildable node, workload, database, and route
+// entities and metadata facts from the authoritative state store into graph.db.
 func (s *Server) projectNodesToGraph() {
 	if s.graphStore == nil || s.store == nil {
 		return
@@ -96,12 +128,24 @@ func (s *Server) projectNodesToGraph() {
 
 	nodes := s.store.Nodes()
 	entities := make([]model.GraphEntity, 0, len(nodes))
-	facts := make([]model.GraphFact, 0, len(nodes)*2)
+	facts := make([]model.GraphFact, 0, len(nodes)*3)
+	var projErrs []string
+
 	for _, n := range nodes {
-		id := "node:" + n.ID
+		if !sdkid.ValidNodeID(n.ID) {
+			projErrs = append(projErrs, fmt.Sprintf("node %q violates canonical ID grammar (run /api/nodes/rekey)", n.ID))
+			continue
+		}
+		entityID := "node:" + n.ID
 		labels := map[string]string{}
+		for k, v := range n.Labels {
+			labels[k] = v
+		}
 		if n.Role != "" {
 			labels["role"] = n.Role
+		}
+		if n.Slug != "" {
+			labels["slug"] = n.Slug
 		}
 		if n.AgentVersion != "" {
 			labels["agent_version"] = n.AgentVersion
@@ -109,10 +153,7 @@ func (s *Server) projectNodesToGraph() {
 		if len(n.Tags) > 0 {
 			labels["tags"] = strings.Join(n.Tags, ",")
 		}
-		name := n.Name
-		if name == "" {
-			name = n.ID
-		}
+		name := n.EffectiveDisplayName()
 		scope := ""
 		for _, tag := range n.Tags {
 			trimmed := strings.TrimSpace(tag)
@@ -122,7 +163,7 @@ func (s *Server) projectNodesToGraph() {
 			}
 		}
 		entities = append(entities, model.GraphEntity{
-			ID:     id,
+			ID:     entityID,
 			Kind:   "node",
 			Name:   name,
 			Scope:  scope,
@@ -130,7 +171,7 @@ func (s *Server) projectNodesToGraph() {
 		})
 		if n.Role != "" {
 			if raw, err := json.Marshal(n.Role); err == nil {
-				facts = append(facts, model.GraphFact{Entity: id, Key: "node.role", Value: raw})
+				facts = append(facts, model.GraphFact{Entity: entityID, Key: "node.role", Value: raw})
 			}
 		}
 		status := "offline"
@@ -140,10 +181,78 @@ func (s *Server) projectNodesToGraph() {
 			status = "online"
 		}
 		if raw, err := json.Marshal(status); err == nil {
-			facts = append(facts, model.GraphFact{Entity: id, Key: "node.status", Value: raw})
+			facts = append(facts, model.GraphFact{Entity: entityID, Key: "node.status", Value: raw})
+		}
+		if n.Reachability != nil && n.Reachability.Mode != "" {
+			if raw, err := json.Marshal(n.Reachability.Mode); err == nil {
+				facts = append(facts, model.GraphFact{Entity: entityID, Key: "net.ipv4_class", Value: raw})
+			}
 		}
 	}
-	if err := s.graphStore.UpsertProjectedEntities(context.Background(), "projection:state-nodes", entities, facts); err != nil && s.logger != nil {
-		s.logger.Printf("graph node projection failed: %v", err)
+
+	for _, w := range s.store.WorkloadUnits() {
+		if !sdkid.ValidGraphEntityID("workload:" + w.ID) {
+			continue
+		}
+		eid := "workload:" + w.ID
+		entities = append(entities, model.GraphEntity{
+			ID:    eid,
+			Kind:  "workload",
+			Name:  w.Name,
+			Scope: w.Slug,
+		})
+		state := "disabled"
+		if w.Enabled {
+			state = "enabled"
+		}
+		if raw, err := json.Marshal(state); err == nil {
+			facts = append(facts, model.GraphFact{Entity: eid, Key: "workload.state", Value: raw})
+		}
 	}
+	for _, db := range s.store.ManagedDatabases() {
+		if !sdkid.ValidGraphEntityID("database:" + db.ID) {
+			continue
+		}
+		eid := "database:" + db.ID
+		entities = append(entities, model.GraphEntity{
+			ID:    eid,
+			Kind:  "database",
+			Name:  db.Name,
+			Scope: db.Engine,
+		})
+		if raw, err := json.Marshal(db.Engine); err == nil && db.Engine != "" {
+			facts = append(facts, model.GraphFact{Entity: eid, Key: "database.engine", Value: raw})
+		}
+	}
+	for _, rt := range s.store.PublishedRoutes() {
+		if !sdkid.ValidGraphEntityID("route:" + rt.ID) {
+			continue
+		}
+		eid := "route:" + rt.ID
+		entities = append(entities, model.GraphEntity{
+			ID:   eid,
+			Kind: "route",
+			Name: rt.Hostname + rt.PathPrefix,
+			Labels: map[string]string{
+				"ingress_mode": rt.IngressMode,
+			},
+		})
+		if raw, err := json.Marshal(rt.IngressMode); err == nil && rt.IngressMode != "" {
+			facts = append(facts, model.GraphFact{Entity: eid, Key: "edge.ingress_mode", Value: raw})
+		}
+	}
+
+	if err := s.graphStore.UpsertProjectedEntities(context.Background(), "projection:state-nodes", entities, facts); err != nil {
+		projErrs = append(projErrs, err.Error())
+		if s.logger != nil {
+			s.logger.Printf("graph node projection failed: %v", err)
+		}
+	}
+
+	graphProjectCache.mu.Lock()
+	if graphProjectCache.errors == nil {
+		graphProjectCache.errors = map[*graph.Store][]string{}
+	}
+	graphProjectCache.errors[s.graphStore] = projErrs
+	graphProjectCache.mu.Unlock()
 }

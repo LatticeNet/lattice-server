@@ -219,5 +219,5 @@ func (s *Server) dnsCertNotAfter(mon model.Monitor) (time.Time, bool) {
 
 // monitorCreateKinds is the answer to a kind a create does not know.
 var monitorCreateKinds = fmt.Sprintf("only %s monitors are supported", monitorKindList([]string{
-	model.MonitorTypeTCP, model.MonitorTypeHTTP, model.MonitorTypeICMP, model.MonitorTypeBeacon, model.MonitorTypeDNS, model.MonitorTypeTLS,
+	model.MonitorTypeTCP, model.MonitorTypeHTTP, model.MonitorTypeICMP, model.MonitorTypeBeacon, model.MonitorTypeDNS, model.MonitorTypeTLS, model.MonitorTypeHeartbeat,
 }))

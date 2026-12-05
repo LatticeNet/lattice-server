@@ -44,6 +44,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "audit-wal" {
+		if err := runAuditWALCLI(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "audit-wal: %v\n", err)
+			os.Exit(2)
+		}
+		return
+	}
 
 	var listen string
 	var dataPath string

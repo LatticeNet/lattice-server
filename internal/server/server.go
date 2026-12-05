@@ -2893,22 +2893,23 @@ type nodeView struct {
 	// the instant it entered that state and one sentence saying why. The rule
 	// lives in node_status.go; Online and Reachability stay for consumers that
 	// have not moved and are derived from the same fields.
-	Status               string                   `json:"status"`
-	StatusSince          time.Time                `json:"status_since,omitzero"`
-	StatusReason         string                   `json:"status_reason"`
-	Disabled             bool                     `json:"disabled,omitempty"`
-	AgentSourceAllowlist []string                 `json:"agent_source_allowlist,omitempty"`
-	TokenLastUsedAt      time.Time                `json:"token_last_used_at,omitzero"`
-	LastSeen             time.Time                `json:"last_seen,omitzero"`
-	Metrics              model.Metrics            `json:"metrics"`
-	HostFacts            model.HostFacts          `json:"host_facts"`
-	Geo                  *model.NodeGeo           `json:"geo,omitempty"`
-	AgentDebug           model.AgentDebugPolicy   `json:"agent_debug"`
-	AgentLaunch          *model.AgentLaunchConfig `json:"agent_launch,omitempty"`
-	AgentRuntime         *agentRuntimeConfig      `json:"agent_runtime,omitempty"`
-	LoopHealth           *agentLoopHealthView     `json:"loop_health,omitempty"`
-	IPConfig             *model.NodeIPConfig      `json:"ip_config,omitempty"`
-	GroupIDs             []string                 `json:"group_ids,omitempty"`
+	Status               string                           `json:"status"`
+	StatusSince          time.Time                        `json:"status_since,omitzero"`
+	StatusReason         string                           `json:"status_reason"`
+	Disabled             bool                             `json:"disabled,omitempty"`
+	AgentSourceAllowlist []string                         `json:"agent_source_allowlist,omitempty"`
+	TokenLastUsedAt      time.Time                        `json:"token_last_used_at,omitzero"`
+	LastSeen             time.Time                        `json:"last_seen,omitzero"`
+	Metrics              model.Metrics                    `json:"metrics"`
+	HostFacts            model.HostFacts                  `json:"host_facts"`
+	Assessment           *model.NodeEnvironmentAssessment `json:"assessment,omitempty"`
+	Geo                  *model.NodeGeo                   `json:"geo,omitempty"`
+	AgentDebug           model.AgentDebugPolicy           `json:"agent_debug"`
+	AgentLaunch          *model.AgentLaunchConfig         `json:"agent_launch,omitempty"`
+	AgentRuntime         *agentRuntimeConfig              `json:"agent_runtime,omitempty"`
+	LoopHealth           *agentLoopHealthView             `json:"loop_health,omitempty"`
+	IPConfig             *model.NodeIPConfig              `json:"ip_config,omitempty"`
+	GroupIDs             []string                         `json:"group_ids,omitempty"`
 	// ProbeMethods are the monitor kinds the node's agent runs: what it
 	// reported, or tcp and http for an agent that reports nothing.
 	// ProbeRefusals are the kinds its host refuses, with why.
@@ -2941,6 +2942,7 @@ type agentRuntimeConfig struct {
 func (s *Server) toNodeView(n model.Node) nodeView {
 	now := s.now()
 	st := s.nodeStatusFor(n, now)
+	assess := computeNodeAssessment(n, now)
 	return nodeView{
 		Status: st.Status, StatusSince: st.Since, StatusReason: st.Reason,
 		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability, SealPublicKey: n.SealPublicKey,
@@ -2949,7 +2951,7 @@ func (s *Server) toNodeView(n model.Node) nodeView {
 		WireGuardEndpoint: n.WireGuardEndpoint, WireGuardPort: n.WireGuardPort,
 		PublicIP: n.PublicIP, PublicIPv6: n.PublicIPv6, InternalIP: n.InternalIP, InternalIPv6: n.InternalIPv6, AgentVersion: n.AgentVersion,
 		Online: n.Online, Reachability: nodeReachability(n), Disabled: n.Disabled, AgentSourceAllowlist: append([]string(nil), n.AgentSourceAllowlist...), TokenLastUsedAt: n.TokenLastUsedAt, LastSeen: n.LastSeen, Metrics: n.Metrics,
-		HostFacts: n.HostFacts, Geo: n.Geo, AgentDebug: n.AgentDebug, AgentLaunch: n.AgentLaunch, AgentRuntime: s.agentRuntimeSnapshot(n.ID), LoopHealth: s.agentLoopHealthViewFor(n.ID, now), IPConfig: redactNodeIPConfig(n.IPConfig), GroupIDs: n.GroupIDs, CreatedAt: n.CreatedAt,
+		HostFacts: n.HostFacts, Assessment: &assess, Geo: n.Geo, AgentDebug: n.AgentDebug, AgentLaunch: n.AgentLaunch, AgentRuntime: s.agentRuntimeSnapshot(n.ID), LoopHealth: s.agentLoopHealthViewFor(n.ID, now), IPConfig: redactNodeIPConfig(n.IPConfig), GroupIDs: n.GroupIDs, CreatedAt: n.CreatedAt,
 		ProbeMethods: model.EffectiveProbeMethods(n.ProbeMethods), ProbeRefusals: n.ProbeRefusals,
 	}
 }
@@ -10526,72 +10528,6 @@ func validateAgentNetworkMetadata(req agentAuthRequest) error {
 		return fmt.Errorf("invalid wireguard_port %d", req.WGPort)
 	}
 	return nil
-}
-
-const (
-	maxHostFactShort = 96
-	maxHostFactLong  = 192
-	maxHostCPUCores  = 4096
-	maxHostMemory    = uint64(16) << 50 // 16 PiB: reject obviously corrupt node-reported facts.
-)
-
-func normalizeHostFacts(in model.HostFacts, now time.Time) (model.HostFacts, bool) {
-	if hostFactsEmpty(in) {
-		return model.HostFacts{}, false
-	}
-	out := model.HostFacts{
-		Hostname:        clampPrintable(in.Hostname, maxHostFactShort),
-		OS:              clampPrintable(in.OS, maxHostFactShort),
-		Platform:        clampPrintable(in.Platform, maxHostFactShort),
-		PlatformVersion: clampPrintable(in.PlatformVersion, maxHostFactShort),
-		KernelVersion:   clampPrintable(in.KernelVersion, maxHostFactShort),
-		Arch:            clampPrintable(in.Arch, maxHostFactShort),
-		CPUModel:        clampPrintable(in.CPUModel, maxHostFactLong),
-		Virtualization:  clampPrintable(in.Virtualization, maxHostFactShort),
-		InitSystem:      clampPrintable(in.InitSystem, maxHostFactShort),
-		FlashStorage:    in.FlashStorage,
-	}
-	if in.CPUCores > 0 && in.CPUCores <= maxHostCPUCores {
-		out.CPUCores = in.CPUCores
-	}
-	if in.MemoryTotal <= maxHostMemory {
-		out.MemoryTotal = in.MemoryTotal
-	}
-	if in.SwapTotal <= maxHostMemory {
-		out.SwapTotal = in.SwapTotal
-	}
-	if !in.BootTime.IsZero() && !in.BootTime.After(now.Add(5*time.Minute)) {
-		out.BootTime = in.BootTime.UTC()
-	}
-	// Server receipt time wins over the node clock for freshness display.
-	out.ReportedAt = now.UTC()
-	return out, true
-}
-
-func hostFactsEmpty(f model.HostFacts) bool {
-	return f.Hostname == "" && f.OS == "" && f.Platform == "" &&
-		f.PlatformVersion == "" && f.KernelVersion == "" && f.Arch == "" &&
-		f.CPUCores == 0 && f.CPUModel == "" && f.MemoryTotal == 0 &&
-		f.SwapTotal == 0 && f.Virtualization == "" && f.InitSystem == "" && !f.FlashStorage && f.BootTime.IsZero() &&
-		f.ReportedAt.IsZero()
-}
-
-func clampPrintable(value string, max int) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			continue
-		}
-		if b.Len()+len(string(r)) > max {
-			break
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 func validateReportedPublicIP(value string, wantIPv4 bool, field string) error {

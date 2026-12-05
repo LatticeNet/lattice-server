@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -2037,7 +2038,10 @@ func hostFactsDurableChanged(prev, next model.HostFacts) bool {
 	next.ReportedAt = time.Time{}
 	prev.BootTime = time.Time{}
 	next.BootTime = time.Time{}
-	if prev != next {
+	// Zero jittery live CPU frequency before comparing durable machine facts.
+	prev.CPUMHz = 0
+	next.CPUMHz = 0
+	if !reflect.DeepEqual(prev, next) {
 		return true
 	}
 	if prevBoot.IsZero() || nextBoot.IsZero() {

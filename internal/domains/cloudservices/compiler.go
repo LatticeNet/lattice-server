@@ -52,9 +52,33 @@ func ValidateWorkloadSpec(w model.WorkloadUnit) error {
 	if err := sdkid.ValidateDisplayName(w.Name); err != nil {
 		return err
 	}
+	kind := strings.TrimSpace(w.Kind)
 	img := strings.TrimSpace(w.Image)
-	if img == "" || hasControlOrSpace(img) || len(img) > 255 {
-		return fmt.Errorf("invalid container image %q", w.Image)
+	artURL := strings.TrimSpace(w.ArtifactURL)
+	svcUnit := strings.TrimSpace(w.ServiceUnitName)
+	switch kind {
+	case "", model.WorkloadKindDockerCompose:
+		if img == "" || hasControlOrSpace(img) || len(img) > 255 {
+			return fmt.Errorf("invalid container image %q", w.Image)
+		}
+	case model.WorkloadKindSystemd, model.WorkloadKindNativeWorker, model.WorkloadKindNativePages, model.WorkloadKindStaticSite, model.WorkloadKindCronJob, model.WorkloadKindCustomDriver:
+		if img != "" && (hasControlOrSpace(img) || len(img) > 255) {
+			return fmt.Errorf("invalid container image %q", w.Image)
+		}
+		if svcUnit != "" && (hasControlOrSpace(svcUnit) || len(svcUnit) > 128) {
+			return fmt.Errorf("invalid service_unit_name %q", w.ServiceUnitName)
+		}
+		if artURL != "" && (hasControlOrSpace(artURL) || len(artURL) > 512) {
+			return fmt.Errorf("invalid artifact_url %q", w.ArtifactURL)
+		}
+		if img == "" && svcUnit == "" && artURL == "" && w.Origin != model.WorkloadOriginAdopted {
+			return fmt.Errorf("workload kind %q requires image, artifact_url, or service_unit_name", kind)
+		}
+	default:
+		return fmt.Errorf("unsupported workload kind %q", w.Kind)
+	}
+	if w.InspectEndpoint != "" && (hasControlOrSpace(w.InspectEndpoint) || len(w.InspectEndpoint) > 256) {
+		return fmt.Errorf("invalid inspect_endpoint %q", w.InspectEndpoint)
 	}
 	if w.ListenPort < 0 || w.ListenPort > 65535 {
 		return fmt.Errorf("invalid listen_port %d", w.ListenPort)

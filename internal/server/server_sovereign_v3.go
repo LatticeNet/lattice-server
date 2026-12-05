@@ -157,6 +157,10 @@ func (s *Server) registerSovereignV3Routes(mux graph.RouteMux) {
 	mux.HandleFunc("/api/cloud/overview", s.withAuth("node:read", s.handleCloudOverview))
 	mux.HandleFunc("/api/cloud/workloads", s.withAuth("", s.handleCloudWorkloads))
 	mux.HandleFunc("/api/cloud/workloads/delete", s.withAuth("workload:admin", s.handleDeleteCloudWorkload))
+	mux.HandleFunc("/api/cloud/discover", s.withAuth("", s.handleCloudDiscover))
+	mux.HandleFunc("/api/cloud/adopt", s.withAuth("workload:admin", s.handleCloudAdopt))
+	mux.HandleFunc("/api/nodes/assessment", s.withAuth("", s.handleNodeAssessment))
+	mux.HandleFunc("/api/dns/discover", s.withAuth("dns:admin", s.handleDNSDiscover))
 	mux.HandleFunc("/api/cloud/databases", s.withAuth("", s.handleCloudDatabases))
 	mux.HandleFunc("/api/cloud/databases/delete", s.withAuth("workload:admin", s.handleDeleteCloudDatabase))
 	mux.HandleFunc("/api/cloud/routes", s.withAuth("", s.handleCloudRoutes))
@@ -1274,9 +1278,19 @@ func (s *Server) handleSpendSummary(w http.ResponseWriter, r *http.Request, p pr
 	annualByCurrency := map[string]int64{}
 	byVendor := map[string]map[string]int64{}
 
+	var freeCount, unconfiguredCount int
+	profileNodeIDs := map[string]bool{}
 	for _, mp := range s.store.MachineProfiles() {
+		profileNodeIDs[mp.NodeID] = true
+		if mp.BillingMode == model.BillingModeFree {
+			freeCount++
+			continue
+		}
 		monthly, annual, cur, ok := machineRecurringSpendCents(mp)
 		if !ok {
+			if mp.BillingMode != model.BillingModeOneTime && mp.PriceCents == 0 {
+				unconfiguredCount++
+			}
 			continue
 		}
 		annualByCurrency[cur] += annual
@@ -1291,10 +1305,17 @@ func (s *Server) handleSpendSummary(w http.ResponseWriter, r *http.Request, p pr
 		}
 		byVendor[vendor][cur] += annual
 	}
+	for _, n := range s.store.Nodes() {
+		if !profileNodeIDs[n.ID] {
+			unconfiguredCount++
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"monthly_cents_by_currency": monthlyByCurrency,
 		"annual_cents_by_currency":  annualByCurrency,
 		"annual_by_vendor":          byVendor,
+		"free_count":                freeCount,
+		"unconfigured_count":        unconfiguredCount,
 	})
 }
 
@@ -1303,6 +1324,9 @@ func (s *Server) handleSpendSummary(w http.ResponseWriter, r *http.Request, p pr
 // (1, 3, 6, 12, 24, 36 months; custom_days via 365.25/12). One-time purchases
 // (empty RenewalCycle) and incomplete renewal setups return ok=false.
 func machineRecurringSpendCents(mp model.MachineProfile) (monthlyCents, annualCents int64, currency string, ok bool) {
+	if mp.BillingMode == model.BillingModeFree || mp.BillingMode == model.BillingModeOneTime {
+		return 0, 0, "", false
+	}
 	if mp.PriceCents <= 0 {
 		return 0, 0, "", false
 	}
@@ -1498,6 +1522,10 @@ func (s *Server) resolvePlacementNode(spec model.PlacementSpec) (string, error) 
 		}
 	}
 	return "", errors.New("no healthy node satisfies placement constraints")
+}
+
+func validateWorkloadSpecBridge(w model.WorkloadUnit) error {
+	return cloudservices.ValidateWorkloadSpec(w)
 }
 
 func (s *Server) handleCloudWorkloads(w http.ResponseWriter, r *http.Request, p principal) {

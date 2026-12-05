@@ -781,6 +781,45 @@ ON CONFLICT(entity, period, currency, basis, source) DO UPDATE SET
 	return err
 }
 
+// ReplaceProjectedCostLines atomically replaces all cost lines owned by a
+// projection source for a specific period (YYYY-MM), leaving historical periods
+// and other sources untouched.
+func (s *Store) ReplaceProjectedCostLines(ctx context.Context, source, period string, lines []CostLine) error {
+	source = strings.TrimSpace(source)
+	period = strings.TrimSpace(period)
+	if source == "" || period == "" {
+		return errors.New("projection source and period are required")
+	}
+	at := s.now().UTC().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cost_line WHERE source = ? AND period = ?`, source, period); err != nil {
+		return err
+	}
+	for _, line := range lines {
+		if !identRe.MatchString(line.Entity) || strings.TrimSpace(line.Currency) == "" || line.AmountMinor <= 0 {
+			continue
+		}
+		basis := strings.TrimSpace(line.Basis)
+		if basis == "" {
+			basis = "declared"
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO cost_line (entity, period, currency, basis, source, amount_minor, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(entity, period, currency, basis, source) DO UPDATE SET
+	amount_minor=excluded.amount_minor, updated_at=excluded.updated_at
+`, line.Entity, period, strings.ToUpper(strings.TrimSpace(line.Currency)), basis, source, line.AmountMinor, at); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // QueryEntities filters entities by optional kind, scope, and id prefix.
 func (s *Store) QueryEntities(ctx context.Context, kind, scope, idPrefix string, limit int) ([]EntityRecord, error) {
 	if limit <= 0 || limit > 1000 {

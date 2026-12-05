@@ -1275,32 +1275,10 @@ func (s *Server) handleSpendSummary(w http.ResponseWriter, r *http.Request, p pr
 	byVendor := map[string]map[string]int64{}
 
 	for _, mp := range s.store.MachineProfiles() {
-		if mp.PriceCents <= 0 {
+		monthly, annual, cur, ok := machineRecurringSpendCents(mp)
+		if !ok {
 			continue
 		}
-		cur := model.NormalizeCurrency(mp.Currency)
-		if cur == "" {
-			cur = "USD"
-		}
-		days := mp.CycleDays
-		if days <= 0 {
-			switch strings.ToLower(mp.RenewalCycle) {
-			case "monthly", "month":
-				days = 30
-			case "quarterly", "quarter":
-				days = 90
-			case "semiannual":
-				days = 180
-			case "biennial":
-				days = 730
-			case "triennial":
-				days = 1095
-			default:
-				days = 365
-			}
-		}
-		annual := int64(float64(mp.PriceCents) * (365.0 / float64(days)))
-		monthly := annual / 12
 		annualByCurrency[cur] += annual
 		monthlyByCurrency[cur] += monthly
 
@@ -1318,6 +1296,61 @@ func (s *Server) handleSpendSummary(w http.ResponseWriter, r *http.Request, p pr
 		"annual_cents_by_currency":  annualByCurrency,
 		"annual_by_vendor":          byVendor,
 	})
+}
+
+// machineRecurringSpendCents computes a recurring MachineProfile's normalized
+// monthly and annual spend in minor units, matching Inventory's cycle divisors
+// (1, 3, 6, 12, 24, 36 months; custom_days via 365.25/12). One-time purchases
+// (empty RenewalCycle) and incomplete renewal setups return ok=false.
+func machineRecurringSpendCents(mp model.MachineProfile) (monthlyCents, annualCents int64, currency string, ok bool) {
+	if mp.PriceCents <= 0 {
+		return 0, 0, "", false
+	}
+	cycle := strings.ToLower(strings.TrimSpace(mp.RenewalCycle))
+	if cycle == "" {
+		return 0, 0, "", false
+	}
+	hasIntent := cycle != "" || !mp.NextRenewal.IsZero() || mp.AutoRoll || mp.RemindersEnabled || len(mp.RemindDaysBefore) > 0
+	if hasIntent && mp.NextRenewal.IsZero() {
+		return 0, 0, "", false
+	}
+	cur := model.NormalizeCurrency(mp.Currency)
+	if cur == "" {
+		cur = "USD"
+	}
+	var monthly float64
+	switch cycle {
+	case "monthly", "month":
+		monthly = float64(mp.PriceCents)
+	case "quarterly", "quarter":
+		monthly = float64(mp.PriceCents) / 3.0
+	case "semiannual":
+		monthly = float64(mp.PriceCents) / 6.0
+	case "annual", "yearly", "year":
+		monthly = float64(mp.PriceCents) / 12.0
+	case "biennial":
+		monthly = float64(mp.PriceCents) / 24.0
+	case "triennial":
+		monthly = float64(mp.PriceCents) / 36.0
+	case "custom_days":
+		if mp.CycleDays <= 0 {
+			monthly = float64(mp.PriceCents)
+		} else {
+			monthly = (float64(mp.PriceCents) * 30.4375) / float64(mp.CycleDays)
+		}
+	default:
+		if mp.CycleDays > 0 {
+			monthly = (float64(mp.PriceCents) * 30.4375) / float64(mp.CycleDays)
+		} else {
+			monthly = float64(mp.PriceCents) / 12.0
+		}
+	}
+	m := int64(monthly + 0.5)
+	a := int64(monthly*12.0 + 0.5)
+	if m <= 0 {
+		return 0, 0, "", false
+	}
+	return m, a, cur, true
 }
 
 // --- Wave 2: Console Release Symlink Metadata & Plugin Status ---

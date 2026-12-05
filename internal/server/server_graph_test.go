@@ -174,4 +174,44 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	if len(sumNoCost.CostTotals) != 0 {
 		t.Fatalf("summary leaked cost_totals without inventory:read: %+v", sumNoCost)
 	}
+
+	// MachineProfile recurring spend projects automatically into graph cost_line
+	// and updates immediately on profile mutation.
+	if err := st.UpsertMachineProfile(model.MachineProfile{
+		ID:           "machine_jp_cost",
+		NodeID:       "node-jp",
+		Vendor:       "Gomami",
+		PriceCents:   2900,
+		Currency:     "USD",
+		RenewalCycle: "monthly",
+		NextRenewal:  srv.now().UTC().AddDate(0, 1, 0),
+	}); err != nil {
+		t.Fatalf("UpsertMachineProfile: %v", err)
+	}
+	invalidateGraphProjectCache(gs)
+
+	costReq := httptest.NewRequest(http.MethodGet, "/api/graph/costs", nil)
+	for _, c := range cookies {
+		costReq.AddCookie(c)
+	}
+	costRec := httptest.NewRecorder()
+	h.ServeHTTP(costRec, costReq)
+	if costRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/graph/costs status=%d body=%s", costRec.Code, costRec.Body.String())
+	}
+	var costPayload struct {
+		Costs []graph.CostLine `json:"costs"`
+	}
+	if err := json.Unmarshal(costRec.Body.Bytes(), &costPayload); err != nil {
+		t.Fatalf("decode costs: %v", err)
+	}
+	foundProjectedCost := false
+	for _, cl := range costPayload.Costs {
+		if cl.Entity == "node:node-jp" && cl.Source == "projection:machine-profiles" && cl.AmountMinor == 2900 && cl.Currency == "USD" {
+			foundProjectedCost = true
+		}
+	}
+	if !foundProjectedCost {
+		t.Fatalf("expected projected machine-profile cost line in /api/graph/costs, got %+v", costPayload.Costs)
+	}
 }

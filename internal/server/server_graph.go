@@ -249,6 +249,34 @@ func (s *Server) projectNodesToGraph() {
 		}
 	}
 
+	costPeriod := now.Format("2006-01")
+	profiles := s.store.MachineProfiles()
+	costLines := make([]graph.CostLine, 0, len(profiles))
+	for _, mp := range profiles {
+		monthly, _, cur, ok := machineRecurringSpendCents(mp)
+		if !ok {
+			continue
+		}
+		nodeID := s.store.ResolveNodeID(mp.NodeID)
+		if !sdkid.ValidNodeID(nodeID) {
+			continue
+		}
+		costLines = append(costLines, graph.CostLine{
+			Entity:      "node:" + nodeID,
+			Period:      costPeriod,
+			Currency:    cur,
+			Basis:       "declared",
+			Source:      "projection:machine-profiles",
+			AmountMinor: monthly,
+		})
+	}
+	if err := s.graphStore.ReplaceProjectedCostLines(context.Background(), "projection:machine-profiles", costPeriod, costLines); err != nil {
+		projErrs = append(projErrs, err.Error())
+		if s.logger != nil {
+			s.logger.Printf("graph cost projection failed: %v", err)
+		}
+	}
+
 	graphProjectCache.mu.Lock()
 	if graphProjectCache.errors == nil {
 		graphProjectCache.errors = map[*graph.Store][]string{}

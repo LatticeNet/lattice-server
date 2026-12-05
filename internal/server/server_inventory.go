@@ -186,6 +186,7 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request, p princi
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		invalidateGraphProjectCache(s.graphStore)
 		s.recordPrincipalAudit(p, model.AuditEvent{
 			ID:     id.New("audit"),
 			NodeID: profile.NodeID,
@@ -306,6 +307,7 @@ func (s *Server) handleMachineUpdate(w http.ResponseWriter, r *http.Request, p p
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	invalidateGraphProjectCache(s.graphStore)
 	s.recordPrincipalAudit(p, model.AuditEvent{
 		ID:     id.New("audit"),
 		NodeID: updated.NodeID,
@@ -343,6 +345,7 @@ func (s *Server) handleDeleteMachine(w http.ResponseWriter, r *http.Request, p p
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	invalidateGraphProjectCache(s.graphStore)
 	s.recordPrincipalAudit(p, model.AuditEvent{
 		ID:     id.New("audit"),
 		NodeID: nodeID,
@@ -394,6 +397,7 @@ func (s *Server) handleMachineRenew(w http.ResponseWriter, r *http.Request, p pr
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	invalidateGraphProjectCache(s.graphStore)
 	s.recordPrincipalAudit(p, model.AuditEvent{
 		ID:     id.New("audit"),
 		NodeID: profile.NodeID,

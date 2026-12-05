@@ -88,3 +88,96 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 	}
 	_ = time.Now()
 }
+
+func TestMultiExitRelayJumpEdgesAndOutboundFallbackUsage(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	srv := usageTestServer(t, now)
+	st := srv.store
+
+	for _, n := range []model.Node{
+		{ID: "relay-hub", Name: "[Metix]-DMIT-3", PublicIP: "154.21.95.189", Online: true, LastSeen: now},
+		{ID: "exit-sg", Name: "zoro-sg", PublicIP: "61.13.236.35", Online: true, LastSeen: now},
+		{
+			ID: "exit-nat", Name: "xz-can-nat", PublicIP: "142.189.151.83", Online: true, LastSeen: now,
+			Reachability: &model.NodeReachability{
+				Mode:        model.ReachabilityNATPortMapped,
+				IngressHost: "oldyyz03451.vgrapi.xyz",
+				PortForwardings: []model.PortForwardingRule{
+					{ID: "pf_vless", Protocol: "tcp", ExternalPort: 51737, InternalPort: 10584, Purpose: "proxy_inbound"},
+				},
+			},
+		},
+	} {
+		if err := st.UpsertNode(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv.singboxInvMu.Lock()
+	srv.singboxInv = map[string]model.SingBoxInventory{
+		"relay-hub": {
+			NodeID: "relay-hub", At: now, Status: "ok",
+			Nodes: []model.SingBoxNode{{
+				Name: "zz-manual-hy2-salamander.json", Protocol: "hysteria2", Port: "37443",
+				OutboundRef: "out-sg", OutboundServer: "61.13.236.35", OutboundPort: "54101",
+				Metadata: map[string]string{
+					"inbound_tags":       `["HY2-SALAMANDER-37443","LOCAL-SOCKS-FOR-XRAY"]`,
+					"downstream_targets": `[{"tag":"out-sg","server":"61.13.236.35","server_port":54101},{"tag":"out-can","server":"oldyyz03451.vgrapi.xyz","server_port":51737}]`,
+				},
+			}},
+		},
+		"exit-sg": {
+			NodeID: "exit-sg", At: now, Status: "ok",
+			Nodes: []model.SingBoxNode{{
+				Name: "vless-reality-exit", Protocol: "vless", Address: "61.13.236.35", Port: "54101", OutboundRef: "direct",
+			}},
+		},
+		"exit-nat": {
+			NodeID: "exit-nat", At: now, Status: "ok",
+			Nodes: []model.SingBoxNode{{
+				Name: "vless-reality-exit", Protocol: "vless", Address: "142.189.151.83", Port: "10584", OutboundRef: "direct",
+			}},
+		},
+	}
+	srv.singboxInvMu.Unlock()
+	srv.invalidateLineReadModel()
+
+	groups, _ := srv.lineReadModel()
+	var hubLine *Line
+	for i := range groups {
+		if groups[i].NodeID == "relay-hub" && len(groups[i].Lines) == 1 {
+			hubLine = &groups[i].Lines[0]
+		}
+	}
+	if hubLine == nil || len(hubLine.JumpEdges) != 2 {
+		t.Fatalf("expected 2 resolved jump edges (direct IP + NAT Reachability spec), got %+v", hubLine)
+	}
+
+	// Verify outbound-only fallback usage recording when InboundTraffic is empty
+	mustApplyUsage(t, srv, model.ProxyUsageSnapshot{
+		NodeID: "relay-hub", At: now, CoreUptimeSec: 100, CollectorSource: "singbox-stats", CollectorStatus: "ok",
+		OutboundTraffic: map[string]model.ProxyTrafficCounter{
+			"out-sg":            {Uplink: 100, Downlink: 200},
+			"public_key_abc123": {Uplink: 999, Downlink: 999},
+		},
+	})
+	mustApplyUsage(t, srv, model.ProxyUsageSnapshot{
+		NodeID: "relay-hub", At: now.Add(10 * time.Second), CoreUptimeSec: 110, CollectorSource: "singbox-stats", CollectorStatus: "ok",
+		OutboundTraffic: map[string]model.ProxyTrafficCounter{
+			"out-sg":            {Uplink: 150, Downlink: 300},
+			"public_key_abc123": {Uplink: 9999, Downlink: 9999},
+		},
+	})
+
+	ctx := srv.usageAttributionContext()
+	report, _ := srv.buildUsageLines(ctx, usageWindow{From: now.AddDate(0, 0, -1), To: now, Label: "7d"})
+	var hubBytes int64
+	for _, row := range report.Rows {
+		if row.NodeID == "relay-hub" {
+			hubBytes += row.UsedBytes
+		}
+	}
+	if hubBytes != 150 {
+		t.Fatalf("expected 150 bytes recorded via outbound fallback (ignoring dummy public_key_*), got %d (%+v)", hubBytes, report.Rows)
+	}
+}

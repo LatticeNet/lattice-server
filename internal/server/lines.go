@@ -157,6 +157,29 @@ func effectiveDiscoveredLineID(node model.SingBoxNode) string {
 // itself, which is the only place the real tags exist: the discovery record names
 // a line by its file name, and nothing else on the box states the difference.
 const singBoxInboundTagsKey = "inbound_tags"
+const singBoxDownstreamTargetsKey = "downstream_targets"
+
+type discoveredDownstreamTarget struct {
+	Tag        string `json:"tag"`
+	Type       string `json:"type,omitempty"`
+	Server     string `json:"server"`
+	ServerPort int    `json:"server_port"`
+}
+
+func parseDiscoveredDownstreams(meta map[string]string) []discoveredDownstreamTarget {
+	if len(meta) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(meta[singBoxDownstreamTargetsKey])
+	if raw == "" || len(raw) > 65536 {
+		return nil
+	}
+	var out []discoveredDownstreamTarget
+	if json.Unmarshal([]byte(raw), &out) != nil || len(out) > 128 {
+		return nil
+	}
+	return out
+}
 
 // maxDiscoveredInboundTags bounds what one reported line can claim. A conf file
 // holding more inbounds than this is not a line, and the cap keeps a malformed
@@ -601,6 +624,16 @@ func (s *Server) buildLineGroups() []LineGroup {
 		}
 	}
 
+	// Reachability specs (Node.Reachability) also declare external NAT ingress
+	// hosts and port-forwarding rules in the control plane, so NAT exits without
+	// an on-box lattice-endpoints.json file still resolve relay jump edges.
+	nodeReach := map[string]*model.NodeReachability{}
+	for _, n := range s.store.Nodes() {
+		if n.Reachability != nil {
+			nodeReach[n.ID] = n.Reachability
+		}
+	}
+
 	// A node behind a provider is reached at the provider's edge hostname on a
 	// forwarded port, and neither half of that pair is what the node listens on:
 	// the relay names <provider edge>:<public port> while the loop above filed
@@ -610,7 +643,16 @@ func (s *Server) buildLineGroups() []LineGroup {
 	// reached directly always keeps the key it already owns.
 	for _, lines := range byNode {
 		for _, ln := range lines {
+			reach := nodeReach[ln.NodeID]
 			port := ln.PublicPort
+			if port <= 0 && reach != nil {
+				for _, pf := range reach.PortForwardings {
+					if pf.InternalPort == ln.ListenPort && pf.ExternalPort > 0 {
+						port = pf.ExternalPort
+						break
+					}
+				}
+			}
 			if port <= 0 {
 				port = ln.ListenPort
 			}
@@ -618,6 +660,16 @@ func (s *Server) buildLineGroups() []LineGroup {
 				continue
 			}
 			hosts := append([]string{ln.ProviderEdge, ln.PublicHost, ln.Domain}, ddnsHosts[ln.NodeID]...)
+			if reach != nil {
+				if h := strings.TrimSpace(reach.IngressHost); h != "" {
+					hosts = append(hosts, h)
+				}
+				for _, pf := range reach.PortForwardings {
+					if pf.InternalPort == ln.ListenPort && strings.TrimSpace(pf.ExternalHost) != "" {
+						hosts = append(hosts, strings.TrimSpace(pf.ExternalHost))
+					}
+				}
+			}
 			for _, host := range hosts {
 				if strings.TrimSpace(host) == "" {
 					continue
@@ -637,19 +689,25 @@ func (s *Server) buildLineGroups() []LineGroup {
 	for nodeID, lines := range byNode {
 		for i := range lines {
 			ln := &lines[i]
-			if strings.TrimSpace(ln.OutboundServer) == "" || ln.OutboundPort <= 0 {
-				continue
+			addJump := func(server string, port int) {
+				if strings.TrimSpace(server) == "" || port <= 0 {
+					return
+				}
+				target := index[normHostPort(server, port)]
+				if target == "" || target == ln.LineHashID {
+					return
+				}
+				if !containsString(ln.JumpEdges, target) {
+					ln.JumpEdges = append(ln.JumpEdges, target)
+				}
 			}
-			ref := strings.ToLower(strings.TrimSpace(ln.OutboundRef))
-			if ref == "direct" || ref == "" {
-				continue
+			if ref := strings.ToLower(strings.TrimSpace(ln.OutboundRef)); ref != "" && ref != "direct" {
+				addJump(ln.OutboundServer, ln.OutboundPort)
 			}
-			target := index[normHostPort(ln.OutboundServer, ln.OutboundPort)]
-			if target == "" || target == ln.LineHashID {
-				continue
-			}
-			if !containsString(ln.JumpEdges, target) {
-				ln.JumpEdges = append(ln.JumpEdges, target)
+			for _, dst := range parseDiscoveredDownstreams(ln.Metadata) {
+				if ref := strings.ToLower(strings.TrimSpace(dst.Tag)); ref != "" && ref != "direct" {
+					addJump(dst.Server, dst.ServerPort)
+				}
 			}
 		}
 		byNode[nodeID] = lines

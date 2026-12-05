@@ -97,8 +97,15 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 	sort.Slice(byUser, func(i, j int) bool { return byUser[i].UsedBytes > byUser[j].UsedBytes })
 
 	// by-node + per-(node,user) rows from the latest snapshot per node.
+	profilesByNode := map[string]model.ProxyNodeProfile{}
+	for _, prof := range s.store.ProxyNodeProfiles() {
+		profilesByNode[prof.NodeID] = prof
+	}
 	collectorSeen := map[string]bool{}
 	for _, snap := range s.store.ProxyUsageSnapshots() {
+		if _, exists := s.store.Node(snap.NodeID); !exists {
+			continue
+		}
 		nodeName := s.nodeDisplayName(snap.NodeID)
 		nodeTotal := int64(0)
 		userCount := 0
@@ -142,7 +149,31 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 		}
 		byNode = append(byNode, bn)
 
-		if snap.CollectorSource != "" || snap.CollectorStatus != "" {
+		// Prefer the profile's latest collector health when it is newer than
+		// the stored baseline snapshot: error and stats_off reports update the
+		// profile without overwriting the baseline snapshot, and a node that
+		// later turned singbox_discover off with no explicit usage source is
+		// silent rather than "ok".
+		prof, hasProf := profilesByNode[snap.NodeID]
+		rt := s.agentRuntimeSnapshot(snap.NodeID)
+		collectorDisabled := rt != nil && !rt.SingBoxDiscover &&
+			strings.TrimSpace(rt.ProxyUsageFile) == "" &&
+			strings.TrimSpace(rt.ProxyUsageURL) == "" &&
+			strings.TrimSpace(rt.ProxyUsageXrayAPI) == "" &&
+			strings.TrimSpace(rt.SingBoxStatsAPI) == ""
+		if collectorDisabled {
+			c := UsageCollector{NodeID: snap.NodeID, NodeName: nodeName, Source: snap.CollectorSource, Status: usageCollectorStateNoCollector, Error: "singbox_discover is disabled and no explicit usage source is configured"}
+			if !snap.CollectorCheckedAt.IsZero() {
+				c.CheckedAt = snap.CollectorCheckedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+			}
+			collectors = append(collectors, c)
+			collectorSeen[snap.NodeID] = true
+		} else if hasProf && !prof.UsageCollectorCheckedAt.IsZero() && (snap.CollectorCheckedAt.IsZero() || prof.UsageCollectorCheckedAt.After(snap.CollectorCheckedAt)) {
+			c := UsageCollector{NodeID: snap.NodeID, NodeName: nodeName, Source: prof.UsageCollectorSource, Status: usageCollectorState(prof), Error: prof.UsageCollectorLastError}
+			c.CheckedAt = prof.UsageCollectorCheckedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+			collectors = append(collectors, c)
+			collectorSeen[snap.NodeID] = true
+		} else if snap.CollectorSource != "" || snap.CollectorStatus != "" {
 			c := UsageCollector{NodeID: snap.NodeID, NodeName: nodeName, Source: snap.CollectorSource, Status: snap.CollectorStatus, Error: snap.CollectorError}
 			if !snap.CollectorCheckedAt.IsZero() {
 				c.CheckedAt = snap.CollectorCheckedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
@@ -154,8 +185,11 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 	// Nodes with a proxy profile but no counters: a stats_off report stores
 	// no snapshot, and a node that never reported a collector is no_collector,
 	// so both come from the profile.
-	for _, prof := range s.store.ProxyNodeProfiles() {
+	for _, prof := range profilesByNode {
 		if collectorSeen[prof.NodeID] {
+			continue
+		}
+		if _, exists := s.store.Node(prof.NodeID); !exists {
 			continue
 		}
 		c := UsageCollector{NodeID: prof.NodeID, NodeName: s.nodeDisplayName(prof.NodeID), Source: prof.UsageCollectorSource, Status: usageCollectorState(prof), Error: prof.UsageCollectorLastError}
@@ -163,6 +197,27 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 			c.CheckedAt = prof.UsageCollectorCheckedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
 		}
 		collectors = append(collectors, c)
+		collectorSeen[prof.NodeID] = true
+	}
+	for _, inv := range s.liveSingBoxInventories(s.now()) {
+		if collectorSeen[inv.NodeID] || len(inv.Nodes) == 0 {
+			continue
+		}
+		if _, exists := s.store.Node(inv.NodeID); !exists {
+			continue
+		}
+		checked := ""
+		if !inv.At.IsZero() {
+			checked = inv.At.UTC().Format("2006-01-02T15:04:05Z07:00")
+		}
+		collectors = append(collectors, UsageCollector{
+			NodeID:    inv.NodeID,
+			NodeName:  s.nodeDisplayName(inv.NodeID),
+			Source:    "singbox-discover",
+			Status:    usageCollectorStateStatsOff,
+			CheckedAt: checked,
+		})
+		collectorSeen[inv.NodeID] = true
 	}
 	sort.Slice(byNode, func(i, j int) bool { return byNode[i].UsedBytes > byNode[j].UsedBytes })
 	sort.Slice(rows, func(i, j int) bool {

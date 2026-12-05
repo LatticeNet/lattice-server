@@ -66,6 +66,42 @@ func (s *Server) usageIngest(ctx *usageAttributionContext, snapshot, previous mo
 	}
 	inboundDelta := diffTrafficCounters(snapshot.InboundTraffic, previous.InboundTraffic, hadPrevious, reset)
 	namedDelta := diffTrafficCounters(snapshot.UserTraffic, previous.UserTraffic, hadPrevious, reset)
+	nodeLines := ctx.byNodeTag[snapshot.NodeID]
+
+	// Outbound-only fallback for multi-exit relay hubs (e.g. Metix relays where
+	// experimental.v2ray_api.stats.inbounds still lists retired inbound tags so
+	// InboundTraffic is empty, while OutboundTraffic carries every relayed and
+	// direct egress byte). When the node owns exactly one discovered line and
+	// reported zero inbound deltas, fold non-dummy outbound deltas onto that line
+	// so real node throughput is recorded rather than silently dropped as 0 B.
+	if len(inboundDelta) == 0 && len(namedDelta) == 0 && len(snapshot.OutboundTraffic) > 0 {
+		var uniqueLine *usageLineFacts
+		uniqueHashes := map[string]*usageLineFacts{}
+		for _, f := range nodeLines {
+			if f != nil {
+				uniqueHashes[f.Line.LineHashID] = f
+			}
+		}
+		if len(uniqueHashes) == 1 {
+			for _, f := range uniqueHashes {
+				uniqueLine = f
+			}
+		}
+		if uniqueLine != nil {
+			outboundDelta := diffTrafficCounters(snapshot.OutboundTraffic, previous.OutboundTraffic, hadPrevious, reset)
+			sum := usageCounter{}
+			for outTag, delta := range outboundDelta {
+				if strings.HasPrefix(outTag, realityPublicKeyOutboundPrefix) || outTag == "block" || outTag == "dns" {
+					continue
+				}
+				sum.add(delta)
+			}
+			if !sum.zero() {
+				tag := firstNonEmpty(uniqueLine.Line.Tag, uniqueLine.Line.Name)
+				inboundDelta = map[string]usageCounter{tag: sum}
+			}
+		}
+	}
 
 	// Named counters grouped by the line they live on.
 	namedByLine := map[string]map[string]usageCounter{}
@@ -92,7 +128,6 @@ func (s *Server) usageIngest(ctx *usageAttributionContext, snapshot, previous mo
 	}
 	sort.Strings(tags)
 	seen := map[string]bool{}
-	nodeLines := ctx.byNodeTag[snapshot.NodeID]
 	attribute := func(tag string, f *usageLineFacts, traffic usageLineTraffic) {
 		rows := ctx.attributeLine(snapshot.NodeID, tag, f, traffic)
 		out.Rows = append(out.Rows, rows...)
@@ -570,10 +605,14 @@ func lineRole(f *usageLineFacts) string {
 func (s *Server) usageNodeIDs(ctx *usageAttributionContext) []string {
 	nodeIDs := make([]string, 0, len(ctx.byNodeTag))
 	for nodeID := range ctx.byNodeTag {
-		nodeIDs = append(nodeIDs, nodeID)
+		if _, exists := s.store.Node(nodeID); exists {
+			nodeIDs = append(nodeIDs, nodeID)
+		}
 	}
 	for _, snap := range s.store.ProxyUsageSnapshots() {
-		nodeIDs = appendUniqueSorted(nodeIDs, snap.NodeID)
+		if _, exists := s.store.Node(snap.NodeID); exists {
+			nodeIDs = appendUniqueSorted(nodeIDs, snap.NodeID)
+		}
 	}
 	return nodeIDs
 }

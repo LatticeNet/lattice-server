@@ -161,6 +161,7 @@ func (s *Server) registerSovereignV3Routes(mux graph.RouteMux) {
 	mux.HandleFunc("/api/cloud/adopt", s.withAuth("workload:admin", s.handleCloudAdopt))
 	mux.HandleFunc("/api/nodes/assessment", s.withAuth("", s.handleNodeAssessment))
 	mux.HandleFunc("/api/dns/discover", s.withAuth("dns:admin", s.handleDNSDiscover))
+	mux.HandleFunc("/api/network/lines/topology", s.withAuth("proxy:read", s.handleNetworkLinesTopology))
 	mux.HandleFunc("/api/cloud/databases", s.withAuth("", s.handleCloudDatabases))
 	mux.HandleFunc("/api/cloud/databases/delete", s.withAuth("workload:admin", s.handleDeleteCloudDatabase))
 	mux.HandleFunc("/api/cloud/routes", s.withAuth("", s.handleCloudRoutes))

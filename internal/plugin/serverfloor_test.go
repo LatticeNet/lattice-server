@@ -14,6 +14,8 @@ func TestServerSemverReadsTheReleaseTags(t *testing.T) {
 		"beta-0.3.0b2":    "0.3.0-beta.2",
 		"v0.2.3":          "0.2.3",
 		"0.2.3":           "0.2.3",
+		"v0.3.0-alpha.1":  "0.3.0-alpha.1",
+		"0.3.0-alpha.1":   "0.3.0-alpha.1",
 	} {
 		got, ok := ServerSemver(tag)
 		if !ok || got != want {

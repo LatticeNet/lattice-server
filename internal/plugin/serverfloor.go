@@ -10,7 +10,7 @@ import (
 // for older manifests, min_server). Floors are written in semver against the
 // server's train: ">=0.2.2-alpha.147" for the image tagged alpha-0.2.2a147.
 
-var serverTagRe = regexp.MustCompile(`^(?:v?([0-9]+\.[0-9]+\.[0-9]+)|alpha-([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)|beta-([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+))$`)
+var serverTagRe = regexp.MustCompile(`^(?:v?([0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[0-9]+)?)|alpha-([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)|beta-([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+))$`)
 
 // ServerSemver turns the server's release tag into the version a manifest's
 // server floor is written against: alpha-0.2.2a147 is 0.2.2-alpha.147,

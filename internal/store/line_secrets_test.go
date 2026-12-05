@@ -19,13 +19,13 @@ import (
 
 func testVpnUserRecords(id, secretValue string) (VpnUserPublicRecord, VpnUserSecretRecord) {
 	return VpnUserPublicRecord{
-			ID: id, Email: id + "@example.com", Enabled: true,
-			Credentials: []VpnUserCredentialPublic{{Protocol: "trojan"}},
-			Bindings:    []VpnUserLineBinding{}, CreatedAt: time.Unix(1_700_000_000, 0).UTC(),
-		}, VpnUserSecretRecord{
-			Credentials: []VpnUserCredentialSecret{{Protocol: "trojan", Password: secretValue}},
-			SubID:       "sub-" + secretValue,
-		}
+		ID: id, Email: id + "@example.com", Enabled: true,
+		Credentials: []VpnUserCredentialPublic{{Protocol: "trojan"}},
+		Bindings:    []VpnUserLineBinding{}, CreatedAt: time.Unix(1_700_000_000, 0).UTC(),
+	}, VpnUserSecretRecord{
+		Credentials: []VpnUserCredentialSecret{{Protocol: "trojan", Password: secretValue}},
+		SubID:       "sub-" + secretValue,
+	}
 }
 
 const testRealityKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

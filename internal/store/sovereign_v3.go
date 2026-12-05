@@ -12,6 +12,7 @@ import (
 
 	sdkid "github.com/LatticeNet/lattice-sdk/id"
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/audit"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -612,9 +613,34 @@ func (s *Store) WriteOnlineBackupDirWithOptions(destDataDir string, includeMaste
 		hotBytes = n
 	}
 
-	if walPath != "" && walBytesSnap > 0 {
-		if err := copyFilePrefix(walPath, filepath.Join(destDataDir, filepath.Base(walPath)), walBytesSnap); err != nil {
-			return HotBackupSummary{}, fmt.Errorf("copy audit wal prefix: %w", err)
+	var sealedAuditBytes int64
+	if walPath != "" && walCount > 0 {
+		mPath := audit.SegmentsManifestPath(walPath)
+		if mRaw, err := os.ReadFile(mPath); err == nil { // #nosec G304 -- derived from configured walPath
+			if err := writeSyncedFile(filepath.Join(destDataDir, filepath.Base(mPath)), mRaw, 0o600); err != nil {
+				return HotBackupSummary{}, fmt.Errorf("write backup audit segment manifest: %w", err)
+			}
+			manifest, _, _, merr := audit.ReadSegmentManifest(walPath)
+			if merr != nil {
+				return HotBackupSummary{}, merr
+			}
+			walDir := filepath.Dir(walPath)
+			for _, seg := range manifest.Segments {
+				segSrc := filepath.Join(walDir, seg.File)
+				info, serr := os.Stat(segSrc)
+				if serr != nil {
+					return HotBackupSummary{}, serr
+				}
+				if err := copyFilePrefix(segSrc, filepath.Join(destDataDir, seg.File), info.Size()); err != nil {
+					return HotBackupSummary{}, fmt.Errorf("copy sealed audit segment %s: %w", seg.File, err)
+				}
+				sealedAuditBytes += info.Size()
+			}
+		}
+		if walBytesSnap > 0 {
+			if err := copyFilePrefix(walPath, filepath.Join(destDataDir, filepath.Base(walPath)), walBytesSnap); err != nil {
+				return HotBackupSummary{}, fmt.Errorf("copy audit wal prefix: %w", err)
+			}
 		}
 		if s.walAnchorPath != "" {
 			anchorRaw, _ := json.Marshal(map[string]any{
@@ -641,7 +667,7 @@ func (s *Store) WriteOnlineBackupDirWithOptions(destDataDir string, includeMaste
 		Dir:             destDataDir,
 		StateJSONBytes:  int64(len(stateBytes)),
 		HotBoltBytes:    hotBytes,
-		AuditWALBytes:   walBytesSnap,
+		AuditWALBytes:   walBytesSnap + sealedAuditBytes,
 		AuditWALRecords: walCount,
 		AuditWALHead:    walHead,
 		TakenAt:         time.Now().UTC(),

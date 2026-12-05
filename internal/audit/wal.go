@@ -77,10 +77,14 @@ type Anchor struct {
 // Truncation at the very end is detected by comparing the returned Head against an
 // independently-anchored head (e.g. one shipped off-box).
 func Verify(r io.Reader) (Result, error) {
+	return verifyFrom(r, 0, genesisHash)
+}
+
+func verifyFrom(r io.Reader, baseCount int, baseHead string) (Result, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	prev := genesisHash
-	count := 0
+	prev := baseHead
+	count := baseCount
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -182,9 +186,17 @@ func eventFingerprint(ev model.AuditEvent) ([32]byte, error) {
 // fingerprint index in a single streaming pass, marshaling each event at most
 // once instead of reading and JSON-decoding the entire WAL twice on boot.
 func verifyAndIndexWALPath(path string) (Result, map[string][32]byte, error) {
+	_, baseCount, baseHead, err := ReadSegmentManifest(path)
+	if err != nil {
+		return Result{}, nil, err
+	}
+	return verifyAndIndexWALPathFrom(path, baseCount, baseHead)
+}
+
+func verifyAndIndexWALPathFrom(path string, baseCount int, baseHead string) (Result, map[string][32]byte, error) {
 	f, err := os.Open(path) // #nosec G304 -- the path is the server's own state path plus a fixed suffix
 	if errors.Is(err, os.ErrNotExist) {
-		return Result{Count: 0, Head: genesisHash}, map[string][32]byte{}, nil
+		return Result{Count: baseCount, Head: baseHead}, map[string][32]byte{}, nil
 	}
 	if err != nil {
 		return Result{}, nil, err
@@ -194,8 +206,8 @@ func verifyAndIndexWALPath(path string) (Result, map[string][32]byte, error) {
 	fingerprints := map[string][32]byte{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 256*1024), 16*1024*1024)
-	prev := genesisHash
-	count := 0
+	prev := baseHead
+	count := baseCount
 	var lineBuf bytes.Buffer
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -372,7 +384,11 @@ func ReadAnchor(path string) (Anchor, bool, error) {
 // the prefix with the lock released. Records appended after the capture lie
 // beyond limit and cannot make a sound chain look broken.
 func VerifyPrefixAgainstAnchor(walPath string, limit int64, anchor Anchor, anchored bool) (Result, error) {
-	res := Result{Count: 0, Head: genesisHash}
+	_, baseCount, baseHead, err := ReadSegmentManifest(walPath)
+	if err != nil {
+		return Result{}, err
+	}
+	res := Result{Count: baseCount, Head: baseHead}
 	f, err := os.Open(walPath) // #nosec G304 -- the path is the server's own state path plus a fixed suffix
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -380,7 +396,7 @@ func VerifyPrefixAgainstAnchor(walPath string, limit int64, anchor Anchor, ancho
 		return Result{}, err
 	default:
 		defer f.Close()
-		res, err = Verify(io.LimitReader(f, limit))
+		res, err = verifyFrom(io.LimitReader(f, limit), baseCount, baseHead)
 		if err != nil {
 			return res, err
 		}
@@ -396,15 +412,19 @@ func VerifyPrefixAgainstAnchor(walPath string, limit int64, anchor Anchor, ancho
 }
 
 func verifyWALPath(path string) (Result, error) {
+	_, baseCount, baseHead, err := ReadSegmentManifest(path)
+	if err != nil {
+		return Result{}, err
+	}
 	existing, err := os.Open(path) // #nosec G304 -- the path is the server's own state path plus a fixed suffix
 	if errors.Is(err, os.ErrNotExist) {
-		return Result{Count: 0, Head: genesisHash}, nil
+		return Result{Count: baseCount, Head: baseHead}, nil
 	}
 	if err != nil {
 		return Result{}, err
 	}
 	defer existing.Close()
-	return Verify(existing)
+	return verifyFrom(existing, baseCount, baseHead)
 }
 
 func ensureAnchor(path string, res Result) (Result, error) {

@@ -50,6 +50,7 @@ type machineView struct {
 	HasConsoleURL    bool                 `json:"has_console_url"`
 	HasDetailURL     bool                 `json:"has_detail_url"`
 	Notes            string               `json:"notes,omitempty"`
+	BillingMode      string               `json:"billing_mode,omitempty"`
 	PriceCents       int64                `json:"price_cents,omitempty"`
 	Currency         string               `json:"currency,omitempty"`
 	PurchasedAt      *time.Time           `json:"purchased_at,omitempty"`
@@ -75,6 +76,7 @@ type machineProfileRequest struct {
 	ClearDetailURL   bool      `json:"clear_detail_url"`
 	Region           string    `json:"region"`
 	Notes            string    `json:"notes"`
+	BillingMode      string    `json:"billing_mode"`
 	PriceCents       int64     `json:"price_cents"`
 	Currency         string    `json:"currency"`
 	PurchasedAt      time.Time `json:"purchased_at"`
@@ -107,6 +109,7 @@ var machineProfileRequestFields = map[string]bool{
 	"clear_detail_url":   true,
 	"region":             true,
 	"notes":              true,
+	"billing_mode":       true,
 	"price_cents":        true,
 	"currency":           true,
 	"purchased_at":       true,
@@ -594,6 +597,7 @@ func toMachineView(node model.Node, profile model.MachineProfile, vendors map[st
 		HasConsoleURL:    profile.ConsoleURL != "",
 		HasDetailURL:     profile.DetailURL != "",
 		Notes:            profile.Notes,
+		BillingMode:      profile.BillingMode,
 		PriceCents:       profile.PriceCents,
 		Currency:         profile.Currency,
 		PurchasedAt:      purchasedAt,
@@ -649,8 +653,15 @@ func (s *Server) machineProfileFromRequest(req machineProfileRequest, existing m
 	if create || req.DetailURL != "" || req.ClearDetailURL {
 		out.DetailURL = clampPrintable(req.DetailURL, maxMachineURL)
 	}
+	if create || req.has("billing_mode") {
+		out.BillingMode = strings.ToLower(strings.TrimSpace(req.BillingMode))
+	}
 	if create || req.has("price_cents") {
 		out.PriceCents = req.PriceCents
+	}
+	if out.BillingMode == model.BillingModeFree {
+		out.PriceCents = 0
+		out.Currency = ""
 	}
 	if create || req.has("currency") {
 		out.Currency = model.NormalizeCurrency(clampPrintable(req.Currency, 12))
@@ -731,8 +742,16 @@ func validateMachineProfile(p model.MachineProfile) error {
 	if p.NodeID == "" {
 		return errors.New("node_id is required")
 	}
+	switch p.BillingMode {
+	case "", model.BillingModeRecurring, model.BillingModeFree, model.BillingModeOneTime:
+	default:
+		return fmt.Errorf("unknown billing_mode %q", p.BillingMode)
+	}
 	if p.PriceCents < 0 {
 		return errors.New("price_cents cannot be negative")
+	}
+	if p.BillingMode == model.BillingModeFree && p.PriceCents > 0 {
+		return errors.New("price_cents must be 0 when billing_mode is free")
 	}
 	if p.PriceCents > 0 && !validCurrency(p.Currency) {
 		return errors.New("currency must be a 3-5 character code such as USD, CNY, USDT, or USDC when price_cents is set")

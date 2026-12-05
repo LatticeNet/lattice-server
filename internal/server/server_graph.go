@@ -195,11 +195,26 @@ func (s *Server) projectNodesToGraph() {
 			continue
 		}
 		eid := "workload:" + w.ID
+		wLabels := map[string]string{}
+		if w.Kind != "" {
+			wLabels["kind"] = w.Kind
+		}
+		if w.Origin != "" {
+			wLabels["origin"] = w.Origin
+		}
+		if w.Placement.NodeID != "" {
+			resolvedNode := s.store.ResolveNodeID(w.Placement.NodeID)
+			wLabels["node_id"] = resolvedNode
+			if n, ok := s.store.Node(resolvedNode); ok {
+				wLabels["node_name"] = n.EffectiveDisplayName()
+			}
+		}
 		entities = append(entities, model.GraphEntity{
-			ID:    eid,
-			Kind:  "workload",
-			Name:  w.Name,
-			Scope: w.Slug,
+			ID:     eid,
+			Kind:   "workload",
+			Name:   w.Name,
+			Scope:  w.Slug,
+			Labels: wLabels,
 		})
 		state := "disabled"
 		if w.Enabled {
@@ -214,11 +229,20 @@ func (s *Server) projectNodesToGraph() {
 			continue
 		}
 		eid := "database:" + db.ID
+		dbLabels := map[string]string{}
+		if db.NodeID != "" {
+			resolvedNode := s.store.ResolveNodeID(db.NodeID)
+			dbLabels["node_id"] = resolvedNode
+			if n, ok := s.store.Node(resolvedNode); ok {
+				dbLabels["node_name"] = n.EffectiveDisplayName()
+			}
+		}
 		entities = append(entities, model.GraphEntity{
-			ID:    eid,
-			Kind:  "database",
-			Name:  db.Name,
-			Scope: db.Engine,
+			ID:     eid,
+			Kind:   "database",
+			Name:   db.Name,
+			Scope:  db.Engine,
+			Labels: dbLabels,
 		})
 		if raw, err := json.Marshal(db.Engine); err == nil && db.Engine != "" {
 			facts = append(facts, model.GraphFact{Entity: eid, Key: "database.engine", Value: raw})
@@ -229,13 +253,21 @@ func (s *Server) projectNodesToGraph() {
 			continue
 		}
 		eid := "route:" + rt.ID
+		rtLabels := map[string]string{
+			"ingress_mode": rt.IngressMode,
+		}
+		if rt.Placement.NodeID != "" {
+			resolvedNode := s.store.ResolveNodeID(rt.Placement.NodeID)
+			rtLabels["node_id"] = resolvedNode
+			if n, ok := s.store.Node(resolvedNode); ok {
+				rtLabels["node_name"] = n.EffectiveDisplayName()
+			}
+		}
 		entities = append(entities, model.GraphEntity{
-			ID:   eid,
-			Kind: "route",
-			Name: rt.Hostname + rt.PathPrefix,
-			Labels: map[string]string{
-				"ingress_mode": rt.IngressMode,
-			},
+			ID:     eid,
+			Kind:   "route",
+			Name:   rt.Hostname + rt.PathPrefix,
+			Labels: rtLabels,
 		})
 		if raw, err := json.Marshal(rt.IngressMode); err == nil && rt.IngressMode != "" {
 			facts = append(facts, model.GraphFact{Entity: eid, Key: "edge.ingress_mode", Value: raw})

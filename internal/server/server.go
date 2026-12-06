@@ -453,8 +453,8 @@ type Server struct {
 	notifySend func(ctx context.Context, channel model.NotifyChannel, msg notify.Message) error
 	// notifyRetryDelays is the wait before each retry; tests shorten it.
 	notifyRetryDelays []time.Duration
-	// plugins is the verified, registered plugin set established at startup
-	// (plugin_registry.go).
+	// plugins is the verified, registered plugin set: filled at startup and
+	// replaced by a rescan (plugin_registry.go).
 	plugins pluginRegistry
 	// subscriptionDecoy shapes the answer every non-servable subscription request
 	// receives, so an operator can make it byte-identical to what their reverse
@@ -1125,6 +1125,8 @@ func (s *Server) handlePluginLifecycle(w http.ResponseWriter, r *http.Request, p
 		if !decodeClientJSON(w, r, &req) {
 			return
 		}
+		s.plugins.changeMu.Lock()
+		defer s.plugins.changeMu.Unlock()
 		req.ID = strings.TrimSpace(req.ID)
 		req.Status = strings.TrimSpace(req.Status)
 		if req.ID == "" || req.Status == "" {

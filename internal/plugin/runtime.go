@@ -156,6 +156,8 @@ type runtimeInstance struct {
 	broker     *Broker
 	runner     Runner
 	generation uint64
+	// loaded is the bundle an armed generation runs; empty otherwise.
+	loaded Loaded
 }
 
 type pendingRuntimeStart struct {
@@ -450,7 +452,7 @@ func (m *RuntimeManager) Start(ctx context.Context, loaded Loaded) (RuntimeStatu
 		}
 	}
 	old := current
-	m.instances[loaded.Manifest.ID] = runtimeInstance{status: status, broker: broker, runner: runner, generation: generation}
+	m.instances[loaded.Manifest.ID] = runtimeInstance{status: status, broker: broker, runner: runner, generation: generation, loaded: loaded}
 	m.mu.Unlock()
 	if currentOK && old.runner != nil && old.generation != generation {
 		if oldTransactional, ok := old.runner.(TransactionalRunner); ok {
@@ -1040,6 +1042,20 @@ func (m *RuntimeManager) Status(pluginID string) (RuntimeStatus, bool) {
 	defer m.mu.Unlock()
 	inst, ok := m.instances[pluginID]
 	return inst.status, ok
+}
+
+// ArmedBundle returns the bundle the plugin's armed generation runs. A caller
+// that asked Start to replace a plugin uses it to learn which bundle is now
+// serving: Start reports a failed replacement with the old generation's
+// status, so its return value alone cannot say.
+func (m *RuntimeManager) ArmedBundle(pluginID string) (Loaded, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inst, ok := m.instances[pluginID]
+	if !ok || inst.status.State != RuntimeStateArmed || inst.loaded.Manifest.ID == "" {
+		return Loaded{}, false
+	}
+	return inst.loaded, true
 }
 
 func (m *RuntimeManager) Snapshot() map[string]RuntimeStatus {

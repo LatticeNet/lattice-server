@@ -76,6 +76,8 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/LatticeNet/lattice-server/internal/boltmmap"
 )
 
 // Tier is one fixed resolution kept for a fixed time.
@@ -280,6 +282,7 @@ func Open(path string, opts Options) (db *DB, err error) {
 		// pages retention has freed; NoFreelistSync avoids per-tx freelist flushes.
 		FreelistType:   bolt.FreelistMapType,
 		NoFreelistSync: true,
+		MmapFlags:      boltmmap.Populate,
 	})
 	if errors.Is(err, bolt.ErrTimeout) {
 		return nil, fmt.Errorf("%w: %s", ErrLocked, path)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/auth"
+	"github.com/LatticeNet/lattice-server/internal/boltmmap"
 	"github.com/LatticeNet/lattice-server/internal/secret"
 	bolt "go.etcd.io/bbolt"
 )
@@ -562,6 +563,7 @@ func OpenBoltState(path string, cph secret.Cipher) (*BoltStateStore, error) {
 		Timeout:        2 * time.Second,
 		FreelistType:   bolt.FreelistMapType,
 		NoFreelistSync: true,
+		MmapFlags:      boltmmap.Populate,
 	})
 	if err != nil {
 		return nil, err

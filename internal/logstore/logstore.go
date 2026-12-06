@@ -21,6 +21,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/boltmmap"
 	"github.com/LatticeNet/lattice-server/internal/secret"
 )
 
@@ -82,6 +83,7 @@ func Open(path string, cipher secret.Cipher, maxSourceBytes int64) (*Store, erro
 		Timeout:        5 * time.Second,
 		FreelistType:   bolt.FreelistMapType,
 		NoFreelistSync: true,
+		MmapFlags:      boltmmap.Populate,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("logstore: open %s: %w", path, err)

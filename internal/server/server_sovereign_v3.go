@@ -1420,7 +1420,7 @@ func (s *Server) handlePluginsHotReload(w http.ResponseWriter, r *http.Request, 
 	var activeIDs []string
 	var restarted int
 	if s.pluginRuntime != nil {
-		for _, pl := range s.plugins {
+		for _, pl := range s.plugins.snapshot() {
 			inst, ok := s.store.PluginInstallation(pl.Manifest.ID)
 			if !ok || inst.Status != model.PluginStatusActive {
 				continue

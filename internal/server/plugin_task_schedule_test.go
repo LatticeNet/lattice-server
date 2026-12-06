@@ -44,7 +44,7 @@ func schedServer(t *testing.T, st *store.Store) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.plugins = []plugin.Loaded{{Manifest: schedManifest(), Capabilities: []string{"task:schedule"}}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: schedManifest(), Capabilities: []string{"task:schedule"}}})
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: schedPluginID, Name: "Scheduler", Type: plugin.TypeSystem, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestTaskSchedulesSurviveARestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted.plugins = []plugin.Loaded{{Manifest: schedManifest(), Capabilities: []string{"task:schedule"}}}
+	restarted.plugins.replace([]plugin.Loaded{{Manifest: schedManifest(), Capabilities: []string{"task:schedule"}}})
 	calls, started := recordRuns(restarted, nil)
 	restarted.runDuePluginTaskSchedules(at("03:29"))
 	started.Add(1)
@@ -434,7 +434,7 @@ func TestTaskScheduleStopsWhenTheManifestNoLongerGrantsTheCapability(t *testing.
 	}
 	revoked := schedManifest()
 	revoked.Capabilities = []string{"kv:write"}
-	restarted.plugins = []plugin.Loaded{{Manifest: revoked, Capabilities: []string{"kv:write"}}}
+	restarted.plugins.replace([]plugin.Loaded{{Manifest: revoked, Capabilities: []string{"kv:write"}}})
 	calls, _ := recordRuns(restarted, nil)
 	restarted.runDuePluginTaskSchedules(at("03:30"))
 	restarted.pluginSchedules.runs.Wait()

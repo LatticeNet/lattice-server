@@ -398,7 +398,7 @@ func TestAnInstalledPluginIsACapability(t *testing.T) {
 	if _, ok := s.capabilitySpecFor("some.unknown.thing"); ok {
 		t.Error("an unknown id resolved to a capability")
 	}
-	s.plugins = []plugin.Loaded{{Manifest: plugin.Manifest{ID: "acme.firewall"}}}
+	s.plugins.replace([]plugin.Loaded{{Manifest: plugin.Manifest{ID: "acme.firewall"}}})
 	spec, ok := s.capabilitySpecFor("acme.firewall")
 	if !ok {
 		t.Fatal("an installed plugin is not a capability")

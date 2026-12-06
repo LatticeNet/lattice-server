@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -454,8 +453,9 @@ type Server struct {
 	notifySend func(ctx context.Context, channel model.NotifyChannel, msg notify.Message) error
 	// notifyRetryDelays is the wait before each retry; tests shorten it.
 	notifyRetryDelays []time.Duration
-	// plugins is the verified, registered plugin set established at startup.
-	plugins []plugin.Loaded
+	// plugins is the verified, registered plugin set established at startup
+	// (plugin_registry.go).
+	plugins pluginRegistry
 	// subscriptionDecoy shapes the answer every non-servable subscription request
 	// receives, so an operator can make it byte-identical to what their reverse
 	// proxy returns for a path that does not exist.
@@ -976,68 +976,6 @@ func New(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// loadPlugins verifies and registers plugin bundles at startup. This is the point
-// at which the signature/digest/capability trust model becomes load-bearing.
-// Verification failures are audited and skipped — one bad or untrusted bundle
-// never blocks boot. Execution (host-API binding) is a later milestone.
-func (s *Server) loadPlugins(dir, cacheDir string, policy plugin.TrustPolicy) {
-	serverVersion, _ := plugin.ServerSemver(s.build.ServerVersion)
-	loaded, outcomes, err := plugin.Loader{Dir: dir, CacheDir: cacheDir, Policy: policy, ServerVersion: serverVersion}.Load()
-	if err != nil {
-		s.logger.Printf("plugin loader: %v", err)
-		return
-	}
-	s.plugins = loaded
-	// Two passes, deliberately. The dependency gate below reads each plugin's
-	// installed version out of the store, so every plugin's CURRENT version
-	// must be recorded BEFORE any dependent's gate runs. Doing both in one loop
-	// makes arming order-dependent: Loader returns plugins in directory order
-	// (alphabetical), so a dependent like "sub-store" is processed before its
-	// dependency "vpn-core", and its gate reads vpn-core's STALE prior record.
-	// That is exactly how an in-place plugin upgrade left sub-store permanently
-	// unarmed (every /api/plugins/call returning 502 in ~3ms) until an unrelated
-	// restart happened to record the new version first. Record everything, then
-	// arm.
-	for _, pl := range loaded {
-		status := model.PluginStatusVerified
-		if existing, ok := s.store.PluginInstallation(pl.Manifest.ID); ok {
-			status = existing.Status
-		}
-		if err := s.store.UpsertPluginInstallation(pluginInstallationFromLoaded(pl, status)); err != nil {
-			s.logger.Printf("plugin lifecycle: failed to record %s: %v", pl.Manifest.ID, err)
-		}
-	}
-	for _, pl := range loaded {
-		inst, ok := s.store.PluginInstallation(pl.Manifest.ID)
-		if !ok || inst.Status != model.PluginStatusActive {
-			continue
-		}
-		if unmet := s.unmetActiveDependencies(pl.Manifest); len(unmet) > 0 {
-			reason := "required dependencies not active: " + strings.Join(unmet, ", ")
-			s.logger.Printf("plugin runtime: %s stays unarmed: %s", pl.Manifest.ID, reason)
-			s.recordAudit(model.AuditEvent{ID: id.New("audit"), Action: "plugin.runtime", Decision: "deny", Reason: reason, Metadata: map[string]string{"plugin_id": pl.Manifest.ID, "state": plugin.RuntimeStateFailed}})
-			continue
-		}
-		rt, err := s.pluginRuntime.Start(context.Background(), pl)
-		if err != nil {
-			s.logger.Printf("plugin runtime: failed to arm %s: %v", pl.Manifest.ID, err)
-			s.recordAudit(model.AuditEvent{ID: id.New("audit"), Action: "plugin.runtime", Decision: "deny", Reason: err.Error(), Metadata: map[string]string{"plugin_id": pl.Manifest.ID, "state": plugin.RuntimeStateFailed}})
-		} else {
-			s.recordAudit(model.AuditEvent{ID: id.New("audit"), Action: "plugin.runtime", Decision: "allow", Metadata: map[string]string{"plugin_id": pl.Manifest.ID, "state": rt.State, "reason": "startup"}})
-		}
-	}
-	for _, o := range outcomes {
-		if o.Loaded {
-			s.recordAudit(model.AuditEvent{ID: id.New("audit"), Action: "plugin.loaded", Decision: "allow", Metadata: map[string]string{"plugin_id": o.PluginID, "bundle": filepath.Base(o.BundlePath)}})
-		} else {
-			s.recordAudit(model.AuditEvent{ID: id.New("audit"), Action: "plugin.rejected", Decision: "deny", Reason: o.Reason, Metadata: map[string]string{"bundle": filepath.Base(o.BundlePath)}})
-		}
-	}
-	if len(outcomes) > 0 {
-		s.logger.Printf("plugin loader: %d loaded, %d rejected (dir=%s)", len(loaded), len(outcomes)-len(loaded), dir)
-	}
-}
-
 // unmetActiveDependencies lists a manifest's REQUIRED dependencies that are
 // not satisfied by an active, in-range installation (design-18 E1). Load
 // refuses absent/out-of-range dependency plugins outright; this gate covers
@@ -1144,8 +1082,9 @@ func (s *Server) handlePlugins(w http.ResponseWriter, r *http.Request, p princip
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	views := make([]pluginView, 0, len(s.plugins))
-	for _, pl := range s.plugins {
+	loaded := s.plugins.snapshot()
+	views := make([]pluginView, 0, len(loaded))
+	for _, pl := range loaded {
 		status := ""
 		if inst, ok := s.store.PluginInstallation(pl.Manifest.ID); ok {
 			status = inst.Status
@@ -1241,20 +1180,6 @@ func (s *Server) handlePluginLifecycle(w http.ResponseWriter, r *http.Request, p
 
 func pluginStatusRequiresLoadedBundle(status string) bool {
 	return status == model.PluginStatusInstalled || status == model.PluginStatusActive
-}
-
-func (s *Server) pluginLoaded(id string) bool {
-	_, ok := s.loadedPlugin(id)
-	return ok
-}
-
-func (s *Server) loadedPlugin(id string) (plugin.Loaded, bool) {
-	for _, pl := range s.plugins {
-		if pl.Manifest.ID == id {
-			return pl, true
-		}
-	}
-	return plugin.Loaded{}, false
 }
 
 func (s *Server) pluginInstallationPublicView(p model.PluginInstallation) pluginInstallationView {

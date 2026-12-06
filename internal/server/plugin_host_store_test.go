@@ -275,7 +275,7 @@ func TestServiceCallsCarryTheSignedHTTPResponseBudget(t *testing.T) {
 		Services: srv.pluginHostServices(), Runners: map[string]plugin.Runner{plugin.TypeSystem: runner},
 	})
 	loaded := plugin.Loaded{Manifest: manifest, Capabilities: manifest.Capabilities, BundlePath: t.TempDir()}
-	srv.plugins = []plugin.Loaded{loaded}
+	srv.plugins.replace([]plugin.Loaded{loaded})
 	if _, err := srv.pluginRuntime.Start(context.Background(), loaded); err != nil {
 		t.Fatal(err)
 	}

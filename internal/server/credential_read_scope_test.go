@@ -235,7 +235,7 @@ func TestThePluginGatewayMarksAnOperatorsDirectCoreCall(t *testing.T) {
 	if err := srv.store.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: manifest})
+	srv.plugins.add(plugin.Loaded{Manifest: manifest})
 	seen := ""
 	if err := srv.pluginRPC.Register("p", "p/probe", "v1", []string{"probe"}, func(ctx context.Context, _ string, _ []byte) ([]byte, error) {
 		seen = operatorCalledCoreService(ctx)
@@ -316,7 +316,7 @@ func TestComposeThroughThePluginGatewayRedactsOnlyAReadScopedOperatorsDirectCall
 	srv, rootUUID, user := seedComposableIdentity(t)
 	credential := user.Credentials[0].UUID
 	activateCorePlugin(t, srv.store, vpnCorePluginID)
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: plugin.Manifest{
+	srv.plugins.add(plugin.Loaded{Manifest: plugin.Manifest{
 		Schema: plugin.ManifestSchemaV2, ID: vpnCorePluginID, Name: "vpn-core (sing-box)", Type: plugin.TypeSystem, Publisher: "latticenet",
 		Interfaces: []plugin.InterfaceContract{{Service: vpnCoreSubscriptionSourcesService, Backing: plugin.BackingCore,
 			MethodSpecs: []plugin.InterfaceMethod{{Name: "compose", Effect: plugin.InterfaceEffectRead, Scopes: []string{"vpncore:read"}}}}},
@@ -368,7 +368,7 @@ func TestComposeThroughThePluginGatewayRedactsOnlyAReadScopedOperatorsDirectCall
 	if err := srv.store.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: "Subscription store", Type: plugin.TypeSystem, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: plugin.Manifest{
+	srv.plugins.add(plugin.Loaded{Manifest: plugin.Manifest{
 		Schema: plugin.ManifestSchemaV2, ID: "p", Name: "Subscription store", Type: plugin.TypeSystem, Publisher: "latticenet",
 		Interfaces: []plugin.InterfaceContract{{Service: "p/subscription", Backing: plugin.BackingCore,
 			MethodSpecs: []plugin.InterfaceMethod{{Name: "compose", Effect: plugin.InterfaceEffectRead, Scopes: []string{"substore:read"}}}}},

@@ -919,7 +919,7 @@ func TestPluginGatewayRefusesSubStoreApplyRevision(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry()}
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry()}
 	body, _ := json.Marshal(map[string]any{"id": subStorePluginID, "service": subStorePluginID + "/subscription", "method": subStoreApplyRevisionMethod,
 		"payload": subStoreApplyRevisionRequest{SubscriptionID: "rec", Revision: "rev-2", ExpectedRevision: "rev-1", ApprovalID: "approval_x", PlanSHA256: strings.Repeat("a", 64)}})
 	req := httptest.NewRequest(http.MethodPost, "/api/plugins/call", strings.NewReader(string(body)))

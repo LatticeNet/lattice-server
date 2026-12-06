@@ -16,7 +16,7 @@ import (
 //
 // Update these ceilings ONLY downward when refactoring removes lines or fields.
 const (
-	maxServerGoLines    = 11240
+	maxServerGoLines    = 11092
 	maxServerStructSize = 170
 )
 

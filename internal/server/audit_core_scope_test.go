@@ -119,7 +119,7 @@ func TestNodesExportWithholdsCredentialsFromAReadScopedPrincipal(t *testing.T) {
 	srv, handler, st := newCoreScopeAuditServer(t)
 	seedRenderableProxyUser(t, handler, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read"}, vpnCoreNodesService, "export")
 	if rec.Code != http.StatusOK {
@@ -139,7 +139,7 @@ func TestUsersListWithholdsCredentialsFromTheSameScope(t *testing.T) {
 	srv, handler, st := newCoreScopeAuditServer(t)
 	seedRenderableProxyUser(t, handler, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read"}, vpnCoreUsersService, "list")
 	if rec.Code != http.StatusOK {
@@ -156,7 +156,7 @@ func TestNodesExportWithholdsCredentialsFromLegacyProxyRead(t *testing.T) {
 	srv, handler, st := newCoreScopeAuditServer(t)
 	seedRenderableProxyUser(t, handler, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"proxy:read"}, vpnCoreNodesService, "export")
 	if rec.Code != http.StatusOK {
@@ -289,7 +289,7 @@ func TestNodesListWithholdsDiscoveredShareCredentials(t *testing.T) {
 	seedRenderableProxyUser(t, handler, st)
 	seedDiscoveredInventory(t, srv, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read"}, vpnCoreNodesService, "list")
 	if rec.Code != http.StatusOK {
@@ -308,7 +308,7 @@ func TestNodesExportWithholdsDiscoveredShareCredentials(t *testing.T) {
 	seedRenderableProxyUser(t, handler, st)
 	seedDiscoveredInventory(t, srv, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read"}, vpnCoreNodesService, "export")
 	if rec.Code != http.StatusOK {
@@ -329,7 +329,7 @@ func TestReadScopedExportStillIdentifiesTheEndpoint(t *testing.T) {
 	seedRenderableProxyUser(t, handler, st)
 	seedDiscoveredInventory(t, srv, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read"}, vpnCoreNodesService, "export")
 	body := rec.Body.String()
@@ -352,7 +352,7 @@ func TestAdminScopedExportReturnsTheFullLinkOnlyThroughTheRevealGate(t *testing.
 	seedRenderableProxyUser(t, handler, st)
 	seedDiscoveredInventory(t, srv, st)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = []plugin.Loaded{{Manifest: vpnCoreNodesManifest()}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: vpnCoreNodesManifest()}})
 
 	rec := callAsPrincipal(t, srv, []string{"vpncore:read", "vpncore:admin"}, vpnCoreNodesService, "export")
 	if rec.Code != http.StatusOK {

@@ -330,7 +330,7 @@ func newS2Env(t *testing.T, nodes, perNode, pool int) *s2Env {
 		t.Fatal(err)
 	}
 	env.runner = &s2Runner{SystemRunner: sys}
-	s.plugins = []plugin.Loaded{loaded}
+	s.plugins.replace([]plugin.Loaded{loaded})
 	if err := cat.st.UpsertPluginInstallation(model.PluginInstallation{ID: subStorePluginID, Name: "Sub-Store", Type: plugin.TypeSystem,
 		Status: model.PluginStatusActive, Version: loaded.Manifest.Version}); err != nil {
 		t.Fatal(err)

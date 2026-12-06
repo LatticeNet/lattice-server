@@ -277,7 +277,7 @@ func (s *Server) KnownCapabilities() []KnownCapability {
 	for id, spec := range capabilitySpecs {
 		seen[id] = spec
 	}
-	for _, loaded := range s.plugins {
+	for _, loaded := range s.plugins.snapshot() {
 		if _, ok := seen[loaded.Manifest.ID]; !ok {
 			seen[loaded.Manifest.ID] = capabilitySpec{Mutates: true}
 		}

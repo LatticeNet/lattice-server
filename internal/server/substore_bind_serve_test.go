@@ -348,9 +348,9 @@ func TestSubstoreBindConvertNeedsAZeroHostCallBudget(t *testing.T) {
 	s := env.srv
 	s.substoreCatalogue.bind.convert = nil
 	install := func(budget *plugin.InvokeBudgetSpec) {
-		s.plugins = []plugin.Loaded{{Manifest: plugin.Manifest{ID: subStorePluginID, Schema: plugin.ManifestSchemaV2,
+		s.plugins.replace([]plugin.Loaded{{Manifest: plugin.Manifest{ID: subStorePluginID, Schema: plugin.ManifestSchemaV2,
 			Interfaces: []plugin.InterfaceContract{{Service: subStorePluginID + "/subscription",
-				MethodSpecs: []plugin.InterfaceMethod{{Name: "convert", Effect: plugin.InterfaceEffectRead, Scopes: []string{"substore:admin"}, Budget: budget}}}}}}}
+				MethodSpecs: []plugin.InterfaceMethod{{Name: "convert", Effect: plugin.InterfaceEffectRead, Scopes: []string{"substore:admin"}, Budget: budget}}}}}}})
 	}
 	req := model.ConvertRequest{Target: "URI", Format: "plain", Nodes: []json.RawMessage{json.RawMessage(`{"name":"a"}`)}}
 	for name, budget := range map[string]*plugin.InvokeBudgetSpec{
@@ -364,7 +364,7 @@ func TestSubstoreBindConvertNeedsAZeroHostCallBudget(t *testing.T) {
 			t.Fatalf("%s: convert was called or failed otherwise: %v", name, err)
 		}
 	}
-	s.plugins = nil
+	s.plugins.replace(nil)
 	var refusal substoreBindRefusal
 	if _, err := s.substoreBindConvert(context.Background(), subStorePluginID, req); !errors.As(err, &refusal) {
 		t.Fatalf("a plugin that is not loaded: %v", err)

@@ -203,7 +203,7 @@ func TestSubstoreBindRevealEntryThroughThePluginGateway(t *testing.T) {
 		if err := plugin.ValidateManifest(manifest); err != nil {
 			t.Fatal(err)
 		}
-		s.plugins = []plugin.Loaded{{Manifest: manifest, Capabilities: manifest.Capabilities}}
+		s.plugins.replace([]plugin.Loaded{{Manifest: manifest, Capabilities: manifest.Capabilities}})
 	}
 	install("vpncore:admin")
 	if err := env.st.UpsertPluginInstallation(model.PluginInstallation{ID: subStorePluginID, Name: "Sub-Store", Type: plugin.TypeSystem,

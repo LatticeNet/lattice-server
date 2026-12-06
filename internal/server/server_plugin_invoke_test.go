@@ -336,7 +336,7 @@ func TestPluginCallV2UsesExactMethodScopes(t *testing.T) {
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: manifest.ID, Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}}
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}}
 	if got, ok := srv.pluginCallScopes(manifest.ID, "test.v2/items", "list"); !ok || len(got) != 1 || got[0] != "proxy:read" {
 		t.Fatalf("read method scopes wrong: scopes=%v declared=%v", got, ok)
 	}
@@ -383,7 +383,7 @@ func TestPluginCallV2DispatchesOwnedCoreService(t *testing.T) {
 	}
 	srv := &Server{
 		store:     st,
-		plugins:   []plugin.Loaded{{Manifest: manifest}},
+		plugins:   pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}},
 		pluginRPC: plugin.NewRPCRegistry(),
 	}
 	if err := srv.pluginRPC.Register(manifest.ID, "test.v2-owned/items", "v1", []string{"list"},
@@ -430,7 +430,7 @@ func TestPluginCallV2DoesNotDispatchCoreServiceForForeignPublisher(t *testing.T)
 	}
 	called := false
 	srv := &Server{
-		store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(),
+		store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(),
 	}
 	if err := srv.pluginRPC.Register(manifest.ID, "test.v2-foreign/items", "v1", []string{"list"},
 		func(_ context.Context, _ string, _ []byte) ([]byte, error) {
@@ -479,7 +479,7 @@ func TestPluginSubscriptionMutationRejectsFetchAfterLastShareDeletion(t *testing
 	if err := st.UpsertSubscriptionSnapshot(base); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(),
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(),
 		now: time.Now, subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	mutationStarted, releaseMutation := make(chan struct{}), make(chan struct{})
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", []string{"save"},
@@ -548,7 +548,7 @@ func TestGraphSaveWaitsForPluginGateBeforeTakingAuthorityRead(t *testing.T) {
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", []string{"save"}, func(context.Context, string, []byte) ([]byte, error) {
 		return []byte(`{"ok":true}`), nil
@@ -595,7 +595,7 @@ func graphAuthorityPluginFixture(t *testing.T, methods []string) (*Server, strin
 	if err := srv.store.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: manifest})
+	srv.plugins.add(plugin.Loaded{Manifest: manifest})
 	srv.pluginRPC = plugin.NewRPCRegistry()
 	options, err := srv.vpnCoreSubscriptionSourcesRPC(context.Background(), "graph_options", []byte(`{}`))
 	if err != nil {
@@ -743,7 +743,7 @@ func TestGraphSaveCommitFailurePublishesNoKVAndReleasesAuthority(t *testing.T) {
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		singboxInv: map[string]model.SingBoxInventory{}, agentCapabilities: map[string]map[string]struct{}{}, logger: log.New(io.Discard, "", 0)}
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", []string{"save"}, func(ctx context.Context, _ string, _ []byte) ([]byte, error) {
 		if _, err := srv.vpnCoreSubscriptionSourcesRPC(ctx, "graph_options", []byte(`{}`)); err != nil {
@@ -813,7 +813,7 @@ func TestPluginSubscriptionMutationPanicReleasesGate(t *testing.T) {
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	if err := st.UpsertSubscriptionSnapshot(model.SubscriptionSnapshot{PluginID: "p", SubscriptionID: "graph", Raw: "before-panic", FetchedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
@@ -871,7 +871,7 @@ func TestPluginSubscriptionMutationPersistenceFailurePreventsDispatch(t *testing
 		t.Fatal(err)
 	}
 	called := false
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache:           newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL),
 		subscriptionMutationPersist: func(string, time.Time) (bool, error) { return false, errors.New("disk secret") }}
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", []string{"save"}, func(context.Context, string, []byte) ([]byte, error) {
@@ -911,7 +911,7 @@ func TestPluginSubscriptionMutationCommittedPersistenceErrorPublishesStaleAuthor
 	}
 	called := false
 	canary := "vless://11111111-1111-4111-8111-111111111111?private_key=durability-secret"
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	key := subscriptionCacheKey{ShareID: "share", Format: "plain", UAClass: "surge"}
 	srv.subscriptionCache.PutSnapshot(key, []byte("old-body"), "text/plain", "", subscriptionRevalidationVersion(base), "", false, base.FetchedAt, time.Now())
@@ -975,7 +975,7 @@ func TestPluginSubscriptionMutationDiagnosticsAreContainedAtHTTPBoundary(t *test
 	panicCanary := "vless://11111111-1111-4111-8111-111111111111?private_key=panic-secret"
 	errorCanary := "lat$1$error-secret-private-key"
 	var runtimeLog bytes.Buffer
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		logger: log.New(&runtimeLog, "", 0), subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	calls := 0
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", []string{"save"}, func(context.Context, string, []byte) ([]byte, error) {
@@ -1051,7 +1051,7 @@ func TestPluginSubscriptionMutationCanceledWhileQueuedDoesNotDispatch(t *testing
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: "p", Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	started, release := make(chan struct{}), make(chan struct{})
 	calls := 0
@@ -1275,7 +1275,7 @@ func TestPluginCallRuntimeBackedServiceIsNeverAnsweredByCore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry()}
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry()}
 	// Core owns a provider that shadows the runtime-backed service.
 	if err := srv.pluginRPC.Register(manifest.ID, "test.v2-runtime/items", "v1", []string{"list"},
 		func(_ context.Context, _ string, _ []byte) ([]byte, error) {
@@ -1322,7 +1322,7 @@ func TestPluginCallCoreBackedServiceDispatchesToCore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry()}
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry()}
 	srv.pluginRPC.SetOwnerActive(srv.pluginIsActive)
 	if err := srv.pluginRPC.Register(manifest.ID, "test.v2-core/items", "v1", []string{"list"},
 		func(_ context.Context, _ string, _ []byte) ([]byte, error) {
@@ -1381,7 +1381,7 @@ func TestPluginCallCoreBackedWithoutProviderFailsClosed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry()}
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry()}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/plugins/call", strings.NewReader(
 		`{"id":"test.v2-orphan","service":"test.v2-orphan/items","method":"list"}`,

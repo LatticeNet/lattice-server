@@ -766,7 +766,7 @@ func TestProbeScope(t *testing.T) {
 	fake := startFakeProbe(t)
 	srv, st, _ := newProbeTestServer(t, fake.socket)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: probeTestManifest()})
+	srv.plugins.add(plugin.Loaded{Manifest: probeTestManifest()})
 	call := func(p principal, method, payload string) *httptest.ResponseRecorder {
 		t.Helper()
 		body := fmt.Sprintf(`{"id":%q,"service":%q,"method":%q,"payload":%s}`, vpnCorePluginID, vpnCoreProbeService, method, payload)
@@ -808,7 +808,7 @@ func TestProbeScope(t *testing.T) {
 	for i := range weak.Interfaces[0].MethodSpecs {
 		weak.Interfaces[0].MethodSpecs[i].Scopes = []string{"vpncore:read"}
 	}
-	srv.plugins = []plugin.Loaded{{Manifest: weak}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: weak}})
 	if rec := call(probeOperator("op", "vpncore:read"), "run", probeTestRequest("")); rec.Code != http.StatusForbidden {
 		t.Fatalf("a weaker manifest scope must not open the probe: %d %s", rec.Code, rec.Body.String())
 	}
@@ -866,7 +866,7 @@ func TestPluginCallTimeoutsReachTheConsole(t *testing.T) {
 		{Name: "plain", Effect: plugin.InterfaceEffectRead, Scopes: []string{probeScope}},
 	}}
 	manifest := probeTestManifest(budgeted)
-	srv.plugins = []plugin.Loaded{{Manifest: manifest}}
+	srv.plugins.replace([]plugin.Loaded{{Manifest: manifest}})
 
 	method := func(service, name string) plugin.InterfaceMethod {
 		contract, _ := manifest.InterfaceFor(service)
@@ -967,7 +967,7 @@ func TestProbeGatewayErrorsCarryTheRequestID(t *testing.T) {
 	fake := startFakeProbe(t)
 	srv, st, _ := newProbeTestServer(t, fake.socket)
 	activateCorePlugin(t, st, vpnCorePluginID)
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: probeTestManifest()})
+	srv.plugins.add(plugin.Loaded{Manifest: probeTestManifest()})
 	call := func(requestID string) *httptest.ResponseRecorder {
 		t.Helper()
 		body := fmt.Sprintf(`{"id":%q,"service":%q,"method":"run","payload":%s}`, vpnCorePluginID, vpnCoreProbeService, probeTestRequest(""))
@@ -1030,7 +1030,7 @@ func TestProbeGatewayErrorsCarryTheRequestID(t *testing.T) {
 	// With no header yet the gateway mints one, and body and header agree.
 	down, downStore, _ := newProbeTestServer(t, fake.socket+".gone")
 	activateCorePlugin(t, downStore, vpnCorePluginID)
-	down.plugins = append(down.plugins, plugin.Loaded{Manifest: probeTestManifest()})
+	down.plugins.add(plugin.Loaded{Manifest: probeTestManifest()})
 	srv = down
 	rec = call("")
 	apiErr := bodyError(rec)

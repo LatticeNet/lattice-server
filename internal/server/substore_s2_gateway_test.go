@@ -50,7 +50,7 @@ func newS2GatewayEnv(t *testing.T, methods []string, handler func(ctx context.Co
 	if err := st.UpsertSubscriptionSnapshot(model.SubscriptionSnapshot{PluginID: "p", SubscriptionID: "rec", Raw: "last-good", FetchedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	env := &s2GatewayEnv{srv: srv, st: st, key: subscriptionCacheKey{ShareID: share.ID, Format: "raw"}, calls: map[string]int{}}
 	if err := srv.pluginRPC.Register("p", "p/subscription", "v1", methods, func(ctx context.Context, method string, _ []byte) ([]byte, error) {
@@ -230,7 +230,7 @@ func TestGatewayRefusesFetchForOperators(t *testing.T) {
 	if err := st.UpsertPluginInstallation(model.PluginInstallation{ID: subStorePluginID, Name: manifest.Name, Type: manifest.Type, Status: model.PluginStatusActive}); err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{store: st, plugins: []plugin.Loaded{{Manifest: manifest}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
+	srv := &Server{store: st, plugins: pluginRegistry{list: []plugin.Loaded{{Manifest: manifest}}}, pluginRPC: plugin.NewRPCRegistry(), now: time.Now,
 		subscriptionCache: newSubscriptionCache(subscriptionCacheEntries, subscriptionCacheTTL)}
 	reached := 0
 	if err := srv.pluginRPC.Register(subStorePluginID, service, "v1", []string{"fetch"}, func(context.Context, string, []byte) ([]byte, error) {

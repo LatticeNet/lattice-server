@@ -39,8 +39,9 @@ func (s *Server) handlePluginContributions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	views := make([]pluginView, 0, len(s.plugins))
-	for _, pl := range s.plugins {
+	loaded := s.plugins.snapshot()
+	views := make([]pluginView, 0, len(loaded))
+	for _, pl := range loaded {
 		inst, ok := s.store.PluginInstallation(pl.Manifest.ID)
 		if !ok || inst.Status != model.PluginStatusActive || pl.Manifest.UI == nil {
 			continue
@@ -667,7 +668,7 @@ func (s *Server) pluginCallMethod(pluginID, service, method string) (plugin.Inte
 	if !ok || inst.Status != model.PluginStatusActive {
 		return plugin.InterfaceMethod{}, false
 	}
-	for _, pl := range s.plugins {
+	for _, pl := range s.plugins.snapshot() {
 		if pl.Manifest.ID != pluginID {
 			continue
 		}

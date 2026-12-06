@@ -372,7 +372,7 @@ func newE2EEnv(t *testing.T, reportLive bool) *e2eEnv {
 	manifest := e2eManifest(t)
 	// A verified v2 load carries the bundle digest as its artifact digest.
 	loaded := plugin.Loaded{Manifest: manifest, Capabilities: manifest.Capabilities, BundlePath: t.TempDir(), ArtifactDigest: manifest.Bundle.DigestSHA256}
-	s.plugins = []plugin.Loaded{loaded}
+	s.plugins.replace([]plugin.Loaded{loaded})
 	if err := cat.st.UpsertPluginInstallation(model.PluginInstallation{ID: subStorePluginID, Name: "Sub-Store", Type: plugin.TypeSystem,
 		Status: model.PluginStatusActive, Version: loaded.Manifest.Version}); err != nil {
 		t.Fatal(err)

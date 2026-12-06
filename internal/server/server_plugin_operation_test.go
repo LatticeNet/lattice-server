@@ -30,7 +30,7 @@ func operationServer(t *testing.T, manifest plugin.Manifest, artifactDigest stri
 	}
 	srv := &Server{
 		store:     st,
-		plugins:   []plugin.Loaded{{Manifest: manifest, ArtifactDigest: artifactDigest}},
+		plugins:   pluginRegistry{list: []plugin.Loaded{{Manifest: manifest, ArtifactDigest: artifactDigest}}},
 		pluginRPC: plugin.NewRPCRegistry(),
 	}
 	return srv, st

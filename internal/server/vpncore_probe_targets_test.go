@@ -393,7 +393,7 @@ func TestProbeTargetEditThroughTheGateway(t *testing.T) {
 		manifest.Interfaces[0].MethodSpecs = append(manifest.Interfaces[0].MethodSpecs,
 			plugin.InterfaceMethod{Name: method, Effect: plugin.InterfaceEffectWrite, Scopes: []string{probeScope, probeTargetsAdminScope}})
 	}
-	srv.plugins = append(srv.plugins, plugin.Loaded{Manifest: manifest})
+	srv.plugins.add(plugin.Loaded{Manifest: manifest})
 	call := func(p principal, method, payload string) *httptest.ResponseRecorder {
 		t.Helper()
 		body := fmt.Sprintf(`{"id":%q,"service":%q,"method":%q,"payload":%s}`, vpnCorePluginID, vpnCoreProbeService, method, payload)

@@ -1409,45 +1409,6 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
-func (s *Server) handlePluginsHotReload(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	if s.refuseConfinedFleetWrite(w, p, "plugin.status.inspect", "plugin:admin") {
-		return
-	}
-	var activeIDs []string
-	var restarted int
-	if s.pluginRuntime != nil {
-		for _, pl := range s.plugins {
-			inst, ok := s.store.PluginInstallation(pl.Manifest.ID)
-			if !ok || inst.Status != model.PluginStatusActive {
-				continue
-			}
-			activeIDs = append(activeIDs, pl.Manifest.ID)
-			if _, err := s.pluginRuntime.Start(r.Context(), pl); err == nil {
-				restarted++
-			}
-		}
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{
-		ID:       id.New("audit"),
-		Action:   "plugin.reload",
-		Scope:    "plugin:admin",
-		Decision: "allow",
-		Metadata: map[string]string{
-			"active_plugins": fmt.Sprintf("%d", len(activeIDs)),
-			"restarted":      fmt.Sprintf("%d", restarted),
-		},
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"active_plugins": activeIDs,
-		"restarted":      restarted,
-	})
-}
-
 // --- Wave 3: Sovereign Cloud Services (Workloads, Databases, Edge Routes, WG v3) ---
 
 func (s *Server) handleCloudOverview(w http.ResponseWriter, r *http.Request, p principal) {

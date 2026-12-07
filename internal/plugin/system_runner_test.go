@@ -433,6 +433,29 @@ func TestSystemRunnerV1NonzeroExitAfterResultReturnsWarning(t *testing.T) {
 	}
 }
 
+// invokePastDeadline invokes the plugin with a budget it overruns and returns
+// the pid its script recorded in pidFile. The budget also covers starting the
+// script, which on a loaded machine (macOS checks every new executable) can use
+// all of it; the deadline then hits a process that has not reached the state
+// under test. Such an attempt proves nothing, so it is repeated with more time.
+func invokePastDeadline(t *testing.T, r *SystemRunner, pluginID, pidFile string) int {
+	t.Helper()
+	for _, budgetMS := range []int{500, 2_000, 8_000} {
+		_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: pluginID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: budgetMS, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("budget %d ms: error=%v want deadline", budgetMS, err)
+		}
+		var pid int
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if _, err := fmt.Sscanf(string(data), "%d", &pid); err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	t.Fatalf("the script never wrote %s before its deadline", pidFile)
+	return 0
+}
+
 func TestSystemRunnerV1ReplyThenDeadlineIsFailureAndReaped(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	r := newRunner(t, SystemRunnerOptions{StopGrace: 10 * time.Millisecond})
@@ -440,16 +463,7 @@ func TestSystemRunnerV1ReplyThenDeadlineIsFailureAndReaped(t *testing.T) {
 	if _, err := r.Start(t.Context(), RunnerStartRequest{PluginID: loaded.Manifest.ID, Generation: 1, Loaded: loaded}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 500, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error=%v want deadline", err)
-	}
-	data, readErr := os.ReadFile(pidFile)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	var pid int
-	_, _ = fmt.Sscanf(string(data), "%d", &pid)
+	pid := invokePastDeadline(t, r, loaded.Manifest.ID, pidFile)
 	assertProcessGroupGone(t, pid)
 }
 
@@ -463,12 +477,8 @@ func TestSystemRunnerV1TimeoutKillsIgnoreTermDescendantHoldingPipes(t *testing.T
 	if _, err := r.Start(t.Context(), RunnerStartRequest{PluginID: loaded.Manifest.ID, Generation: 1, Loaded: loaded}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := r.Invoke(t.Context(), InvokeRequest{PluginID: loaded.Manifest.ID, Generation: 1, Constraints: InvokeConstraints{Budget: &InvokeBudgetSpec{TimeoutMS: 500, StdoutBytes: 1024, StderrBytes: 1024, HostCalls: 0}}})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error=%v want deadline", err)
-	}
+	child := invokePastDeadline(t, r, loaded.Manifest.ID, childFile)
 	pgid := waitForPIDFile(t, pgidFile)
-	child := waitForPIDFile(t, childFile)
 	assertPIDGone(t, child)
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("v1 process group %d survived timeout: %v", pgid, err)

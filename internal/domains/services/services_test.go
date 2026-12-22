@@ -41,6 +41,7 @@ func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
 
 		{unit: "systemd-journald.service", kind: "systemd", system: true},
 		{unit: "systemd-nspawn@build.service", kind: "nspawn"},
+		{unit: "init.scope", exe: "systemd", kind: "systemd", system: true},
 		{unit: "user@1000.service", kind: "systemd", system: true},
 		{unit: "dbus.service", kind: "dbus", system: true},
 		{unit: "cron.service", kind: "cron", system: true},
@@ -150,7 +151,7 @@ func TestBind(t *testing.T) {
 		unit("dns", "dnsproxy-server.service", "dnsproxy"),
 		unit("realm-1", "realm-1.service", "realm"),
 		unit("realm-2", "realm-2.service", "realm"),
-		{ID: "web", NodeID: "n1", Name: "shop-web-1", Supervisor: "compose", ComposeProject: "shop", ComposeService: "web"},
+		{ID: "web", NodeID: "n1", Name: "shop-web-1", LocalName: "shop/web", Supervisor: "compose"},
 		{ID: "other-node", NodeID: "n2", Name: "xray.service", Unit: "xray.service", Exe: "xray"},
 	}
 	bind(all, []model.WorkloadUnit{

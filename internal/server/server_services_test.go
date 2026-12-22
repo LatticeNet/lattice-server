@@ -326,6 +326,45 @@ func TestServicesBeyondTheGraphQueryCap(t *testing.T) {
 	}
 }
 
+func TestServicesCoverageIsPartialWhenTheAgentCutItsList(t *testing.T) {
+	f := newServicesFixture(t, "node-a", "node-b")
+	jobs := func(n int) []observed {
+		var list []observed
+		for i := range n {
+			list = append(list, unit(fmt.Sprintf("job-%03d.service", i), "job", "active", "running"))
+		}
+		return list
+	}
+	f.report("node-a", "units", jobs(500)...)
+	f.report("node-a", "containers", composeService("shop", "web", "example/web", "active", "running"))
+	f.report("node-b", "units", jobs(499)...)
+	statuses := func() []string {
+		var out []string
+		for _, c := range f.list("").Coverage {
+			out = append(out, c.NodeID+" "+c.Source+" "+c.Status)
+		}
+		return out
+	}
+	if got, want := statuses(), []string{"node-a units partial", "node-a containers fresh", "node-b units fresh"}; !slices.Equal(got, want) {
+		t.Fatalf("coverage = %v, want %v", got, want)
+	}
+	f.clock.advance(301 * time.Second)
+	if got := statuses()[0]; got != "node-a units stale" {
+		t.Fatalf("an expired cut list = %q", got)
+	}
+}
+
+func TestServicesReplicas(t *testing.T) {
+	f := newServicesFixture(t, "node-a")
+	web := composeService("shop", "web", "example/web", "active", "running")
+	web.state = `{"active":"active","sub":"running","result":"exit-code","exit_code":137,"count":2,"replicas":3}`
+	f.report("node-a", "containers", web)
+	got := serviceNamed(t, f.list(""), "shop-web-1")
+	if got.Health != services.HealthRunning || got.Count != 2 || got.Replicas != 3 || got.Result != "exit-code" || got.ExitCode != 137 {
+		t.Fatalf("a service with a dead replica = %+v", got)
+	}
+}
+
 func TestServicesNodeRestrictedToken(t *testing.T) {
 	f := newServicesFixture(t, "node-a", "node-b")
 	f.report("node-a", "units", unit("nginx.service", "nginx", "active", "running"))
@@ -404,6 +443,35 @@ func TestCloudDiscoverAndAdopt(t *testing.T) {
 		}
 		if c := discover()[name]; c.AdoptedID != adopted.ID {
 			t.Errorf("after adopting: %+v", c)
+		}
+	}
+}
+
+func TestServicesAdoptByLocalName(t *testing.T) {
+	f := newServicesFixture(t, "node-a")
+	f.report("node-a", "units", unit("nginx.service", "nginx", "active", "running"))
+	f.report("node-a", "containers",
+		composeService("shop", "web", "example/web", "active", "running"),
+		composeService("blog", "web", "example/web", "active", "running"))
+
+	before := serviceNamed(t, f.list(""), "shop-web-1")
+	if before.LocalName != "shop/web" || before.Ownership != services.OwnershipObserved {
+		t.Fatalf("before adopting: %+v", before)
+	}
+	if got := serviceNamed(t, f.list(""), "nginx.service").LocalName; got != "nginx.service" {
+		t.Fatalf("local name of a unit = %q", got)
+	}
+
+	var adopted model.WorkloadUnit
+	body := mustJSON(t, map[string]string{"node_id": "node-a", "service_unit_name": before.LocalName, "kind": model.WorkloadKindDockerCompose})
+	decodeOK(t, doJSON(t, f.handler, http.MethodPost, "/api/cloud/adopt", string(body), f.cookies, f.csrf), "adopt", &adopted)
+	for _, svc := range f.list("").Services {
+		wantOwnership, wantID := services.OwnershipObserved, ""
+		if svc.Name == "shop-web-1" {
+			wantOwnership, wantID = services.OwnershipDeclared, adopted.ID
+		}
+		if svc.Ownership != wantOwnership || svc.WorkloadID != wantID {
+			t.Errorf("%s: ownership=%q workload=%q, want %q %q", svc.Name, svc.Ownership, svc.WorkloadID, wantOwnership, wantID)
 		}
 	}
 }

@@ -28,9 +28,15 @@ const (
 	OwnershipObserved = "observed"
 	OwnershipDeclared = "declared"
 
-	CoverageFresh = "fresh"
-	CoverageStale = "stale"
-	CoverageNever = "never"
+	CoverageFresh   = "fresh"
+	CoveragePartial = "partial"
+	CoverageStale   = "stale"
+	CoverageNever   = "never"
+
+	// maxReported is where an agent cuts one collector's list, because the
+	// graph refuses a batch of more than 512 entities. A list this long may be
+	// missing services.
+	maxReported = 500
 
 	SupervisorCompose   = "compose"
 	SupervisorContainer = "container"
@@ -57,10 +63,15 @@ type Host interface {
 
 // Service is one row of the roster.
 type Service struct {
-	ID             string     `json:"id"`
-	NodeID         string     `json:"node_id"`
-	NodeName       string     `json:"node_name"`
-	Name           string     `json:"name"`
+	ID       string `json:"id"`
+	NodeID   string `json:"node_id"`
+	NodeName string `json:"node_name"`
+	Name     string `json:"name"`
+	// LocalName is what an operator calls the service on its node: the unit,
+	// the compose project and service, or the container or process name.
+	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, and bind
+	// finds the service by it.
+	LocalName      string     `json:"local_name"`
 	Title          string     `json:"title"`
 	Kind           string     `json:"kind"`
 	Category       string     `json:"category"`
@@ -71,14 +82,14 @@ type Service struct {
 	Exe            string     `json:"exe,omitempty"`
 	Image          string     `json:"image,omitempty"`
 	ComposeProject string     `json:"compose_project,omitempty"`
-	ComposeService string     `json:"-"`
 	Health         string     `json:"health"`
 	Active         string     `json:"active,omitempty"`
 	Sub            string     `json:"sub,omitempty"`
 	Result         string     `json:"result,omitempty"`
 	Restarts       int        `json:"restarts,omitempty"`
 	Since          string     `json:"since,omitempty"`
-	Count          int        `json:"count,omitempty"`
+	Count          int        `json:"count,omitempty"`    // running processes or containers
+	Replicas       int        `json:"replicas,omitempty"` // existing containers of a compose service
 	ExitCode       int        `json:"exit_code,omitempty"`
 	Enabled        string     `json:"enabled,omitempty"`
 	Ports          []string   `json:"ports"`
@@ -193,6 +204,7 @@ type stateFact struct {
 	Restarts int    `json:"restarts"`
 	Since    string `json:"since"`
 	Count    int    `json:"count"`
+	Replicas int    `json:"replicas"`
 	ExitCode int    `json:"exit_code"`
 
 	// yagni: the shape of the retired "services" collector, which reported open
@@ -231,11 +243,11 @@ func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	for _, e := range snap.Entities {
 		nodeID, _, _ := strings.Cut(strings.TrimPrefix(e.ID, kindService+":"), "/")
 		svc := Service{
-			ID: e.ID, NodeID: nodeID, NodeName: names[nodeID], Name: e.Name,
+			ID: e.ID, NodeID: nodeID, NodeName: names[nodeID], Name: e.Name, LocalName: localName(e.Name, e.Labels),
 			Supervisor: e.Labels["supervisor"], Unit: e.Labels["unit"], Origin: e.Labels["origin"],
 			Exe: cmp.Or(e.Labels["exe"], e.Labels["exe_base"]), Image: e.Labels["image"],
-			ComposeProject: e.Labels["compose_project"], ComposeService: e.Labels["compose_service"],
-			Health: HealthUnknown, Exposure: ExposureUnknown, Ownership: OwnershipObserved,
+			ComposeProject: e.Labels["compose_project"],
+			Health:         HealthUnknown, Exposure: ExposureUnknown, Ownership: OwnershipObserved,
 			ObservedAt: e.ObservedAt, ExpiresAt: e.ExpiresAt,
 			Ports: []string{}, Links: []Link{},
 		}
@@ -262,7 +274,7 @@ func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			}
 			svc.Health = healthOf(state.Active, state.Sub)
 			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
-			svc.Restarts, svc.Count, svc.ExitCode = state.Restarts, state.Count, state.ExitCode
+			svc.Restarts, svc.Count, svc.Replicas, svc.ExitCode = state.Restarts, state.Count, state.Replicas, state.ExitCode
 			knowsPorts = true // the same batch would have listed them
 			// Links came in that batch as well, so they are as old as the state.
 			svc.Links = append(svc.Links, links[e.ID]...)
@@ -302,17 +314,14 @@ func healthOf(active, sub string) string {
 	}
 }
 
-// LocalName is what an operator calls the service on its node: the unit, the
-// compose project and service, or the container or process name. Adopting a
-// service stores it as WorkloadUnit.ServiceUnitName.
-func (s Service) LocalName() string {
-	if s.Unit != "" {
-		return s.Unit
+func localName(name string, labels map[string]string) string {
+	if unit := labels["unit"]; unit != "" {
+		return unit
 	}
-	if s.ComposeProject != "" && s.ComposeService != "" {
-		return s.ComposeProject + "/" + s.ComposeService
+	if project, service := labels["compose_project"], labels["compose_service"]; project != "" && service != "" {
+		return project + "/" + service
 	}
-	return s.Name
+	return name
 }
 
 // bind marks the services that a WorkloadUnit declares. Records hold unit names
@@ -329,7 +338,7 @@ func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(stri
 			return s.Unit != "" && strings.EqualFold(strings.TrimSuffix(s.Unit, ".service"), name)
 		},
 		func(s *Service, name string) bool {
-			return s.Unit == "" && strings.EqualFold(s.LocalName(), name)
+			return s.Unit == "" && strings.EqualFold(s.LocalName, name)
 		},
 		func(s *Service, name string) bool {
 			return strings.EqualFold(s.Exe, name) || (len(s.Exe) > 15 && strings.EqualFold(s.Exe[:15], name))
@@ -380,12 +389,16 @@ func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 			}
 			c := Coverage{NodeID: n.ID, NodeName: n.EffectiveDisplayName(), Source: collector, Status: CoverageNever}
 			if reported {
-				c.Status = CoverageStale
-				if rec.Status == graph.StatusFresh {
-					c.Status = CoverageFresh
-				}
 				c.ObservedAt = &rec.ObservedAt
 				c.Services = counts["agent:"+n.ID+"/"+collector]
+				switch {
+				case rec.Status != graph.StatusFresh:
+					c.Status = CoverageStale
+				case c.Services >= maxReported:
+					c.Status = CoveragePartial
+				default:
+					c.Status = CoverageFresh
+				}
 			}
 			out = append(out, c)
 		}

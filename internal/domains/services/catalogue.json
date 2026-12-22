@@ -63,7 +63,7 @@
   {"kind": "transit-cursor-cage", "title": "Transit cursor cage", "category": "app", "unit": ["transit-cursor-cage*.service"], "exe": ["transit-cursor-cage"]},
   {"kind": "transit-worker", "title": "Transit worker", "category": "app", "unit": ["transit-worker*.service"], "exe": ["transit-worker"]},
 
-  {"kind": "systemd", "title": "systemd component", "category": "system", "system": true, "unit": ["systemd-*.service", "user@*.service", "user-runtime-dir@*.service", "initrd-*.service", "emergency.service", "rescue.service", "modprobe@*.service", "kmod-static-nodes.service"], "exe": ["systemd", "systemd-networkd", "systemd-resolved", "systemd-timesyncd"]},
+  {"kind": "systemd", "title": "systemd component", "category": "system", "system": true, "unit": ["init.scope", "systemd-*.service", "user@*.service", "user-runtime-dir@*.service", "initrd-*.service", "emergency.service", "rescue.service", "modprobe@*.service", "kmod-static-nodes.service"], "exe": ["systemd", "systemd-networkd", "systemd-resolved", "systemd-timesyncd"]},
   {"kind": "getty", "title": "Login prompt", "category": "system", "system": true, "unit": ["getty@*.service", "serial-getty@*.service", "console-getty.service", "container-getty@*.service", "autovt@*.service", "getty-static.service"], "exe": ["agetty"]},
   {"kind": "dbus", "title": "D-Bus", "category": "system", "system": true, "unit": ["dbus.service", "dbus-broker.service", "dbus-:*.service"], "exe": ["dbus-daemon", "dbus-broker", "dbus-broker-launch"]},
   {"kind": "cron", "title": "Job scheduler", "category": "system", "system": true, "unit": ["cron.service", "crond.service", "cronie.service", "anacron.service", "atd.service"]},

@@ -109,7 +109,7 @@ func (s *Server) handleCloudDiscover(w http.ResponseWriter, r *http.Request, p p
 			EntityID:       svc.ID,
 			NodeID:         svc.NodeID,
 			NodeName:       svc.NodeName,
-			ServiceName:    svc.LocalName(),
+			ServiceName:    svc.LocalName,
 			SuggestedKind:  suggestedWorkloadKind(svc),
 			State:          svc.Health,
 			AlreadyAdopted: svc.WorkloadID != "",
@@ -183,7 +183,7 @@ func engineProcess(svc services.Service) string {
 	if svc.Exe != "" {
 		return svc.Exe
 	}
-	return svc.LocalName()
+	return svc.LocalName
 }
 
 func dnsListeners(ports []string) []model.DNSListener {

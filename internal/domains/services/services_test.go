@@ -13,6 +13,7 @@ func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
 		system                       bool
 	}{
 		{unit: "lattice-agent.service", exe: "lattice-agent", kind: "lattice-agent"},
+		{unit: "lattice-witness.service", exe: "lattice-agent", kind: "lattice-witness"},
 		{unit: "lattice-sshguard-firewall.service", kind: "lattice-sshguard"},
 		{unit: "lattice-selfdns.service", exe: "coredns", kind: "lattice-selfdns"},
 		{supervisor: "compose", image: "ghcr.io/latticenet/lattice-server:alpha-7a3", kind: "lattice-server"},
@@ -23,6 +24,7 @@ func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
 		{unit: "prometheus-9090.service", kind: "prometheus"},
 		{unit: "tikv-20160.service", kind: "tikv"},
 		{unit: "curvtrail-egress-gw.service", kind: "curvtrail"},
+		{supervisor: "compose", image: "transit-worker:x", kind: "transit-worker"},
 		{unit: "transit-worker@2.service", exe: "node", kind: "transit-worker"},
 		{supervisor: "container", image: "postgres@sha256:00", kind: "postgres"},
 		{supervisor: "container", image: "docker.io/library/redis:7", kind: "redis"},

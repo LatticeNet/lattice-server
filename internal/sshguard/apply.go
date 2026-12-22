@@ -406,6 +406,7 @@ func revertScriptHeredoc(touchesKnockd, touchesFirewall bool) string {
 		s.WriteString("  \"$SYSTEMCTL\" stop knockd 2>/dev/null\n")
 		s.WriteString("  \"$SYSTEMCTL\" disable knockd 2>/dev/null\n")
 		s.WriteString("fi\n")
+		fmt.Fprintf(&s, "rm -f %s\n", knockdDropIn)
 	}
 	if touchesFirewall {
 		// Both names. A node confirmed before the rename still carries the
@@ -415,6 +416,7 @@ func revertScriptHeredoc(touchesKnockd, touchesFirewall bool) string {
 			fmt.Fprintf(&s, "\"$SYSTEMCTL\" disable %s 2>/dev/null\n", unit)
 			fmt.Fprintf(&s, "rm -f /etc/systemd/system/%s.service\n", unit)
 		}
+		fmt.Fprintf(&s, "rm -f %s\n", nftablesDropIn)
 	}
 	s.WriteString("\"$SYSTEMCTL\" daemon-reload 2>/dev/null\n")
 	s.WriteString("echo 'lattice sshguard: revert complete' >&2\n")
@@ -476,8 +478,41 @@ func bootPersistenceSnippet(touchesKnockd bool) string {
 	s.WriteString("[Install]\n")
 	s.WriteString("WantedBy=multi-user.target\n")
 	s.WriteString("LATTICE_SSHGUARD_UNIT\n")
+	s.WriteString(flushProtectionSnippet(touchesKnockd))
 	s.WriteString("\"$SYSTEMCTL\" daemon-reload\n")
 	fmt.Fprintf(&s, "\"$SYSTEMCTL\" enable %s >/dev/null 2>&1 || true\n", FirewallUnit)
+	return s.String()
+}
+
+// The drop-ins flushProtectionSnippet writes and a revert removes.
+const (
+	nftablesDropIn = "/etc/systemd/system/nftables.service.d/10-lattice-knock.conf"
+	knockdDropIn   = "/etc/systemd/system/knockd.service.d/10-lattice-retry.conf"
+)
+
+// flushProtectionSnippet writes the drop-ins that keep the gate in place while
+// other services restart. Debian's nftables.conf starts with "flush ruleset"
+// and its unit flushes again on stop, so restarting that service removed the
+// gate while FirewallUnit still read active. The leading "-" keeps a missing or
+// broken gate file from failing nftables itself. The set starts empty again,
+// as after a reboot. The heredocs share the unit's delimiter because
+// indentLines recognises only that one.
+func flushProtectionSnippet(touchesKnockd bool) string {
+	var s strings.Builder
+	load := "-" + BinNFT + " -f " + KnockNFTPath + "\n"
+	s.WriteString("mkdir -p /etc/systemd/system/nftables.service.d\n")
+	fmt.Fprintf(&s, "cat > %s <<'LATTICE_SSHGUARD_UNIT'\n", nftablesDropIn)
+	s.WriteString("# Managed by Lattice SSH Guard: load the knock gate again after a flush.\n")
+	s.WriteString("[Service]\n")
+	s.WriteString("ExecStartPost=" + load + "ExecReload=" + load + "ExecStopPost=" + load)
+	s.WriteString("LATTICE_SSHGUARD_UNIT\n")
+	if touchesKnockd {
+		s.WriteString("mkdir -p /etc/systemd/system/knockd.service.d\n")
+		fmt.Fprintf(&s, "cat > %s <<'LATTICE_SSHGUARD_UNIT'\n", knockdDropIn)
+		s.WriteString("# Managed by Lattice SSH Guard: knockd exits when its interface is not up yet.\n")
+		s.WriteString("[Service]\nRestart=on-failure\nRestartSec=5s\n")
+		s.WriteString("LATTICE_SSHGUARD_UNIT\n")
+	}
 	return s.String()
 }
 

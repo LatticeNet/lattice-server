@@ -1084,6 +1084,47 @@ func TestPlanWithoutKnockHasNoKnockInstructions(t *testing.T) {
 // under the old name still have it enabled, so both the installer and the
 // revert path have to account for it or a re-armed node carries two units that
 // load the same ruleset and disagree about what they are for.
+// Debian's nftables.conf starts with "flush ruleset". Restarting that service
+// removed the gate on a node in 2026-10 while its unit still read active.
+func TestAFirewallRestartDoesNotRemoveAConfirmedGate(t *testing.T) {
+	p := hkProfile()
+	plan, _ := RenderArmPlan(p, "")
+	arm, err := ApplyScriptFromPlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmPlan, _ := RenderConfirmPlan(p.NodeID, "")
+	confirm, err := ApplyScriptFromPlan(confirmPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, rest, ok := strings.Cut(confirm, "cat > "+nftablesDropIn+" <<'LATTICE_SSHGUARD_UNIT'\n")
+	if !ok {
+		t.Fatal("confirm must write the nftables drop-in, with its heredoc at column 0")
+	}
+	body, _, _ := strings.Cut(rest, "\nLATTICE_SSHGUARD_UNIT\n")
+	for _, when := range []string{"ExecStartPost", "ExecReload", "ExecStopPost"} {
+		if !strings.Contains(body, "\n"+when+"=-"+BinNFT+" -f "+KnockNFTPath) {
+			t.Errorf("%s must load the gate again, and must not be able to fail nftables:\n%s", when, body)
+		}
+	}
+	if strings.LastIndex(confirm, "daemon-reload") < strings.Index(confirm, knockdDropIn) {
+		t.Error("systemd must be reloaded after the drop-ins are written")
+	}
+
+	// Persistence belongs to confirm, and a revert must leave nothing behind
+	// that would load the gate again.
+	if strings.Contains(arm, "cat > "+nftablesDropIn) {
+		t.Error("arm must not install the drop-in")
+	}
+	for _, dropIn := range []string{nftablesDropIn, knockdDropIn} {
+		if !strings.Contains(arm, "rm -f "+dropIn+"\n") {
+			t.Errorf("the revert must remove %s", dropIn)
+		}
+	}
+}
+
 func TestBootUnitIsNamedForWhatItDoesAndClearsTheOldName(t *testing.T) {
 	if strings.Contains(FirewallUnit, "revert") {
 		t.Fatalf("the unit that restores the gate must not be named %q", FirewallUnit)

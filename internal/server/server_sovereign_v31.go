@@ -445,6 +445,13 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 		writeError(w, http.StatusBadRequest, errors.New("service_unit_name is required"))
 		return
 	}
+	// Adopting twice, after a retry or in two windows, is one record.
+	for _, wl := range s.store.WorkloadUnits() {
+		if wl.Origin == model.WorkloadOriginAdopted && wl.ServiceUnitName == unit && s.store.ResolveNodeID(wl.Placement.NodeID) == nodeID {
+			writeJSON(w, http.StatusOK, wl)
+			return
+		}
+	}
 	slug := strings.ToLower(strings.TrimSpace(req.Slug))
 	if slug == "" {
 		base := strings.TrimSuffix(strings.ToLower(unit), ".service")

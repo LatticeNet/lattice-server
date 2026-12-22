@@ -465,6 +465,11 @@ func TestServicesAdoptByLocalName(t *testing.T) {
 	var adopted model.WorkloadUnit
 	body := mustJSON(t, map[string]string{"node_id": "node-a", "service_unit_name": before.LocalName, "kind": model.WorkloadKindDockerCompose})
 	decodeOK(t, doJSON(t, f.handler, http.MethodPost, "/api/cloud/adopt", string(body), f.cookies, f.csrf), "adopt", &adopted)
+	var again model.WorkloadUnit
+	decodeOK(t, doJSON(t, f.handler, http.MethodPost, "/api/cloud/adopt", string(body), f.cookies, f.csrf), "adopt again", &again)
+	if again.ID != adopted.ID || len(f.store.WorkloadUnits()) != 1 {
+		t.Errorf("adopting twice: %s and %s, %d records", adopted.ID, again.ID, len(f.store.WorkloadUnits()))
+	}
 	for _, svc := range f.list("").Services {
 		wantOwnership, wantID := services.OwnershipObserved, ""
 		if svc.Name == "shop-web-1" {

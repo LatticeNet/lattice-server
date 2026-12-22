@@ -106,9 +106,12 @@ func TestNewCollectorRetiresTheOneItReplaced(t *testing.T) {
 	if ack := ingest(t, st, oldBatch); ack.Skipped {
 		t.Fatal("the retired source kept its hash")
 	}
+	if ids := snapshotIDs(t, st, "node-a"); len(ids) != 1 || !ids[oldService] {
+		t.Fatalf("after the rollback both generations are listed: %v", ids)
+	}
 	// Upgraded again with nothing changed since.
-	if ack := ingest(t, st, units); !ack.Skipped {
-		t.Fatalf("ack = %+v", ack)
+	if ack := ingest(t, st, units); ack.Skipped {
+		t.Fatal("the retired source kept its hash")
 	}
 	if ids := snapshotIDs(t, st, "node-a"); len(ids) != 1 || !ids[newService] {
 		t.Fatalf("after the second upgrade: %v", ids)

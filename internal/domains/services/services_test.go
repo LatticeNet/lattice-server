@@ -141,7 +141,7 @@ func TestTextFindsPortsInsideRanges(t *testing.T) {
 
 func TestBind(t *testing.T) {
 	unit := func(id, unit, exe string) Service {
-		return Service{ID: id, NodeID: "n1", Name: unit, Unit: unit, Exe: exe, Supervisor: "systemd"}
+		return Service{ID: id, NodeID: "n1", Name: unit, LocalName: unit, Unit: unit, Exe: exe, Supervisor: "systemd"}
 	}
 	workload := func(id, node, name string) model.WorkloadUnit {
 		return model.WorkloadUnit{ID: id, ServiceUnitName: name, Placement: model.PlacementSpec{NodeID: node}}
@@ -154,6 +154,10 @@ func TestBind(t *testing.T) {
 		unit("realm-1", "realm-1.service", "realm"),
 		unit("realm-2", "realm-2.service", "realm"),
 		{ID: "web", NodeID: "n1", Name: "shop-web-1", LocalName: "shop/web", Supervisor: "compose"},
+		unit("cache-unit", "cache.service", "cached"),
+		{ID: "cache", NodeID: "n1", Name: "cache", LocalName: localName("cache", nil), Supervisor: "container"},
+		{ID: "sync-0", NodeID: "n1", Name: "sync.service", Unit: "sync.service", LocalName: localName("sync.service", map[string]string{"unit": "sync.service", "uid": "0"})},
+		{ID: "sync-1000", NodeID: "n1", Name: "sync.service", Unit: "sync.service", LocalName: localName("sync.service", map[string]string{"unit": "sync.service", "uid": "1000"})},
 		{ID: "other-node", NodeID: "n2", Name: "xray.service", Unit: "xray.service", Exe: "xray"},
 	}
 	bind(all, []model.WorkloadUnit{
@@ -162,6 +166,8 @@ func TestBind(t *testing.T) {
 		workload("w-dns", "n1", "dnsproxy-server.service"),
 		workload("w-realm", "n1", "realm"), // two candidates: no guess
 		workload("w-web", "n1", "shop/web"),
+		workload("w-cache", "n1", "cache"), // the container, not cache.service
+		workload("w-sync", "n1", "1000/sync.service"),
 		workload("w-xray", "n1", "xray"), // runs on another node only
 		workload("w-empty", "n1", ""),
 	}, func(id string) string {
@@ -170,7 +176,7 @@ func TestBind(t *testing.T) {
 		}
 		return id
 	})
-	want := map[string]string{"nginx": "w-nginx", "bark": "w-bark", "dns": "w-dns", "web": "w-web"}
+	want := map[string]string{"nginx": "w-nginx", "bark": "w-bark", "dns": "w-dns", "web": "w-web", "cache": "w-cache", "sync-1000": "w-sync"}
 	for _, s := range all {
 		if s.WorkloadID != want[s.ID] || (s.WorkloadID != "") != (s.Ownership == OwnershipDeclared) {
 			t.Errorf("%s: workload=%q ownership=%q, want workload %q", s.ID, s.WorkloadID, s.Ownership, want[s.ID])

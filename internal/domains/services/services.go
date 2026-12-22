@@ -317,6 +317,10 @@ func healthOf(active, sub string) string {
 }
 
 func localName(name string, labels map[string]string) string {
+	// Two users can run units or programs of one name.
+	if uid := labels["uid"]; uid != "" {
+		return uid + "/" + name
+	}
 	if unit := labels["unit"]; unit != "" {
 		return unit
 	}
@@ -326,9 +330,10 @@ func localName(name string, labels map[string]string) string {
 	return name
 }
 
-// bind marks the services that a WorkloadUnit declares. Records hold unit names
-// with and without ".service", and process names the kernel cut at 15
-// characters. The first rule that matches anything on the node decides, and
+// bind marks the services that a WorkloadUnit declares. A record made from the
+// roster holds the LocalName, which is unique on its node. Older records hold
+// unit names with and without ".service", and process names the kernel cut at
+// 15 characters. The first rule that matches anything on the node decides, and
 // only when it matches one service.
 func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(string) string) {
 	byNode := map[string][]*Service{}
@@ -336,11 +341,9 @@ func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(stri
 		byNode[all[i].NodeID] = append(byNode[all[i].NodeID], &all[i])
 	}
 	rules := []func(s *Service, name string) bool{
+		func(s *Service, name string) bool { return s.LocalName == name },
 		func(s *Service, name string) bool {
-			return s.Unit != "" && strings.EqualFold(strings.TrimSuffix(s.Unit, ".service"), name)
-		},
-		func(s *Service, name string) bool {
-			return s.Unit == "" && strings.EqualFold(s.LocalName, name)
+			return s.Unit != "" && strings.EqualFold(strings.TrimSuffix(s.Unit, ".service"), strings.TrimSuffix(name, ".service"))
 		},
 		func(s *Service, name string) bool {
 			return strings.EqualFold(s.Exe, name) || (len(s.Exe) > 15 && strings.EqualFold(s.Exe[:15], name))
@@ -351,7 +354,7 @@ func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(stri
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
 	})
 	for _, w := range workloads {
-		name := strings.TrimSuffix(strings.TrimSpace(w.ServiceUnitName), ".service")
+		name := strings.TrimSpace(w.ServiceUnitName)
 		if name == "" {
 			continue
 		}

@@ -122,12 +122,13 @@ var AllowedFactKeys = map[string]bool{
 	"sensor.reading":        true,
 }
 
-// replacedCollectors maps a collector to the older one whose job it took over
-// (design 35). A source's rows leave only when that source reports again, and
-// an upgraded agent never sends the old one.
+// replacedCollectors pairs the collectors of agent v0.3.13 with the older ones
+// that did their job (design 35). A source's rows leave only when that source
+// reports again, and an agent sends one of a pair: the new one after an
+// upgrade, the old one after a rollback.
 var replacedCollectors = map[string]string{
-	"units":      "services",
-	"containers": "docker",
+	"units": "services", "services": "units",
+	"containers": "docker", "docker": "containers",
 }
 
 var (
@@ -560,9 +561,9 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 
 	// Before the unchanged-hash shortcut: an agent that was rolled back and
 	// upgraded again may resend the snapshot the server already holds.
-	if old, ok := replacedCollectors[batch.Collector]; ok {
-		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, old)); err != nil {
-			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", old, err)
+	if other, ok := replacedCollectors[batch.Collector]; ok {
+		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, other)); err != nil {
+			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", other, err)
 		}
 	}
 

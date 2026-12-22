@@ -307,7 +307,9 @@ func healthOf(active, sub string) string {
 		return HealthFailed
 	case active == "activating" && (strings.HasPrefix(sub, "auto-restart") || sub == "restarting"):
 		return HealthFlapping // systemd 254 and later also say "auto-restart-queued"
-	case active == "active":
+	// A one-shot job is "activating" for as long as it works. A start that
+	// hangs ends as "failed" when systemd's timeout runs out.
+	case active == "active", active == "reloading", active == "activating":
 		return HealthRunning
 	default:
 		return HealthStopped

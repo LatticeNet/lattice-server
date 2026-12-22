@@ -319,6 +319,11 @@ func TestServicesBeyondTheGraphQueryCap(t *testing.T) {
 	if last := r.Services[1199]; last.NodeID != "node-c" || last.Name != "job-399.service" || len(last.Ports) != 1 {
 		t.Fatalf("last = %+v", last)
 	}
+	var discovered []DiscoveredWorkloadCandidate
+	f.get("/api/cloud/discover", &discovered)
+	if len(discovered) != 1200 {
+		t.Fatalf("discover = %d", len(discovered))
+	}
 }
 
 func TestServicesNodeRestrictedToken(t *testing.T) {
@@ -345,5 +350,90 @@ func TestServicesNodeRestrictedToken(t *testing.T) {
 	}
 	if res := doBearerJSON(t, f.handler, http.MethodGet, "/api/services?node_id=node-b", "", token); res.StatusCode != http.StatusForbidden {
 		t.Errorf("another node by id = %d", res.StatusCode)
+	}
+}
+
+func TestCloudDiscoverAndAdopt(t *testing.T) {
+	f := newServicesFixture(t, "node-a")
+	f.report("node-a", "units",
+		unit("nginx.service", "nginx", "active", "running"),
+		unit("backup.service", "backup", "failed", "failed"),
+		unit("push.service", "bark-server_linux_amd64", "active", "running"),
+		unit("cron.service", "cron", "active", "running"))
+	f.report("node-a", "containers", composeService("shop", "web", "example/web", "active", "running"))
+	if _, err := f.store.UpsertWorkloadUnit(model.WorkloadUnit{ID: "wl_bark", Name: "bark", ServiceUnitName: "bark-server_lin", Placement: model.PlacementSpec{NodeID: "node-a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	discover := func() map[string]DiscoveredWorkloadCandidate {
+		var list []DiscoveredWorkloadCandidate
+		f.get("/api/cloud/discover", &list)
+		if last := list[len(list)-1]; !last.AlreadyAdopted {
+			t.Fatalf("adopted services do not come last: %+v", list)
+		}
+		out := map[string]DiscoveredWorkloadCandidate{}
+		for _, c := range list {
+			out[c.ServiceName] = c
+		}
+		return out
+	}
+	got := discover()
+	want := map[string]DiscoveredWorkloadCandidate{
+		"nginx.service":  {SuggestedKind: "native_pages", State: "running", EntityID: "service:node-a/systemd/nginx.service"},
+		"backup.service": {SuggestedKind: "systemd", State: "failed", EntityID: "service:node-a/systemd/backup.service"},
+		"push.service":   {SuggestedKind: "systemd", State: "running", EntityID: "service:node-a/systemd/push.service", AlreadyAdopted: true, AdoptedID: "wl_bark"},
+		"shop/web":       {SuggestedKind: "docker_compose", State: "running", EntityID: "service:node-a/compose/shop/web"},
+	}
+	for name, w := range want {
+		w.ServiceName, w.NodeID, w.NodeName = name, "node-a", "name-node-a"
+		if got[name] != w {
+			t.Errorf("%s = %+v, want %+v", name, got[name], w)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("discover = %+v", got)
+	}
+
+	// The console sends service_name and suggested_kind back to adopt.
+	for _, name := range []string{"nginx.service", "shop/web"} {
+		var adopted model.WorkloadUnit
+		body := mustJSON(t, map[string]string{"node_id": "node-a", "service_unit_name": name, "kind": got[name].SuggestedKind})
+		decodeOK(t, doJSON(t, f.handler, http.MethodPost, "/api/cloud/adopt", string(body), f.cookies, f.csrf), "adopt "+name, &adopted)
+		if !adopted.LastAppliedAt.IsZero() {
+			t.Errorf("adopting %s claims it was applied at %s", name, adopted.LastAppliedAt)
+		}
+		if c := discover()[name]; c.AdoptedID != adopted.ID {
+			t.Errorf("after adopting: %+v", c)
+		}
+	}
+}
+
+func TestDNSDiscover(t *testing.T) {
+	f := newServicesFixture(t, "node-a", "node-b", "node-c", "node-d")
+	f.report("node-a", "units",
+		unit("dnsproxy-server.service", "dnsproxy", "active", "running", "tcp/0.0.0.0:853-854", "tcp/[::]:853", "udp/*:53"),
+		unit("nginx.service", "nginx", "active", "running", "tcp/*:443"))
+	f.report("node-b", "units", unit("unbound.service", "unbound", "active", "running"))
+	f.report("node-c", "units", unit("coredns.service", "coredns", "inactive", "dead"))
+	f.report("node-d", "units", unit("systemd-resolved.service", "systemd-resolved", "active", "running", "udp/127.0.0.53%lo:53"))
+	if err := f.store.UpsertDNSDeployment(model.DNSDeployment{ID: "dns-b", Name: "b", NodeID: "node-b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out struct {
+		Candidates []DiscoveredDNSCandidate `json:"candidates"`
+	}
+	f.get("/api/dns/discover", &out)
+	if len(out.Candidates) != 2 {
+		t.Fatalf("candidates = %+v", out.Candidates)
+	}
+	a, b := out.Candidates[0], out.Candidates[1]
+	if a.NodeID != "node-a" || a.EngineProcess != "dnsproxy" || a.AlreadyRegistered ||
+		!slices.Equal(a.DetectedListeners, []model.DNSListener{{Protocol: "udp", Port: 53}, {Protocol: "tcp", Port: 853}, {Protocol: "tcp", Port: 854}}) {
+		t.Errorf("node-a = %+v", a)
+	}
+	// No listener was observed, so none is reported, as [] and not null.
+	if b.NodeID != "node-b" || b.EngineProcess != "unbound" || b.DeploymentID != "dns-b" || !b.AlreadyRegistered || b.DetectedListeners == nil || len(b.DetectedListeners) != 0 {
+		t.Errorf("node-b = %+v", b)
 	}
 }

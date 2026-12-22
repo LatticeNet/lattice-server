@@ -1,8 +1,6 @@
 package server
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -349,34 +347,6 @@ func classifyCPUTier(f model.HostFacts) string {
 	}
 }
 
-// DiscoveredWorkloadCandidate represents a passive systemd/container/listener
-// service already observed in graph.db on a node that can be adopted into
-// Cloud Services with zero traffic interruption.
-type DiscoveredWorkloadCandidate struct {
-	EntityID       string `json:"entity_id"`
-	NodeID         string `json:"node_id"`
-	NodeName       string `json:"node_name"`
-	ServiceName    string `json:"service_name"`
-	SuggestedKind  string `json:"suggested_kind"`
-	State          string `json:"state,omitempty"`
-	ListenPort     int    `json:"listen_port,omitempty"`
-	AlreadyAdopted bool   `json:"already_adopted"`
-	AdoptedID      string `json:"adopted_id,omitempty"`
-}
-
-// DiscoveredDNSCandidate represents an out-of-band DNS resolver process
-// (dnsproxy, unbound, coredns, AdGuardHome) detected on a fleet node that is
-// not yet tracked in /api/dns/deployments.
-type DiscoveredDNSCandidate struct {
-	NodeID            string              `json:"node_id"`
-	NodeName          string              `json:"node_name"`
-	PublicIP          string              `json:"public_ip,omitempty"`
-	EngineProcess     string              `json:"engine_process"`
-	DetectedListeners []model.DNSListener `json:"detected_listeners"`
-	AlreadyRegistered bool                `json:"already_registered"`
-	DeploymentID      string              `json:"deployment_id,omitempty"`
-}
-
 func (s *Server) handleNodeAssessment(w http.ResponseWriter, r *http.Request, p principal) {
 	switch r.Method {
 	case http.MethodGet:
@@ -438,97 +408,6 @@ func (s *Server) handleNodeAssessment(w http.ResponseWriter, r *http.Request, p 
 	default:
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 	}
-}
-
-var systemInfraServiceSkip = map[string]bool{
-	"sshd": true, "ssh": true, "systemd-resolved": true, "systemd-timesyncd": true,
-	"systemd-networkd": true, "systemd-udevd": true, "systemd-journald": true,
-	"systemd-logind": true, "dbus": true, "cron": true, "crond": true,
-	"rsyslog": true, "chrony": true, "chronyd": true, "agetty": true,
-	"lattice-agent": true, "multipathd": true, "polkit": true, "unattended-upgrades": true,
-	"rpcbind": true, "irqbalance": true, "acpid": true, "atd": true,
-}
-
-func (s *Server) discoverGraphWorkloadCandidates(ctx context.Context) []DiscoveredWorkloadCandidate {
-	if s.graphStore == nil {
-		return []DiscoveredWorkloadCandidate{}
-	}
-	s.projectNodesToGraph()
-	entities, err := s.graphStore.QueryEntities(ctx, "service", "", "", 500)
-	if err != nil {
-		return []DiscoveredWorkloadCandidate{}
-	}
-	existingWorkloads := s.store.WorkloadUnits()
-	byNodeAndSvc := map[string]string{}
-	for _, wl := range existingWorkloads {
-		key := wl.Placement.NodeID + "\x00" + strings.ToLower(strings.TrimSuffix(wl.ServiceUnitName, ".service"))
-		byNodeAndSvc[key] = wl.ID
-		byNodeAndSvc[wl.Placement.NodeID+"\x00"+strings.ToLower(wl.Slug)] = wl.ID
-	}
-
-	out := make([]DiscoveredWorkloadCandidate, 0, len(entities))
-	for _, ent := range entities {
-		// Entity ID shape: "service:<nodeID>/<serviceName>"
-		rest := strings.TrimPrefix(ent.ID, "service:")
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 || slash >= len(rest)-1 {
-			continue
-		}
-		rawNodeID := rest[:slash]
-		svcName := rest[slash+1:]
-		baseSvc := strings.TrimSuffix(strings.ToLower(svcName), ".service")
-		if systemInfraServiceSkip[baseSvc] {
-			continue
-		}
-		nodeID := s.store.ResolveNodeID(rawNodeID)
-		node, ok := s.store.Node(nodeID)
-		if !ok {
-			continue
-		}
-		kind := model.WorkloadKindSystemd
-		if strings.Contains(baseSvc, "nginx") || strings.Contains(baseSvc, "caddy") {
-			kind = model.WorkloadKindNativePages
-		} else if strings.Contains(baseSvc, "docker") || strings.Contains(baseSvc, "container") {
-			kind = model.WorkloadKindDockerCompose
-		}
-		adoptedID := byNodeAndSvc[nodeID+"\x00"+baseSvc]
-		out = append(out, DiscoveredWorkloadCandidate{
-			EntityID:       ent.ID,
-			NodeID:         nodeID,
-			NodeName:       node.EffectiveDisplayName(),
-			ServiceName:    svcName,
-			SuggestedKind:  kind,
-			State:          "running",
-			AlreadyAdopted: adoptedID != "",
-			AdoptedID:      adoptedID,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].AlreadyAdopted != out[j].AlreadyAdopted {
-			return !out[i].AlreadyAdopted
-		}
-		if out[i].NodeName != out[j].NodeName {
-			return out[i].NodeName < out[j].NodeName
-		}
-		return out[i].ServiceName < out[j].ServiceName
-	})
-	return out
-}
-
-func (s *Server) handleCloudDiscover(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	if !rbac.Allows(p.Principal, "workload:read", "") && !rbac.Allows(p.Principal, "node:read", "") {
-		writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
-		return
-	}
-	if principalHasNodeRestriction(p) {
-		writeJSON(w, http.StatusOK, []DiscoveredWorkloadCandidate{})
-		return
-	}
-	writeJSON(w, http.StatusOK, s.discoverGraphWorkloadCandidates(r.Context()))
 }
 
 func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p principal) {
@@ -601,8 +480,7 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 			NodeID:        nodeID,
 			AllowNATNodes: true,
 		},
-		Enabled:       true,
-		LastAppliedAt: s.now().UTC(),
+		Enabled: true,
 	}
 	if err := validateWorkloadSpecBridge(wl); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -623,120 +501,6 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 		Metadata: map[string]string{"workload_id": saved.ID, "service": unit},
 	})
 	writeJSON(w, http.StatusOK, saved)
-}
-
-func (s *Server) handleDNSDiscover(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	if s.graphStore == nil || principalHasNodeRestriction(p) {
-		writeJSON(w, http.StatusOK, map[string]any{"candidates": []DiscoveredDNSCandidate{}})
-		return
-	}
-	s.projectNodesToGraph()
-	ctx := r.Context()
-	svcs, _ := s.graphStore.QueryEntities(ctx, "service", "", "", 500)
-	listeners, _ := s.graphStore.QueryEntities(ctx, "listener", "", "", 2000)
-
-	dnsNodes := map[string]string{} // nodeID -> process name
-	for _, ent := range svcs {
-		rest := strings.TrimPrefix(ent.ID, "service:")
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 {
-			continue
-		}
-		nid := s.store.ResolveNodeID(rest[:slash])
-		proc := strings.ToLower(rest[slash+1:])
-		if strings.Contains(proc, "dnsproxy") || strings.Contains(proc, "coredns") || strings.Contains(proc, "unbound") || strings.Contains(proc, "adguard") {
-			dnsNodes[nid] = rest[slash+1:]
-		}
-	}
-
-	// Collect DNS-related listeners per node from graph facts.
-	portsByNode := map[string][]model.DNSListener{}
-	for _, lent := range listeners {
-		rest := strings.TrimPrefix(lent.ID, "listener:")
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 {
-			continue
-		}
-		nid := s.store.ResolveNodeID(rest[:slash])
-		if _, ok := dnsNodes[nid]; !ok {
-			continue
-		}
-		facts, err := s.graphStore.QueryFacts(ctx, lent.ID, "", 32)
-		if err != nil {
-			continue
-		}
-		var proto, proc string
-		var port int
-		for _, f := range facts {
-			switch f.Key {
-			case "proto":
-				_ = json.Unmarshal(f.Value, &proto)
-			case "port":
-				_ = json.Unmarshal(f.Value, &port)
-			case "process":
-				_ = json.Unmarshal(f.Value, &proc)
-			}
-		}
-		lp := strings.ToLower(proc)
-		if port > 0 && (strings.Contains(lp, "dnsproxy") || strings.Contains(lp, "coredns") || strings.Contains(lp, "unbound") || port == 53 || port == 853 || port == 2053 || port == 2096 || port == 8443 || port == 10053) {
-			if proto == "tcp" || proto == "udp" {
-				portsByNode[nid] = append(portsByNode[nid], model.DNSListener{Protocol: proto, Port: port})
-			}
-		}
-	}
-
-	existingByNode := map[string]string{}
-	for _, dep := range s.store.DNSDeployments() {
-		existingByNode[s.store.ResolveNodeID(dep.NodeID)] = dep.ID
-	}
-
-	var candidates []DiscoveredDNSCandidate
-	for nid, proc := range dnsNodes {
-		node, ok := s.store.Node(nid)
-		if !ok || !rbac.Allows(p.Principal, "dns:admin", nid) {
-			continue
-		}
-		depID := existingByNode[nid]
-		ls := dedupeDNSListeners(portsByNode[nid])
-		if len(ls) == 0 {
-			ls = []model.DNSListener{{Protocol: "udp", Port: 53}, {Protocol: "tcp", Port: 53}}
-		}
-		candidates = append(candidates, DiscoveredDNSCandidate{
-			NodeID:            nid,
-			NodeName:          node.EffectiveDisplayName(),
-			PublicIP:          node.PublicIP,
-			EngineProcess:     proc,
-			DetectedListeners: ls,
-			AlreadyRegistered: depID != "",
-			DeploymentID:      depID,
-		})
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].NodeName < candidates[j].NodeName })
-	writeJSON(w, http.StatusOK, map[string]any{"candidates": candidates})
-}
-
-func dedupeDNSListeners(in []model.DNSListener) []model.DNSListener {
-	seen := map[string]bool{}
-	var out []model.DNSListener
-	for _, l := range in {
-		key := fmt.Sprintf("%s/%d", l.Protocol, l.Port)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, l)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Port != out[j].Port {
-			return out[i].Port < out[j].Port
-		}
-		return out[i].Protocol < out[j].Protocol
-	})
-	return out
 }
 
 type NetworkTopologyEdge struct {

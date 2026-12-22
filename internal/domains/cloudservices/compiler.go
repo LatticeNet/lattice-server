@@ -58,8 +58,13 @@ func ValidateWorkloadSpec(w model.WorkloadUnit) error {
 	svcUnit := strings.TrimSpace(w.ServiceUnitName)
 	switch kind {
 	case "", model.WorkloadKindDockerCompose:
-		if img == "" || hasControlOrSpace(img) || len(img) > 255 {
+		// An adopted container is a record of something that already runs.
+		adopted := w.Origin == model.WorkloadOriginAdopted && svcUnit != ""
+		if (img == "" && !adopted) || hasControlOrSpace(img) || len(img) > 255 {
 			return fmt.Errorf("invalid container image %q", w.Image)
+		}
+		if hasControlOrSpace(svcUnit) || len(svcUnit) > 128 {
+			return fmt.Errorf("invalid service_unit_name %q", w.ServiceUnitName)
 		}
 	case model.WorkloadKindSystemd, model.WorkloadKindNativeWorker, model.WorkloadKindNativePages, model.WorkloadKindStaticSite, model.WorkloadKindCronJob, model.WorkloadKindCustomDriver:
 		if img != "" && (hasControlOrSpace(img) || len(img) > 255) {

@@ -106,6 +106,7 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 		},
 		ProjectOnce: s.projectNodesToGraph,
 	})
+	mux.HandleFunc("/api/services", s.withAuth("node:read", s.handleServices))
 }
 
 // projectNodesToGraph derives rebuildable node, workload, database, and route

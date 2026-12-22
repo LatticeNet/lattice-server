@@ -78,7 +78,9 @@ var AllowedFactKeys = map[string]bool{
 	"kernel.sysctl":         true,
 	"socket.skmem":          true,
 	"nft.summary":           true,
+	"service.spec":          true,
 	"service.state":         true,
+	"service.listen":        true,
 	"service.presence":      true,
 	"tls.cert":              true,
 	"tls.not_after":         true,
@@ -118,6 +120,15 @@ var AllowedFactKeys = map[string]bool{
 	"edge.radio":            true,
 	"bridge.state":          true,
 	"sensor.reading":        true,
+}
+
+// replacedCollectors pairs the collectors of agent v0.3.13 with the older ones
+// that did their job (design 35). A source's rows leave only when that source
+// reports again, and an agent sends one of a pair: the new one after an
+// upgrade, the old one after a rollback.
+var replacedCollectors = map[string]string{
+	"units": "services", "services": "units",
+	"containers": "docker", "docker": "containers",
 }
 
 var (
@@ -540,6 +551,22 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
 
+	if batch.HashOnly && batch.Hash != storedHash {
+		return model.FactBatchAck{
+			OK:         true,
+			NeedsFull:  true,
+			StoredHash: storedHash,
+		}, nil
+	}
+
+	// Before the unchanged-hash shortcut: an agent that was rolled back and
+	// upgraded again may resend the snapshot the server already holds.
+	if other, ok := replacedCollectors[batch.Collector]; ok {
+		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, other)); err != nil {
+			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", other, err)
+		}
+	}
+
 	if storedHash != "" && storedHash == batch.Hash {
 		// Unchanged snapshot: refresh timestamps only, avoid full row churn.
 		obsUnix := observed.Unix()
@@ -562,14 +589,6 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{
 			OK:         true,
 			Skipped:    true,
-			StoredHash: storedHash,
-		}, nil
-	}
-
-	if batch.HashOnly {
-		return model.FactBatchAck{
-			OK:         true,
-			NeedsFull:  true,
 			StoredHash: storedHash,
 		}, nil
 	}
@@ -673,6 +692,23 @@ ON CONFLICT(source) DO UPDATE SET
 		EdgeCount:   len(batch.Edges),
 		FactCount:   len(batch.Facts),
 	}, nil
+}
+
+// deleteSource removes everything a source reported, its stored hash included:
+// with the hash left behind, the same source could come back and be told that
+// nothing changed while its rows are gone.
+func deleteSource(ctx context.Context, tx *sql.Tx, source string) error {
+	for _, stmt := range []string{
+		`DELETE FROM entity WHERE source = ?`,
+		`DELETE FROM edge WHERE source = ?`,
+		`DELETE FROM fact_current WHERE source = ?`,
+		`DELETE FROM collector_state WHERE source = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, source); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpsertDeclaredFact writes an operator- or plan-declared desired fact (never
@@ -846,30 +882,38 @@ LIMIT ?`
 
 	var out []EntityRecord
 	for rows.Next() {
-		var (
-			rec        EntityRecord
-			labelsJSON string
-			declared   string
-			obsUnix    int64
-			expUnix    int64
-		)
-		if err := rows.Scan(&rec.ID, &rec.Source, &rec.Kind, &rec.Name, &rec.Scope, &labelsJSON, &declared, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		rec, err := scanEntity(rows)
+		if err != nil {
 			return nil, err
-		}
-		if labelsJSON != "" && labelsJSON != "{}" {
-			_ = json.Unmarshal([]byte(labelsJSON), &rec.Labels)
-		}
-		if declared != "" {
-			rec.Declared = json.RawMessage(declared)
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanEntity(rows *sql.Rows) (EntityRecord, error) {
+	var (
+		rec        EntityRecord
+		labelsJSON string
+		declared   string
+		obsUnix    int64
+		expUnix    int64
+	)
+	if err := rows.Scan(&rec.ID, &rec.Source, &rec.Kind, &rec.Name, &rec.Scope, &labelsJSON, &declared, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		return EntityRecord{}, err
+	}
+	if labelsJSON != "" && labelsJSON != "{}" {
+		_ = json.Unmarshal([]byte(labelsJSON), &rec.Labels)
+	}
+	if declared != "" {
+		rec.Declared = json.RawMessage(declared)
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	return rec, nil
 }
 
 // QueryEdges filters edges by optional from, to, and rel.
@@ -894,26 +938,34 @@ LIMIT ?`
 
 	var out []EdgeRecord
 	for rows.Next() {
-		var (
-			rec       EdgeRecord
-			attrsJSON string
-			obsUnix   int64
-			expUnix   int64
-		)
-		if err := rows.Scan(&rec.From, &rec.Rel, &rec.To, &rec.Seq, &rec.Source, &attrsJSON, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		rec, err := scanEdge(rows)
+		if err != nil {
 			return nil, err
-		}
-		if attrsJSON != "" && attrsJSON != "{}" {
-			_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanEdge(rows *sql.Rows) (EdgeRecord, error) {
+	var (
+		rec       EdgeRecord
+		attrsJSON string
+		obsUnix   int64
+		expUnix   int64
+	)
+	if err := rows.Scan(&rec.From, &rec.Rel, &rec.To, &rec.Seq, &rec.Source, &attrsJSON, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		return EdgeRecord{}, err
+	}
+	if attrsJSON != "" && attrsJSON != "{}" {
+		_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	return rec, nil
 }
 
 // QueryFacts returns current facts for an optional entity and/or key. Any fact
@@ -940,29 +992,37 @@ LIMIT ?`
 
 	var out []FactRecord
 	for rows.Next() {
-		var (
-			rec     FactRecord
-			valJSON string
-			obsUnix int64
-			expUnix int64
-		)
-		if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+		rec, err := scanFact(rows, nowUnix)
+		if err != nil {
 			return nil, err
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
-		}
-		if expUnix > 0 && nowUnix > expUnix {
-			rec.Status = StatusUnknown
-		} else {
-			rec.Status = StatusFresh
-			rec.Value = json.RawMessage(valJSON)
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
+	var (
+		rec     FactRecord
+		valJSON string
+		obsUnix int64
+		expUnix int64
+	)
+	if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+		return FactRecord{}, err
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	if expUnix > 0 && nowUnix > expUnix {
+		rec.Status = StatusUnknown
+	} else {
+		rec.Status = StatusFresh
+		rec.Value = json.RawMessage(valJSON)
+	}
+	return rec, nil
 }
 
 // QueryDrift computes drift by comparing declared facts against observed facts

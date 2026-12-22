@@ -12,9 +12,10 @@ import (
 //go:embed catalogue.json
 var catalogueJSON []byte
 
-// catalogueEntry says what a service is. Entries are tried in file order and
-// the first match wins. An entry matches when any of its unit, exe or image
-// globs does; Supervisor, when set, has to match as well. Globs are lower case.
+// catalogueEntry says what a service is. Entries are tried in file order, all
+// of them by unit before any by exe or image, because one program can run under
+// several units that do different jobs. Supervisor, when set, has to match as
+// well. Globs are lower case.
 type catalogueEntry struct {
 	Kind       string   `json:"kind"`
 	Title      string   `json:"title"`
@@ -51,12 +52,14 @@ func mustParseCatalogue(raw []byte) []catalogueEntry {
 
 func lookup(supervisor, unit, exe, image string) (catalogueEntry, bool) {
 	unit, exe, image = strings.ToLower(unit), strings.ToLower(exe), imageRepository(image)
-	for _, e := range catalogue {
-		if e.Supervisor != "" && e.Supervisor != supervisor {
-			continue
-		}
-		if matchAny(e.Unit, unit) || matchAny(e.Exe, exe) || matchAny(e.Image, image) {
-			return e, true
+	for _, match := range []func(catalogueEntry) bool{
+		func(e catalogueEntry) bool { return matchAny(e.Unit, unit) },
+		func(e catalogueEntry) bool { return matchAny(e.Exe, exe) || matchAny(e.Image, image) },
+	} {
+		for _, e := range catalogue {
+			if (e.Supervisor == "" || e.Supervisor == supervisor) && match(e) {
+				return e, true
+			}
 		}
 	}
 	return catalogueEntry{}, false

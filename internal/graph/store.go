@@ -78,7 +78,9 @@ var AllowedFactKeys = map[string]bool{
 	"kernel.sysctl":         true,
 	"socket.skmem":          true,
 	"nft.summary":           true,
+	"service.spec":          true,
 	"service.state":         true,
+	"service.listen":        true,
 	"service.presence":      true,
 	"tls.cert":              true,
 	"tls.not_after":         true,
@@ -118,6 +120,14 @@ var AllowedFactKeys = map[string]bool{
 	"edge.radio":            true,
 	"bridge.state":          true,
 	"sensor.reading":        true,
+}
+
+// replacedCollectors maps a collector to the older one whose job it took over
+// (design 35). A source's rows leave only when that source reports again, and
+// an upgraded agent never sends the old one.
+var replacedCollectors = map[string]string{
+	"units":      "services",
+	"containers": "docker",
 }
 
 var (
@@ -540,6 +550,22 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
 
+	if batch.HashOnly && batch.Hash != storedHash {
+		return model.FactBatchAck{
+			OK:         true,
+			NeedsFull:  true,
+			StoredHash: storedHash,
+		}, nil
+	}
+
+	// Before the unchanged-hash shortcut: an agent that was rolled back and
+	// upgraded again may resend the snapshot the server already holds.
+	if old, ok := replacedCollectors[batch.Collector]; ok {
+		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, old)); err != nil {
+			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", old, err)
+		}
+	}
+
 	if storedHash != "" && storedHash == batch.Hash {
 		// Unchanged snapshot: refresh timestamps only, avoid full row churn.
 		obsUnix := observed.Unix()
@@ -562,14 +588,6 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{
 			OK:         true,
 			Skipped:    true,
-			StoredHash: storedHash,
-		}, nil
-	}
-
-	if batch.HashOnly {
-		return model.FactBatchAck{
-			OK:         true,
-			NeedsFull:  true,
 			StoredHash: storedHash,
 		}, nil
 	}
@@ -673,6 +691,23 @@ ON CONFLICT(source) DO UPDATE SET
 		EdgeCount:   len(batch.Edges),
 		FactCount:   len(batch.Facts),
 	}, nil
+}
+
+// deleteSource removes everything a source reported, its stored hash included:
+// with the hash left behind, the same source could come back and be told that
+// nothing changed while its rows are gone.
+func deleteSource(ctx context.Context, tx *sql.Tx, source string) error {
+	for _, stmt := range []string{
+		`DELETE FROM entity WHERE source = ?`,
+		`DELETE FROM edge WHERE source = ?`,
+		`DELETE FROM fact_current WHERE source = ?`,
+		`DELETE FROM collector_state WHERE source = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, source); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpsertDeclaredFact writes an operator- or plan-declared desired fact (never

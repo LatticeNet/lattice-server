@@ -1,0 +1,446 @@
+// Package services turns what the agents report about services into the roster
+// of the service ledger (design 35). A service is identified by its
+// supervisor's own name on its node; what it is, how it does and who declared
+// it are derived on every read and never stored.
+package services
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/graph"
+)
+
+const (
+	HealthRunning  = "running"
+	HealthStopped  = "stopped"
+	HealthFailed   = "failed"
+	HealthFlapping = "flapping"
+	HealthUnknown  = "unknown"
+
+	OwnershipObserved = "observed"
+	OwnershipDeclared = "declared"
+
+	CoverageFresh = "fresh"
+	CoverageStale = "stale"
+	CoverageNever = "never"
+
+	SupervisorCompose   = "compose"
+	SupervisorContainer = "container"
+	supervisorProcess   = "process"
+
+	sourceUnits      = "units"
+	sourceContainers = "containers"
+
+	kindService = "service"
+	relRunsOn   = "runs_on"
+
+	factSpec   = "service.spec"
+	factState  = "service.state"
+	factListen = "service.listen"
+)
+
+// Host is what the roster reads from the server.
+type Host interface {
+	Nodes() []model.Node
+	ResolveNodeID(raw string) string
+	WorkloadUnits() []model.WorkloadUnit
+	NodeSnapshot(ctx context.Context, kind string, nodeIDs []string) (graph.NodeSnapshot, error)
+}
+
+// Service is one row of the roster.
+type Service struct {
+	ID             string     `json:"id"`
+	NodeID         string     `json:"node_id"`
+	NodeName       string     `json:"node_name"`
+	Name           string     `json:"name"`
+	Title          string     `json:"title"`
+	Kind           string     `json:"kind"`
+	Category       string     `json:"category"`
+	System         bool       `json:"system"`
+	Supervisor     string     `json:"supervisor"`
+	Unit           string     `json:"unit,omitempty"`
+	Origin         string     `json:"origin,omitempty"`
+	Exe            string     `json:"exe,omitempty"`
+	Image          string     `json:"image,omitempty"`
+	ComposeProject string     `json:"compose_project,omitempty"`
+	ComposeService string     `json:"-"`
+	Health         string     `json:"health"`
+	Active         string     `json:"active,omitempty"`
+	Sub            string     `json:"sub,omitempty"`
+	Result         string     `json:"result,omitempty"`
+	Restarts       int        `json:"restarts,omitempty"`
+	Since          string     `json:"since,omitempty"`
+	Count          int        `json:"count,omitempty"`
+	ExitCode       int        `json:"exit_code,omitempty"`
+	Enabled        string     `json:"enabled,omitempty"`
+	Ports          []string   `json:"ports"`
+	UDPHigh        []string   `json:"udp_high,omitempty"`
+	Truncated      bool       `json:"truncated,omitempty"`
+	Exposure       string     `json:"exposure"`
+	Ownership      string     `json:"ownership"`
+	WorkloadID     string     `json:"workload_id,omitempty"`
+	ObservedAt     time.Time  `json:"observed_at"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	Links          []Link     `json:"links"`
+}
+
+type Link struct {
+	Rel string `json:"rel"`
+	To  string `json:"to"`
+}
+
+// Coverage says how far one collector of one node can be trusted right now.
+type Coverage struct {
+	NodeID     string     `json:"node_id"`
+	NodeName   string     `json:"node_name"`
+	Source     string     `json:"source"`
+	Status     string     `json:"status"`
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
+	Services   int        `json:"services"`
+}
+
+// Totals counts the visible services. System plumbing is counted in System and
+// nowhere else.
+type Totals struct {
+	Services int `json:"services"`
+	Running  int `json:"running"`
+	Failed   int `json:"failed"`
+	Flapping int `json:"flapping"`
+	Stopped  int `json:"stopped"`
+	Unknown  int `json:"unknown"`
+	Loose    int `json:"loose"` // running outside any unit or container
+	System   int `json:"system"`
+}
+
+type Report struct {
+	Services []Service  `json:"services"`
+	Coverage []Coverage `json:"coverage"`
+	Totals   Totals     `json:"totals"`
+}
+
+// Query narrows Report.Services. NodeID narrows the coverage and totals too.
+type Query struct {
+	NodeID     string
+	Text       string
+	Health     string
+	Category   string
+	Supervisor string
+	System     bool
+}
+
+// List answers GET /api/services for the nodes visible reports true for.
+func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Query) (Report, error) {
+	nodes := visibleNodes(host, func(nodeID string) bool {
+		return (q.NodeID == "" || nodeID == q.NodeID) && visible(nodeID)
+	})
+	all, snap, err := read(ctx, host, nodes)
+	if err != nil {
+		return Report{}, err
+	}
+	report := Report{Services: []Service{}, Coverage: coverageOf(nodes, snap)}
+	for _, svc := range all {
+		report.Totals.add(svc)
+		if q.matches(svc) {
+			report.Services = append(report.Services, svc)
+		}
+	}
+	return report, nil
+}
+
+// Roster returns every service, plumbing included, on the nodes visible reports
+// true for.
+func Roster(ctx context.Context, host Host, visible func(nodeID string) bool) ([]Service, error) {
+	all, _, err := read(ctx, host, visibleNodes(host, visible))
+	return all, err
+}
+
+func visibleNodes(host Host, visible func(nodeID string) bool) []model.Node {
+	return slices.DeleteFunc(host.Nodes(), func(n model.Node) bool { return !visible(n.ID) })
+}
+
+func read(ctx context.Context, host Host, nodes []model.Node) ([]Service, graph.NodeSnapshot, error) {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		ids = append(ids, n.ID)
+	}
+	snap, err := host.NodeSnapshot(ctx, kindService, ids)
+	if err != nil {
+		return nil, snap, fmt.Errorf("read services: %w", err)
+	}
+	all := assemble(nodes, snap)
+	bind(all, host.WorkloadUnits(), host.ResolveNodeID)
+	return all, snap, nil
+}
+
+type specFact struct {
+	Supervisor string `json:"supervisor"`
+	Origin     string `json:"origin"`
+	Enabled    string `json:"enabled"`
+}
+
+type stateFact struct {
+	Active   string `json:"active"`
+	Sub      string `json:"sub"`
+	Result   string `json:"result"`
+	Restarts int    `json:"restarts"`
+	Since    string `json:"since"`
+	Count    int    `json:"count"`
+	ExitCode int    `json:"exit_code"`
+
+	// yagni: the shape of the retired "services" collector, which reported open
+	// sockets only. Delete with the exe_base label below once every agent in
+	// the fleet sends "units".
+	OldState string   `json:"state"`
+	OldPorts []string `json:"ports"`
+}
+
+type listenFact struct {
+	Ports     []string `json:"ports"`
+	UDPHigh   []string `json:"udp_high"`
+	Truncated bool     `json:"truncated"`
+}
+
+func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
+	type factKey struct{ entity, key string }
+	facts := map[factKey]graph.FactRecord{}
+	for _, f := range snap.Facts {
+		if f.Origin == graph.OriginObserved {
+			facts[factKey{f.Entity, f.Key}] = f
+		}
+	}
+	links := map[string][]Link{}
+	for _, e := range snap.Edges {
+		if e.Rel != relRunsOn { // node_id says that already
+			links[e.From] = append(links[e.From], Link{Rel: e.Rel, To: e.To})
+		}
+	}
+	names := map[string]string{}
+	for _, n := range nodes {
+		names[n.ID] = n.EffectiveDisplayName()
+	}
+
+	out := make([]Service, 0, len(snap.Entities))
+	for _, e := range snap.Entities {
+		nodeID, _, _ := strings.Cut(strings.TrimPrefix(e.ID, kindService+":"), "/")
+		svc := Service{
+			ID: e.ID, NodeID: nodeID, NodeName: names[nodeID], Name: e.Name,
+			Supervisor: e.Labels["supervisor"], Unit: e.Labels["unit"], Origin: e.Labels["origin"],
+			Exe: cmp.Or(e.Labels["exe"], e.Labels["exe_base"]), Image: e.Labels["image"],
+			ComposeProject: e.Labels["compose_project"], ComposeService: e.Labels["compose_service"],
+			Health: HealthUnknown, Exposure: ExposureUnknown, Ownership: OwnershipObserved,
+			ObservedAt: e.ObservedAt, ExpiresAt: e.ExpiresAt,
+			Ports: []string{}, Links: []Link{},
+		}
+		svc.Title, svc.Category = svc.Name, categoryOther
+		if entry, ok := lookup(svc.Supervisor, svc.Unit, svc.Exe, svc.Image); ok {
+			svc.Title, svc.Kind, svc.Category, svc.System = entry.Title, entry.Kind, entry.Category, entry.System
+		}
+
+		var spec specFact
+		if fresh(facts[factKey{e.ID, factSpec}], &spec) {
+			svc.Enabled = spec.Enabled
+			svc.Origin = cmp.Or(svc.Origin, spec.Origin)
+		}
+		var listen listenFact
+		knowsPorts := fresh(facts[factKey{e.ID, factListen}], &listen)
+		var state stateFact
+		stateRecord, reported := facts[factKey{e.ID, factState}]
+		if reported {
+			svc.ObservedAt, svc.ExpiresAt = stateRecord.ObservedAt, stateRecord.ExpiresAt
+		}
+		if fresh(stateRecord, &state) {
+			if state.OldState == "listening" {
+				state.Active, listen.Ports = "active", state.OldPorts
+			}
+			svc.Health = healthOf(state.Active, state.Sub)
+			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
+			svc.Restarts, svc.Count, svc.ExitCode = state.Restarts, state.Count, state.ExitCode
+			knowsPorts = true // the same batch would have listed them
+			// Links came in that batch as well, so they are as old as the state.
+			svc.Links = append(svc.Links, links[e.ID]...)
+		}
+		if knowsPorts {
+			svc.Ports = append(svc.Ports, listen.Ports...)
+			svc.UDPHigh, svc.Truncated = listen.UDPHigh, listen.Truncated
+			svc.Exposure = exposureOf(svc.Ports)
+		}
+		out = append(out, svc)
+	}
+	slices.SortFunc(out, func(a, b Service) int {
+		return cmp.Or(cmp.Compare(a.NodeName, b.NodeName), cmp.Compare(a.NodeID, b.NodeID),
+			cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.ID, b.ID))
+	})
+	return out
+}
+
+// fresh decodes a fact that exists and has not expired. The graph clears the
+// value of an expired fact.
+func fresh(f graph.FactRecord, into any) bool {
+	return f.Status == graph.StatusFresh && json.Unmarshal(f.Value, into) == nil
+}
+
+func healthOf(active, sub string) string {
+	switch {
+	case active == "":
+		return HealthUnknown
+	case active == "failed":
+		return HealthFailed
+	case active == "activating" && (strings.HasPrefix(sub, "auto-restart") || sub == "restarting"):
+		return HealthFlapping // systemd 254 and later also say "auto-restart-queued"
+	case active == "active":
+		return HealthRunning
+	default:
+		return HealthStopped
+	}
+}
+
+// LocalName is what an operator calls the service on its node: the unit, the
+// compose project and service, or the container or process name. Adopting a
+// service stores it as WorkloadUnit.ServiceUnitName.
+func (s Service) LocalName() string {
+	if s.Unit != "" {
+		return s.Unit
+	}
+	if s.ComposeProject != "" && s.ComposeService != "" {
+		return s.ComposeProject + "/" + s.ComposeService
+	}
+	return s.Name
+}
+
+// bind marks the services that a WorkloadUnit declares. Records hold unit names
+// with and without ".service", and process names the kernel cut at 15
+// characters. The first rule that matches anything on the node decides, and
+// only when it matches one service.
+func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(string) string) {
+	byNode := map[string][]*Service{}
+	for i := range all {
+		byNode[all[i].NodeID] = append(byNode[all[i].NodeID], &all[i])
+	}
+	rules := []func(s *Service, name string) bool{
+		func(s *Service, name string) bool {
+			return s.Unit != "" && strings.EqualFold(strings.TrimSuffix(s.Unit, ".service"), name)
+		},
+		func(s *Service, name string) bool {
+			return s.Unit == "" && strings.EqualFold(s.LocalName(), name)
+		},
+		func(s *Service, name string) bool {
+			return strings.EqualFold(s.Exe, name) || (len(s.Exe) > 15 && strings.EqualFold(s.Exe[:15], name))
+		},
+	}
+	// Two records can name one service; the older record keeps it.
+	workloads = slices.SortedFunc(slices.Values(workloads), func(a, b model.WorkloadUnit) int {
+		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	for _, w := range workloads {
+		name := strings.TrimSuffix(strings.TrimSpace(w.ServiceUnitName), ".service")
+		if name == "" {
+			continue
+		}
+		for _, rule := range rules {
+			var found []*Service
+			for _, s := range byNode[resolveNodeID(w.Placement.NodeID)] {
+				if rule(s, name) {
+					found = append(found, s)
+				}
+			}
+			if len(found) == 1 && found[0].WorkloadID == "" {
+				found[0].Ownership, found[0].WorkloadID = OwnershipDeclared, w.ID
+			}
+			if len(found) > 0 {
+				break
+			}
+		}
+	}
+}
+
+func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
+	type sourceKey struct{ nodeID, collector string }
+	sources := map[sourceKey]graph.SourceRecord{}
+	for _, s := range snap.Sources {
+		sources[sourceKey{s.NodeID, s.Collector}] = s
+	}
+	counts := map[string]int{}
+	for _, e := range snap.Entities {
+		counts[e.Source]++
+	}
+	out := make([]Coverage, 0, 2*len(nodes))
+	for _, n := range nodes {
+		for _, collector := range []string{sourceUnits, sourceContainers} {
+			rec, reported := sources[sourceKey{n.ID, collector}]
+			if !reported && collector == sourceContainers {
+				continue
+			}
+			c := Coverage{NodeID: n.ID, NodeName: n.EffectiveDisplayName(), Source: collector, Status: CoverageNever}
+			if reported {
+				c.Status = CoverageStale
+				if rec.Status == graph.StatusFresh {
+					c.Status = CoverageFresh
+				}
+				c.ObservedAt = &rec.ObservedAt
+				c.Services = counts["agent:"+n.ID+"/"+collector]
+			}
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (t *Totals) add(s Service) {
+	if s.System {
+		t.System++
+		return
+	}
+	t.Services++
+	if s.Supervisor == supervisorProcess {
+		t.Loose++
+	}
+	switch s.Health {
+	case HealthRunning:
+		t.Running++
+	case HealthFailed:
+		t.Failed++
+	case HealthFlapping:
+		t.Flapping++
+	case HealthStopped:
+		t.Stopped++
+	default:
+		t.Unknown++
+	}
+}
+
+func (q Query) matches(s Service) bool {
+	return (q.System || !s.System) &&
+		(q.Health == "" || q.Health == s.Health) &&
+		(q.Category == "" || q.Category == s.Category) &&
+		(q.Supervisor == "" || q.Supervisor == s.Supervisor) &&
+		matchesText(s, strings.ToLower(strings.TrimSpace(q.Text)))
+}
+
+// matchesText finds a service by a part of its names or by a port. ":7001" is
+// only a port; "7001" can be either.
+func matchesText(s Service, text string) bool {
+	if text == "" {
+		return true
+	}
+	digits, onlyPort := strings.CutPrefix(text, ":")
+	if port, err := strconv.Atoi(digits); err == nil && (listensOn(s.Ports, port) || listensOn(s.UDPHigh, port)) {
+		return true
+	}
+	if onlyPort {
+		return false
+	}
+	for _, field := range []string{s.Name, s.Title, s.Unit, s.Exe, s.Image} {
+		if strings.Contains(strings.ToLower(field), text) {
+			return true
+		}
+	}
+	return false
+}

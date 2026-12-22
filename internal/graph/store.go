@@ -846,30 +846,38 @@ LIMIT ?`
 
 	var out []EntityRecord
 	for rows.Next() {
-		var (
-			rec        EntityRecord
-			labelsJSON string
-			declared   string
-			obsUnix    int64
-			expUnix    int64
-		)
-		if err := rows.Scan(&rec.ID, &rec.Source, &rec.Kind, &rec.Name, &rec.Scope, &labelsJSON, &declared, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		rec, err := scanEntity(rows)
+		if err != nil {
 			return nil, err
-		}
-		if labelsJSON != "" && labelsJSON != "{}" {
-			_ = json.Unmarshal([]byte(labelsJSON), &rec.Labels)
-		}
-		if declared != "" {
-			rec.Declared = json.RawMessage(declared)
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanEntity(rows *sql.Rows) (EntityRecord, error) {
+	var (
+		rec        EntityRecord
+		labelsJSON string
+		declared   string
+		obsUnix    int64
+		expUnix    int64
+	)
+	if err := rows.Scan(&rec.ID, &rec.Source, &rec.Kind, &rec.Name, &rec.Scope, &labelsJSON, &declared, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		return EntityRecord{}, err
+	}
+	if labelsJSON != "" && labelsJSON != "{}" {
+		_ = json.Unmarshal([]byte(labelsJSON), &rec.Labels)
+	}
+	if declared != "" {
+		rec.Declared = json.RawMessage(declared)
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	return rec, nil
 }
 
 // QueryEdges filters edges by optional from, to, and rel.
@@ -894,26 +902,34 @@ LIMIT ?`
 
 	var out []EdgeRecord
 	for rows.Next() {
-		var (
-			rec       EdgeRecord
-			attrsJSON string
-			obsUnix   int64
-			expUnix   int64
-		)
-		if err := rows.Scan(&rec.From, &rec.Rel, &rec.To, &rec.Seq, &rec.Source, &attrsJSON, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		rec, err := scanEdge(rows)
+		if err != nil {
 			return nil, err
-		}
-		if attrsJSON != "" && attrsJSON != "{}" {
-			_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanEdge(rows *sql.Rows) (EdgeRecord, error) {
+	var (
+		rec       EdgeRecord
+		attrsJSON string
+		obsUnix   int64
+		expUnix   int64
+	)
+	if err := rows.Scan(&rec.From, &rec.Rel, &rec.To, &rec.Seq, &rec.Source, &attrsJSON, &rec.Origin, &obsUnix, &expUnix); err != nil {
+		return EdgeRecord{}, err
+	}
+	if attrsJSON != "" && attrsJSON != "{}" {
+		_ = json.Unmarshal([]byte(attrsJSON), &rec.Attrs)
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	return rec, nil
 }
 
 // QueryFacts returns current facts for an optional entity and/or key. Any fact
@@ -940,29 +956,37 @@ LIMIT ?`
 
 	var out []FactRecord
 	for rows.Next() {
-		var (
-			rec     FactRecord
-			valJSON string
-			obsUnix int64
-			expUnix int64
-		)
-		if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+		rec, err := scanFact(rows, nowUnix)
+		if err != nil {
 			return nil, err
-		}
-		rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
-		if expUnix > 0 {
-			t := time.Unix(expUnix, 0).UTC()
-			rec.ExpiresAt = &t
-		}
-		if expUnix > 0 && nowUnix > expUnix {
-			rec.Status = StatusUnknown
-		} else {
-			rec.Status = StatusFresh
-			rec.Value = json.RawMessage(valJSON)
 		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
+	var (
+		rec     FactRecord
+		valJSON string
+		obsUnix int64
+		expUnix int64
+	)
+	if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+		return FactRecord{}, err
+	}
+	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
+	if expUnix > 0 {
+		t := time.Unix(expUnix, 0).UTC()
+		rec.ExpiresAt = &t
+	}
+	if expUnix > 0 && nowUnix > expUnix {
+		rec.Status = StatusUnknown
+	} else {
+		rec.Status = StatusFresh
+		rec.Value = json.RawMessage(valJSON)
+	}
+	return rec, nil
 }
 
 // QueryDrift computes drift by comparing declared facts against observed facts

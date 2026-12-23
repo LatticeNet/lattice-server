@@ -16,10 +16,10 @@ import (
 )
 
 // Ref is the lattice-node-agent commit install.sh was copied from.
-const Ref = "LatticeNet/lattice-node-agent@f7deddc7acc44cf0071ae00fef93ac2d78f1b528"
+const Ref = "LatticeNet/lattice-node-agent@73ed11db9350364a41da64e17277acffb4a77a3b"
 
 // SHA256 is the digest of the copy.
-const SHA256 = "89d7c4d2bf1f588c4e5319e391970d9e907fd327a17a6238f293bc679dc4856b"
+const SHA256 = "a796726882d655807db12a4749ecefe589a1f73b1d4ae6996f6ba1f564d7b9b8"
 
 //go:embed install.sh
 var installScript []byte

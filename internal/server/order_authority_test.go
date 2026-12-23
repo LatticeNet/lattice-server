@@ -96,3 +96,24 @@ func TestSingBoxOrdersOnALineNeedAGrant(t *testing.T) {
 		t.Errorf("the probe asks for a grant: %d", res.StatusCode)
 	}
 }
+
+// A stored automation token is judged by its tier, whatever its scopes say.
+func TestNoScopeLetsAnAutomationTokenGiveAnOrder(t *testing.T) {
+	f := newCutoffFixture(t, Options{})
+	seedOrderTargets(t, f.st)
+	created := mustCreateToken(t, f.handler, f.cookies, f.csrf, `{"name":"bot","tier":"automation","scopes":["node:admin"]}`)
+	tok, _ := f.st.Token(created.ID)
+	tok.Scopes = []string{"*"}
+	if err := f.st.UpsertToken(tok); err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range orderRequests {
+		res := bearerFrom(t, f.handler, http.MethodPost, order.path, order.body, created.Token, "192.0.2.10")
+		if res.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: %d", order.name, res.StatusCode)
+		}
+	}
+	if n := len(f.st.Tasks()); n != 1 {
+		t.Errorf("%d tasks, want the seeded one", n)
+	}
+}

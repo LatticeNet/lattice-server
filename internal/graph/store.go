@@ -336,6 +336,7 @@ CREATE TABLE IF NOT EXISTS capture_order (
 	node_id      TEXT NOT NULL,
 	collector    TEXT NOT NULL,
 	known        INTEGER NOT NULL,
+	known_at     INTEGER NOT NULL,
 	candidate    INTEGER NOT NULL,
 	candidate_at INTEGER NOT NULL,
 	PRIMARY KEY (node_id, collector)

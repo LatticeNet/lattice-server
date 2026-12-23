@@ -28,8 +28,12 @@ func TestCaptureOrder(t *testing.T) {
 		"old ones that do not keep their distance":       {{100, 100, false, placeInOrder}, {110, 40, false, placeDoubt}, {118, 41, false, placeDoubt}},
 		"old ones hours apart":                           {{100, 100, false, placeInOrder}, {110, 40, false, placeDoubt}, {190, 45, false, placeDoubt}},
 		"a clock set back while the stored one is valid": {{100, 100, false, placeInOrder}, {101, 41, true, placeSkip}, {102, 42, true, placeRestart}, {103, 43, true, placeInOrder}},
-		"without a time":                                 {{100, 100, false, placeInOrder}, {101, -1, true, placeInterrupt}, {102, 99, true, placeSkip}, {110, -1, false, placeDoubt}, {111, 111, false, placeInOrder}},
-		"never with a time":                              {{100, -1, false, placeInOrder}, {101, -1, true, placeInOrder}, {102, 102, true, placeInOrder}},
+		"a clock set forward":                            {{100, 100, false, placeInOrder}, {101, 161, true, placeSkip}, {102, 162, true, placeRestart}, {103, 163, true, placeInOrder}},
+		"after a silence":                                {{100, 100, false, placeInOrder}, {400, 400, false, placeInOrder}},
+		"held up while the clock was set back": {{160, 100, false, placeInOrder}, {161, 134, true, placeSkip}, {161, 101, true, placeInOrder},
+			{162, 135, true, placeSkip}, {162, 102, true, placeInOrder}},
+		"without a time":    {{100, 100, false, placeInOrder}, {101, -1, true, placeInterrupt}, {102, 99, true, placeSkip}, {110, -1, false, placeDoubt}, {111, 111, false, placeInOrder}},
+		"never with a time": {{100, -1, false, placeInOrder}, {101, -1, true, placeInOrder}, {102, 102, true, placeInOrder}},
 	} {
 		var o captureOrder
 		for i, s := range steps {

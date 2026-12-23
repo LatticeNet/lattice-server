@@ -455,7 +455,7 @@ func (sim *simulation) pass(calm bool) {
 func (sim *simulation) sign(n *simNode) bool {
 	sim.t.Helper()
 	only := func(id string) bool { return id == n.id }
-	report, err := services.List(sim.t.Context(), sim.srv.serviceHost(), only, services.Query{})
+	report, err := services.List(sim.t.Context(), sim.srv.serviceHost(), only, services.Query{System: true})
 	if err != nil {
 		sim.t.Fatal(err)
 	}
@@ -467,7 +467,7 @@ func (sim *simulation) sign(n *simNode) bool {
 	for _, s := range report.Services {
 		running[s.LocalName[strings.LastIndexByte(s.LocalName, '/')+1:]] = s.Health == services.HealthRunning
 	}
-	for _, name := range []string{"web", "db", "syncthing.service", "bar.service", "nginx.service", "app.service", "helper.service", "ftp.service", "pool.service", "old.service"} {
+	for _, name := range []string{"web", "db", "syncthing.service", "bar.service", "nginx.service", "ssh.service", "rpcbind.service", "app.service", "helper.service", "ftp.service", "pool.service", "old.service"} {
 		has := slices.ContainsFunc(slices.Concat(n.units, n.containers), func(s *simService) bool { return s.name == name })
 		if has && !running[name] {
 			return false

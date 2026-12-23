@@ -250,7 +250,7 @@ func dedupeDNSListeners(in []model.DNSListener) []model.DNSListener {
 //
 //	POST   /api/services/declare            sign services as they run now
 //	POST   /api/services/retire             say that a service should be gone
-//	POST   /api/services/undeclare          remove a declaration
+//	POST   /api/services/undeclare          remove a declaration, or dismiss an old record
 //	POST   /api/services/baseline           declare everything a node runs
 //	DELETE /api/services/baseline?node_id=  stop the watch for new listeners
 
@@ -396,9 +396,18 @@ func (s *Server) handleServiceUndeclare(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	var req struct {
-		ID string `json:"id"`
+		ID       string `json:"id"`
+		RecordID string `json:"record_id"`
 	}
 	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	if req.RecordID != "" {
+		if req.ID != "" {
+			writeError(w, http.StatusBadRequest, fieldErrorf("record_id", "name a service or a record, not both"))
+			return
+		}
+		s.dismissRecord(w, p, req.RecordID)
 		return
 	}
 	nodeID, ok := s.serviceTarget(w, p, req.ID)
@@ -413,10 +422,32 @@ func (s *Server) handleServiceUndeclare(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// dismissRecord takes an old adopted record off the pending list. It signs
+// nothing.
+func (s *Server) dismissRecord(w http.ResponseWriter, p principal, recordID string) {
+	nodeID, ok := services.RecordNode(s.serviceHost(), recordID)
+	if !ok {
+		writeLedgerError(w, services.ErrNoRecord)
+		return
+	}
+	if !s.requireNodeScope(w, p, "workload:admin", nodeID) {
+		return
+	}
+	if err := services.DismissRecord(s.serviceHost(), recordID); err != nil {
+		writeLedgerError(w, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: "service.undeclare", Scope: "workload:admin", Decision: "allow",
+		Metadata: map[string]string{"record": recordID}})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func writeLedgerError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, services.ErrNotDeclared):
 		writeError(w, http.StatusNotFound, apiError(services.RefusedNotDeclared, err.Error()))
+	case errors.Is(err, services.ErrNoRecord):
+		writeError(w, http.StatusNotFound, apiError(services.RefusedNotFound, err.Error()))
 	case errors.Is(err, services.ErrNoBaseline):
 		writeError(w, http.StatusNotFound, err)
 	default:

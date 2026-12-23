@@ -640,6 +640,62 @@ func TestAnOldRecordIsListedAndNeverSigned(t *testing.T) {
 	}
 }
 
+// A record that matches nothing, or a service that does not run, leaves the list
+// when an operator says so.
+func TestAnOldRecordCanBeDismissed(t *testing.T) {
+	f := newAttentionFixture(t, "node-a", "node-b")
+	for _, w := range []model.WorkloadUnit{
+		workloadRecord("wl_off", "Off", "node-a", "off.service", time.Time{}),
+		workloadRecord("wl_nowhere", "Nowhere", "node-x", "api.service", time.Time{}),
+		{ID: "wl_planned", Name: "Planned", Origin: model.WorkloadOriginDeclared, Kind: model.WorkloadKindSystemd, ServiceUnitName: "off.service",
+			Placement: model.PlacementSpec{Mode: model.PlacementPinned, NodeID: "node-a"}},
+	} {
+		if _, err := f.store.UpsertWorkloadUnit(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.units("node-a", with(running("off.service"), `{"active":"inactive","sub":"dead"}`))
+	f.containers("node-a")
+	f.minutes(2)
+	confined := createPAT(t, f.handler, f.cookies, f.csrf, []string{"workload:admin"}, []string{"node-b"})
+	if status := doBearerJSON(t, f.handler, http.MethodPost, "/api/services/undeclare", `{"record_id":"wl_off"}`, confined).StatusCode; status != http.StatusForbidden {
+		t.Errorf("on another node = %d", status)
+	}
+	for _, tc := range []struct {
+		name string
+		body map[string]string
+		want int
+	}{
+		{"its service does not run", map[string]string{"record_id": "wl_off"}, http.StatusOK},
+		{"its node is gone", map[string]string{"record_id": "wl_nowhere"}, http.StatusOK},
+		{"again", map[string]string{"record_id": "wl_off"}, http.StatusNotFound},
+		{"unknown", map[string]string{"record_id": "wl_absent"}, http.StatusNotFound},
+		{"never adopted", map[string]string{"record_id": "wl_planned"}, http.StatusNotFound},
+		{"both", map[string]string{"record_id": "wl_off", "id": "service:node-a/systemd/off.service"}, http.StatusBadRequest},
+	} {
+		var answer map[string]any
+		if status := f.call(http.MethodPost, "/api/services/undeclare", tc.body, &answer); status != tc.want || status == http.StatusOK && !reflect.DeepEqual(answer, map[string]any{"ok": true}) ||
+			status == http.StatusNotFound && dig(answer, "error", "code") != "not_found" {
+			t.Errorf("%s = %d %v, want %d", tc.name, status, answer, tc.want)
+		}
+	}
+	audited := []string{}
+	for _, ev := range f.store.AuditEvents() {
+		if ev.Action == "service.undeclare" && ev.Decision == "allow" {
+			audited = append(audited, ev.NodeID+" "+ev.Metadata["record"])
+		}
+	}
+	slices.Sort(audited)
+	if !slices.Equal(audited, []string{"node-a wl_off", "node-x wl_nowhere"}) {
+		t.Errorf("audit = %v", audited)
+	}
+	f.restart()
+	f.minutes(2)
+	if r := f.ledger(""); len(r.Pending) != 0 || r.Totals.Declared != 0 || len(f.store.WorkloadUnits()) != 3 {
+		t.Errorf("pending = %+v, totals = %+v", r.Pending, r.Totals)
+	}
+}
+
 // An older server that knows nothing of the ledger drops it. Nothing is signed in
 // its place, and what was told about it ends.
 func TestTheLedgerAfterAnOldServerRan(t *testing.T) {

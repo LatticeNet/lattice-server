@@ -2,6 +2,7 @@ package services
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"strings"
 
@@ -143,6 +144,33 @@ func (r *roster) decide(l *store.ServiceLedger, key string) {
 	for _, id := range r.records[key] {
 		l.DecidedRecords[id] = true
 	}
+}
+
+// ErrNoRecord answers a decision about an adopted record that does not exist or
+// was decided about before.
+var ErrNoRecord = errors.New("no adopted record waits under this id")
+
+// RecordNode finds the node of an adopted record that waits for an operator.
+func RecordNode(host Host, recordID string) (nodeID string, ok bool) {
+	for _, w := range host.WorkloadUnits() {
+		if w.ID == recordID && w.Origin == model.WorkloadOriginAdopted && !host.ServiceLedger().DecidedRecords[recordID] {
+			return host.ResolveNodeID(w.Placement.NodeID), true
+		}
+	}
+	return "", false
+}
+
+// DismissRecord takes an adopted record off the list of pending ones. It is for
+// one whose service cannot be retired or undeclared, because it is not there or
+// was never signed.
+func DismissRecord(host SignHost, recordID string) error {
+	return host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
+		if l.DecidedRecords[recordID] {
+			return ErrNoRecord
+		}
+		l.DecidedRecords[recordID] = true
+		return nil
+	})
 }
 
 // strayRecords lists the adopted records that name no existing node.

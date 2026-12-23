@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -663,13 +664,20 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		if s.workCutOff(req.NodeID) {
-			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open", Decision: "deny", Reason: "a cut-off is on"})
-			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, "a cut-off is on for the fleet or this node: no terminal opens until it is lifted"))
+			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open", Decision: "deny", Reason: "orders are stopped"})
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
 			return
 		}
 		session, err := s.terminalBroker.create(req.NodeID, p.ActorID, p.TokenID, req.Shell, req.Cols, req.Rows, s.now())
 		if err != nil {
 			writeError(w, http.StatusTooManyRequests, err)
+			return
+		}
+		// Orders may have been stopped while the session was made. The switch is
+		// on before it closes terminals, so one of the two looks finds it.
+		if s.workCutOff(req.NodeID) {
+			s.closeTerminals(req.NodeID, "closed because orders were stopped")
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
 			return
 		}
 		s.agentControlHub.notifyTerminalOpen(session)
@@ -688,6 +696,8 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 	}
 }
+
+const terminalStopped = "orders are stopped for the fleet or this node: no terminal works until they are allowed again"
 
 func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Request, p principal) {
 	sessionID, action := splitTerminalPath(strings.TrimPrefix(r.URL.Path, "/api/terminal/sessions/"))
@@ -737,6 +747,10 @@ func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Reques
 			Data string `json:"data"`
 		}
 		if !decodeClientJSON(w, r, &req) {
+			return
+		}
+		if s.workCutOff(session.NodeID) {
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
 			return
 		}
 		session, err := s.terminalBroker.addInput(sessionID, "data", req.Data, 0, 0, s.now())
@@ -881,10 +895,17 @@ func (s *Server) handleAgentTerminalSessionPath(w http.ResponseWriter, r *http.R
 		}
 		nodeID = node.ID
 		cursor := parseInt64Query(r, "cursor")
+		stopped := s.workCutOff(nodeID)
+		if stopped {
+			s.closeTerminals(nodeID, "closed because orders were stopped")
+		}
 		session, inputs, ok := s.terminalBroker.inputsAfter(sessionID, nodeID, cursor, s.now())
 		if !ok {
 			writeError(w, http.StatusNotFound, errors.New("terminal session not found"))
 			return
+		}
+		if stopped {
+			inputs = slices.DeleteFunc(inputs, func(in model.TerminalInput) bool { return in.Kind != "close" })
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"session": session, "inputs": inputs})
 	case "events":

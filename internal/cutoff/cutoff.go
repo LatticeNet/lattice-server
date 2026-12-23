@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -47,6 +48,10 @@ type Switch struct {
 type Record struct {
 	Fleet *Switch           `json:"fleet,omitempty"`
 	Nodes map[string]Switch `json:"nodes,omitempty"`
+	// Outside says that the start option or the file held the fleet switch on
+	// when it was last looked at. A server that starts and finds neither knows
+	// from it that this switch was lifted while it was not running.
+	Outside bool `json:"outside,omitempty"`
 }
 
 // Clone returns a copy that shares nothing with r.
@@ -83,6 +88,7 @@ type Store interface {
 	CutoffNode(nodeID string) (Switch, bool)
 	Cutoff() Record
 	SetCutoff(nodeID string, sw *Switch) error
+	SetCutoffOutside(on bool) error
 }
 
 // ErrHeldByFile refuses to turn the fleet switch off while the file holds it.
@@ -93,9 +99,19 @@ type Guard struct {
 	store Store
 	path  string
 
+	// Release is called with mu held, so it must not ask the Guard. It is
+	// called when the start option or the file stops holding the
+	// fleet switch and no request holds it, while it is still on. Set it before
+	// the first look at the file.
+	Release func()
+
+	// mu comes before the store's lock: a holder of mu may call the store, and
+	// the store never calls back except for HeldOutside, which takes no lock.
 	mu    sync.Mutex
 	start *Switch
 	file  *Switch
+	// outside is whether start or file is set. It is read without mu.
+	outside atomic.Bool
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -105,6 +121,43 @@ type Guard struct {
 // New returns a guard over st. path is the file to look at, empty for none.
 func New(st Store, path string) *Guard {
 	return &Guard{store: st, path: path, stop: make(chan struct{})}
+}
+
+// HeldOutside reports whether the start option or the file holds the fleet
+// switch on. It takes no lock, so the store may ask while it holds its own.
+func (g *Guard) HeldOutside() bool { return g != nil && g.outside.Load() }
+
+// setOutsideLocked notes a change of start or file, in memory first when it
+// turns on and last when it turns off.
+func (g *Guard) setOutsideLocked() error {
+	on := g.start != nil || g.file != nil
+	if on {
+		g.outside.Store(true)
+	}
+	err := g.store.SetCutoffOutside(on)
+	g.outside.Store(on)
+	return err
+}
+
+// Settle ends a switch of the start option or the file that went while the
+// server was not running. Call it once both had their chance to be on again.
+func (g *Guard) Settle() (lifted bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rec := g.store.Cutoff()
+	if !rec.Outside || g.start != nil || g.file != nil {
+		return false, nil
+	}
+	if rec.Fleet == nil {
+		g.release()
+	}
+	return rec.Fleet == nil, g.store.SetCutoffOutside(false)
+}
+
+func (g *Guard) release() {
+	if g.Release != nil {
+		g.Release()
+	}
 }
 
 // Fleet returns the switch that holds the fleet cut-off on, if any. A nil
@@ -145,17 +198,21 @@ func (g *Guard) Nodes() map[string]Switch {
 }
 
 // Engage turns a switch on: the fleet's when nodeID is empty. A switch that is
-// already on keeps its first reason. The cut-off is on even when an error says
-// that it could not be written to disk.
-func (g *Guard) Engage(nodeID string, sw Switch) error {
-	if nodeID == "" {
-		if _, on := g.store.CutoffFleet(); on {
-			return nil
+// already on keeps its first reason, and first is false. The cut-off is on even
+// when an error says that it could not be written to disk.
+func (g *Guard) Engage(nodeID string, sw Switch) (first bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if nodeID != "" {
+		if _, on := g.store.CutoffNode(nodeID); on {
+			return false, nil
 		}
-	} else if _, on := g.store.CutoffNode(nodeID); on {
-		return nil
+		return true, g.store.SetCutoff(nodeID, &sw)
 	}
-	return g.store.SetCutoff(nodeID, &sw)
+	if _, on := g.store.CutoffFleet(); on {
+		return false, nil
+	}
+	return g.start == nil && g.file == nil, g.store.SetCutoff("", &sw)
 }
 
 // Lift turns a switch off and reports whether it was on.
@@ -178,7 +235,10 @@ func (g *Guard) Lift(nodeID string) (bool, error) {
 		}
 	}
 	on := stored || g.start != nil
-	g.start = nil
+	if g.start != nil {
+		g.start = nil
+		return on, g.setOutsideLocked()
+	}
 	return on, nil
 }
 
@@ -187,8 +247,10 @@ func (g *Guard) Lift(nodeID string) (bool, error) {
 func (g *Guard) EngageAtStart(at time.Time) Switch {
 	sw := Switch{Source: SourceStart, Reason: "the server was started with task execution disabled", At: at}
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.start = &sw
-	g.mu.Unlock()
+	// Without the note on disk only a start without the option goes unnoticed.
+	_ = g.setOutsideLocked()
 	return sw
 }
 
@@ -216,13 +278,18 @@ func (g *Guard) CheckFile(now time.Time) (sw Switch, on, changed bool) {
 		return Switch{}, present, false
 	}
 	if !present {
+		if _, stored := g.store.CutoffFleet(); !stored && g.start == nil {
+			g.release()
+		}
 		sw, g.file = *g.file, nil
+		_ = g.setOutsideLocked()
 		return sw, false, true
 	}
 	if reason == "" {
 		reason = "the cut-off file is present"
 	}
 	g.file = &Switch{Source: SourceFile, Reason: reason, At: now}
+	_ = g.setOutsideLocked()
 	return *g.file, true, true
 }
 

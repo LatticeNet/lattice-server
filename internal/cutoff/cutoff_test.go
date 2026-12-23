@@ -30,13 +30,21 @@ func (m *memStore) SetCutoff(id string, sw *Switch) error {
 	return nil
 }
 
+func (m *memStore) SetCutoffOutside(on bool) error {
+	if m.fail != nil {
+		return m.fail
+	}
+	m.rec.Outside = on
+	return nil
+}
+
 func TestNodeSwitchHoldsOnlyItsNode(t *testing.T) {
 	g := New(&memStore{}, "")
-	if err := g.Engage("a", Switch{Reason: "first"}); err != nil {
-		t.Fatal(err)
+	if first, err := g.Engage("a", Switch{Reason: "first"}); !first || err != nil {
+		t.Fatalf("engage: %t %v", first, err)
 	}
-	if err := g.Engage("a", Switch{Reason: "second"}); err != nil {
-		t.Fatal(err)
+	if first, err := g.Engage("a", Switch{Reason: "second"}); first || err != nil {
+		t.Fatalf("engage again: %t %v", first, err)
 	}
 	if sw, on := g.Node("a"); !on || sw.Reason != "first" {
 		t.Fatalf("node a: %+v %t", sw, on)
@@ -61,8 +69,8 @@ func TestStartOptionIsLiftedLikeAStoredSwitch(t *testing.T) {
 	if sw, on := g.Node("any"); !on || sw.Source != SourceStart {
 		t.Fatalf("start option: %+v %t", sw, on)
 	}
-	if err := g.Engage("", Switch{Source: SourceAPI}); err != nil {
-		t.Fatal(err)
+	if first, err := g.Engage("", Switch{Source: SourceAPI}); first || err != nil {
+		t.Fatalf("engage over the start option: %t %v", first, err)
 	}
 	if on, err := g.Lift(""); !on || err != nil {
 		t.Fatalf("lift: %t %v", on, err)
@@ -76,7 +84,7 @@ func TestFailedLiftKeepsTheCutoffOn(t *testing.T) {
 	st := &memStore{}
 	g := New(st, "")
 	g.EngageAtStart(time.Now())
-	_ = g.Engage("", Switch{})
+	_, _ = g.Engage("", Switch{})
 	st.fail = errors.New("disk full")
 	if _, err := g.Lift(""); err == nil {
 		t.Fatal("a failed write was reported as a lift")

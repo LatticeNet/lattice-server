@@ -243,24 +243,14 @@ func (s *Server) handleNodeIPConfig(w http.ResponseWriter, r *http.Request, p pr
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if s.refuseFrozenSetting(w, p, node.ID, "node.ip.config", nodeIPConfigAuditMetadata(cfg)) {
+		return
+	}
 	if cfg != nil && cfg.Mode == model.NodeIPModeScript {
 		if !s.requireNodeScope(w, p, "network:plan", req.NodeID) ||
 			!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "node.ip.config", Scope: "node:admin", Metadata: nodeIPConfigAuditMetadata(cfg)}) {
 			return
 		}
-	}
-	if cfg != nil && cfg.Mode == model.NodeIPModeScript && s.workCutOff(node.ID) {
-		s.recordPrincipalAudit(p, model.AuditEvent{
-			ID:       id.New("audit"),
-			NodeID:   node.ID,
-			Action:   "node.ip.config",
-			Scope:    "node:admin",
-			Decision: "deny",
-			Reason:   errTaskExecutionDisabled.Error(),
-			Metadata: nodeIPConfigAuditMetadata(cfg),
-		})
-		writeTaskExecutionDisabled(w)
-		return
 	}
 	if cfg != nil {
 		cfg.UpdatedAt = s.now().UTC()

@@ -49,13 +49,40 @@ func (s *Store) SetCutoff(nodeID string, sw *cutoff.Switch) error {
 	return err
 }
 
+// SetCutoffOutside notes whether the start option or the file holds the fleet
+// switch on.
+func (s *Store) SetCutoffOutside(on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Cutoff.Outside == on {
+		return nil
+	}
+	s.state.Cutoff.Outside = on
+	return s.Save()
+}
+
+// SetLeaseHold names a switch kept outside the state that stops every lease. It
+// is asked with the store's lock held, so it must not call the store.
+func (s *Store) SetLeaseHold(held func() bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leaseHold = held
+}
+
+// leasesStoppedLocked is the last look at the switches before a lease. It
+// shares the lock with SetCutoff, so no task is leased after a switch is on.
+func (s *Store) leasesStoppedLocked(nodeID string) bool {
+	_, own := s.state.Cutoff.Nodes[nodeID]
+	return own || s.state.Cutoff.Fleet != nil || s.leaseHold != nil && s.leaseHold()
+}
+
 // boltKeyCutoff holds State.Cutoff in the meta bucket, so the offline migrate
 // round trip does not lift a cut-off.
 var boltKeyCutoff = []byte("cutoff")
 
 func putBoltCutoff(tx *bolt.Tx, rec cutoff.Record) error {
 	meta := tx.Bucket(boltBucketMeta)
-	if rec.Fleet == nil && len(rec.Nodes) == 0 {
+	if rec.Fleet == nil && len(rec.Nodes) == 0 && !rec.Outside {
 		return meta.Delete(boltKeyCutoff)
 	}
 	raw, err := json.Marshal(rec)

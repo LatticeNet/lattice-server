@@ -700,7 +700,7 @@ var allowedTaskInterpreters = map[string]bool{
 	"node":    true,
 }
 
-var errTaskExecutionDisabled = errors.New("task execution is disabled: a cut-off is on for the fleet or a target node")
+var errTaskExecutionDisabled = errors.New("task execution is disabled: orders are stopped for the fleet or a target node")
 
 type principal struct {
 	rbac.Principal
@@ -1481,10 +1481,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/expiring", s.withAuth("", s.handleExpiring))
 	mux.HandleFunc("/api/machine-vendors", s.withAuth("", s.handleMachineVendors))
 	mux.HandleFunc("/api/machine-vendors/delete", s.withAuth("inventory:admin", s.handleDeleteMachineVendor))
-	mux.HandleFunc("/api/monitors", s.withAuth("", s.handleMonitors))
-	mux.HandleFunc("/api/monitors/delete", s.withAuth("monitor:admin", s.handleDeleteMonitor))
+	mux.HandleFunc("/api/monitors", s.withAuth("", s.frozenByCutoff(s.handleMonitors)))
+	mux.HandleFunc("/api/monitors/delete", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleDeleteMonitor)))
 	mux.HandleFunc("/api/monitors/results", s.withAuth("monitor:read", s.handleMonitorResults))
-	mux.HandleFunc("/api/monitors/update", s.withAuth("monitor:admin", s.handleMonitorUpdate))
+	mux.HandleFunc("/api/monitors/update", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleMonitorUpdate)))
 	mux.HandleFunc("/api/monitors/series", s.withAuth("monitor:read", s.handleMonitorSeries))
 	mux.HandleFunc("/api/monitors/paths", s.withAuth("monitor:read", s.handleMonitorPaths))
 	mux.HandleFunc("/api/monitors/settings", s.withAuth("monitor:read", s.handleMonitorSettings))
@@ -1495,12 +1495,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/incidents/snooze", s.withAuth("monitor:admin", s.handleIncidentSnooze))
 	mux.HandleFunc("/api/maintenance-windows", s.withAuth("monitor:read", s.handleMaintenanceWindows))
 	mux.HandleFunc("/api/maintenance-windows/delete", s.withAuth("monitor:admin", s.handleDeleteMaintenanceWindow))
-	mux.HandleFunc("/api/monitors/latency", s.withAuth("", s.handleLatencyProbes))
-	mux.HandleFunc("/api/monitors/definitions", s.withAuth("", s.handleCheckDefinitions))
-	mux.HandleFunc("/api/monitors/definitions/update", s.withAuth("monitor:admin", s.handleCheckDefinitionUpdate))
+	mux.HandleFunc("/api/monitors/latency", s.withAuth("", s.frozenByCutoff(s.handleLatencyProbes)))
+	mux.HandleFunc("/api/monitors/definitions", s.withAuth("", s.frozenByCutoff(s.handleCheckDefinitions)))
+	mux.HandleFunc("/api/monitors/definitions/update", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionUpdate)))
 	mux.HandleFunc("/api/monitors/definitions/preview", s.withAuth("monitor:admin", s.handleCheckDefinitionPreview))
-	mux.HandleFunc("/api/monitors/definitions/delete", s.withAuth("monitor:admin", s.handleCheckDefinitionDelete))
-	mux.HandleFunc("/api/monitors/definitions/forget", s.withAuth("monitor:admin", s.handleCheckDefinitionForget))
+	mux.HandleFunc("/api/monitors/definitions/delete", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionDelete)))
+	mux.HandleFunc("/api/monitors/definitions/forget", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionForget)))
 	mux.HandleFunc("/api/monitors/latency/rollups", s.withAuth("monitor:read", s.handleLatencyRollups))
 	mux.HandleFunc("/api/monitors/latency/series", s.withAuth("monitor:read", s.handleLatencySeries))
 	// Evidence is the job "show me what the nodes actually did": the log store
@@ -3656,6 +3656,9 @@ func (s *Server) handleNodeDisable(w http.ResponseWriter, r *http.Request, p pri
 	if req.Disabled {
 		action = "node.disable"
 	}
+	if req.Disabled {
+		s.closeTerminals(s.store.ResolveNodeID(req.NodeID), "closed because the node was disabled")
+	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: action, Scope: "node:admin"})
 	// A disabled node takes no part in a check definition's sets.
 	s.resyncCheckDefinitions("node")
@@ -4327,11 +4330,14 @@ type taskView struct {
 	// task; TargetStates carries the same per node for every leased task, so
 	// a fan-out row can say which node is on its third try. All omitted when
 	// nothing has been leased, so older consumers see the shape they had.
-	Attempts        int                       `json:"attempts,omitempty"`
-	MaxAttempts     int                       `json:"max_attempts,omitempty"`
-	LeaseAgeSeconds int64                     `json:"lease_age_seconds,omitempty"`
-	StalledReason   string                    `json:"stalled_reason,omitempty"`
-	TargetStates    map[string]taskTargetView `json:"target_states,omitempty"`
+	Attempts        int    `json:"attempts,omitempty"`
+	MaxAttempts     int    `json:"max_attempts,omitempty"`
+	LeaseAgeSeconds int64  `json:"lease_age_seconds,omitempty"`
+	StalledReason   string `json:"stalled_reason,omitempty"`
+	// CancelReason says why the control plane cancelled a task that no node was
+	// handed.
+	CancelReason string                    `json:"cancel_reason,omitempty"`
+	TargetStates map[string]taskTargetView `json:"target_states,omitempty"`
 	// Origin is how the task was queued: approval, rerun or direct
 	// (taskOrigin). The origin filter on GET /api/tasks matches it.
 	Origin string `json:"origin"`
@@ -4416,6 +4422,7 @@ func (s *Server) taskStateView(t model.Task) taskView {
 		maxAttempts = store.MaxTaskLeaseAttempts
 	}
 	return taskView{
+		CancelReason:    s.store.TaskCancelReason(t),
 		Attempts:        attempts,
 		MaxAttempts:     maxAttempts,
 		LeaseAgeSeconds: leaseAge,

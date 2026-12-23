@@ -53,6 +53,9 @@ func AnyRootScope(scopes []string) bool {
 	return false
 }
 
+// Covers reports whether scopes cover required, by name or by a wildcard.
+func Covers(scopes []string, required string) bool { return scopeAllowed(scopes, required) }
+
 func Allows(p Principal, scope string, nodeID string) bool {
 	if p.TokenTier == "automation" && automationForbiddenScopes[scope] {
 		return false

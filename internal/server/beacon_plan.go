@@ -540,7 +540,7 @@ func (s *Server) beaconApprove(ctx context.Context, p principal, approval model.
 			"a node.beacon plan with NetGuard rules must queue its apply task: approve with queue_apply")}
 	}
 	if s.workCutOff(approval.NodeID) {
-		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(apiErrorTaskExecutionDisabled, errTaskExecutionDisabled.Error()), taskExecutionDisabled: true}
+		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(apiErrorCutoffActive, "orders are stopped: nodes keep the settings they have until orders are allowed again")}
 	}
 	if companion && !s.agentHasCapability(approval.NodeID, netGuardManagedSHACapability) {
 		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorBadRequest,
@@ -718,6 +718,9 @@ func (s *Server) handleBeaconRotate(w http.ResponseWriter, r *http.Request, p pr
 		return
 	}
 	if !s.requireNodeScope(w, p, "monitor:admin", req.NodeID) || !s.requireNodeScope(w, p, "node:admin", req.NodeID) {
+		return
+	}
+	if s.refuseFrozenSetting(w, p, s.store.ResolveNodeID(req.NodeID), "beacon.rotate", nil) {
 		return
 	}
 	t, err := s.beaconRotate(req.NodeID, s.now())

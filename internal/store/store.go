@@ -380,6 +380,8 @@ type Store struct {
 	// changed nothing moved a clock in memory without a write, cleared by the
 	// next committed write, and written by Close. Guarded by mu.
 	clocksUnflushed bool
+	// leaseHold is set by SetLeaseHold.
+	leaseHold func() bool
 	// tokenUseWrittenAt is when a token's use last wrote the state
 	// (token_access.go).
 	tokenUseWrittenAt map[string]time.Time
@@ -2424,6 +2426,9 @@ func (s *Store) leaseTaskDeliveries(nodeID string, limit int, plugin, action str
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	out := []TaskDelivery{}
+	if s.leasesStoppedLocked(nodeID) {
+		return out, nil
+	}
 	stateChanged := false
 	staged := s.state
 	staged.Tasks = make(map[string]model.Task, len(s.state.Tasks))
@@ -2742,7 +2747,12 @@ func (s *Store) leaseTaskDeliveries(nodeID string, limit int, plugin, action str
 }
 
 func lineChainFirstLeaseFailureAudit(approval model.Approval, task model.Task, at time.Time, reason string) model.AuditEvent {
-	code := "line_chain_inputs_changed"
+	return lineChainNotStartedAudit(approval, task, at, "line_chain_inputs_changed", reason)
+}
+
+// lineChainNotStartedAudit records an approved line chain change that no node
+// was ever handed, and why.
+func lineChainNotStartedAudit(approval model.Approval, task model.Task, at time.Time, code, reason string) model.AuditEvent {
 	digest := sha256.Sum256([]byte("failed\x00" + approval.ID + "\x00" + task.ID + "\x00" + code))
 	metadata := map[string]string{"approval_id": approval.ID, "task_id": task.ID, "artifact_sha256": approval.ArtifactDigest, "error_code": code}
 	return model.AuditEvent{ID: "audit_linechain_" + fmt.Sprintf("%x", digest[:16]), At: at, ActorID: task.ActorID, TokenID: task.TokenID,

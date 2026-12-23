@@ -1041,6 +1041,10 @@ func (s *Server) syncLatencyProbes(now time.Time) (model.LatencyProbePlan, store
 		// the plan is kept for the node endpoints, and nothing is written.
 		return planned.plan, store.ManagedMonitorChanges{}, nil
 	}
+	if s.workCutOff("") {
+		// Nodes keep the checks they have; the next sweep after it follows.
+		return planned.plan, store.ManagedMonitorChanges{}, nil
+	}
 	changes, err := s.store.SyncManagedMonitors(model.MonitorManagedLatency, planned.desired, now)
 	if err != nil {
 		return planned.plan, changes, err

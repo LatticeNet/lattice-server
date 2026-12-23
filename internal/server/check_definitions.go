@@ -1191,6 +1191,10 @@ func emptyIfNil(ids []string) []string {
 func (s *Server) syncCheckDefinitions(now time.Time, trigger string) (map[string]store.ManagedMonitorChanges, error) {
 	s.checkDefSync.Lock()
 	defer s.checkDefSync.Unlock()
+	if s.workCutOff("") {
+		// Nodes keep the checks they have; the next sweep after it follows.
+		return nil, nil
+	}
 	defs := s.store.CheckDefinitions()
 	if len(defs) == 0 && !s.store.AnyDefinitionMonitor() {
 		return nil, nil

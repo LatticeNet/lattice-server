@@ -18,10 +18,14 @@ const (
 	PendingNoNode       = "node_missing"
 	PendingNotFresh     = "no_current_evidence"
 	PendingNoMatch      = "no_match"
+	PendingNotRunning   = "not_running" // its ports and program cannot be seen
 	PendingAmbiguous    = "several_match"
 	PendingDuplicate    = "declared_by_another_record"
 	PendingConfirmation = "waits_for_second_report"
 	PendingJob          = RefusedJob
+	// PendingSignature: the record is newer than the ledger, so an operator signs
+	// the service as the console shows it.
+	PendingSignature = "needs_signature"
 )
 
 // PendingRecord is a WorkloadUnit that is not a declaration yet.
@@ -52,36 +56,41 @@ type Migration struct{ seen map[string]sighting }
 type sighting struct {
 	service string
 	hash    string
-	at      time.Time
+	scan    Scan
+}
+
+// migrates reports a record that may become a declaration by itself: one that
+// was adopted, before the ledger began, and was not used up yet.
+func migrates(w model.WorkloadUnit, ledger store.ServiceLedger) bool {
+	_, used := ledger.Migrated[w.ID]
+	return w.Origin == model.WorkloadOriginAdopted && !used && !w.UpdatedAt.After(ledger.RecordsUntil)
 }
 
 // Next returns the records that can become declarations now.
 func (m *Migration) Next(nodes []model.Node, snap graph.NodeSnapshot, all []Service, ledger store.ServiceLedger, records []model.WorkloadUnit, resolveNodeID func(string) string) []Migrated {
-	matches := matchRecords(nodes, snap, all, ledger, records, resolveNodeID)
-	if len(matches) == 0 {
+	records = slices.DeleteFunc(slices.Clone(records), func(w model.WorkloadUnit) bool { return !migrates(w, ledger) })
+	if len(records) == 0 {
 		m.seen = nil
 		return nil
 	}
 	var out []Migrated
 	next := map[string]sighting{}
-	for _, match := range matches {
-		if match.service == nil {
+	for _, match := range matchRecords(nodes, snap, all, ledger, records, resolveNodeID) {
+		if match.reason != "" {
 			continue
 		}
-		snapshot, ok := match.service.snapshot()
-		if !ok {
-			continue
-		}
-		id := match.record.ID
-		now := sighting{match.service.ID, snapshotHash(snapshot), match.service.ObservedAt}
+		id, s := match.record.ID, match.service
+		snapshot := s.propose(store.ServiceLedger{}).ServiceSnapshot
+		now := sighting{s.ID, hashOf(snapshot), s.Scan}
 		before, seen := m.seen[id]
-		switch {
-		case seen && before.service == now.service && before.hash == now.hash && now.at.After(before.at):
-			out = append(out, Migrated{WorkloadID: id, Service: *match.service, Name: match.record.Name, Snapshot: snapshot})
-		case seen && before.service == now.service && before.hash == now.hash:
-			next[id] = before // the same report again
-		default:
+		switch isNew, inARow := now.scan.Follows(before.scan); {
+		case now.scan.Captured.IsZero():
+		case !seen, before.service != now.service, before.hash != now.hash, isNew && !inARow:
 			next[id] = now
+		case isNew:
+			out = append(out, Migrated{WorkloadID: id, Service: *s, Name: match.record.Name, Snapshot: snapshot})
+		default:
+			next[id] = before
 		}
 	}
 	m.seen = next
@@ -108,20 +117,17 @@ func Migrate(l *store.ServiceLedger, list []Migrated, by string, now time.Time) 
 
 type recordMatch struct {
 	record  model.WorkloadUnit
-	service *Service // nil when reason says why not
-	reason  string
+	service *Service // the one it names, if exactly one is there
+	reason  string   // why it cannot be declared from the record now, or ""
 }
 
-// matchRecords looks for the services that the WorkloadUnits outside the ledger
-// name. A record made from the roster holds the LocalName, which is unique on its
-// node. Older records hold unit names with and without ".service", and process
-// names the kernel cut at 15 characters. The first rule that matches anything on
-// the node decides, and only when it matches one service.
+// matchRecords looks for the services that WorkloadUnits name. A record made
+// from the roster holds the LocalName, which is unique on its node. Older records
+// hold unit names with and without ".service", and process names the kernel cut
+// at 15 characters. The first rule that matches anything on the node decides, and
+// only when it matches one service.
 func matchRecords(nodes []model.Node, snap graph.NodeSnapshot, all []Service, ledger store.ServiceLedger, records []model.WorkloadUnit, resolveNodeID func(string) string) []recordMatch {
-	records = slices.DeleteFunc(slices.Clone(records), func(w model.WorkloadUnit) bool {
-		_, done := ledger.Migrated[w.ID]
-		return done
-	})
+	records = slices.Clone(records)
 	if len(records) == 0 {
 		return nil
 	}
@@ -133,7 +139,7 @@ func matchRecords(nodes []model.Node, snap graph.NodeSnapshot, all []Service, le
 	for i := range all {
 		byNode[all[i].NodeID] = append(byNode[all[i].NodeID], &all[i])
 	}
-	lists := ListsOf(nodes, snap, all)
+	lists := ListsOf(nodes, snap)
 	taken := map[string]bool{}
 	for _, key := range ledger.Migrated {
 		taken[key] = true
@@ -159,8 +165,8 @@ func matchRecords(nodes []model.Node, snap graph.NodeSnapshot, all []Service, le
 		if !watched[nodeID] {
 			return nil, PendingNoNode
 		}
-		_, units := lists[nodeSource{nodeID, SourceUnits}]
-		_, containers := lists[nodeSource{nodeID, SourceContainers}]
+		_, units := lists.source(nodeID, SourceUnits)
+		_, containers := lists.source(nodeID, SourceContainers)
 		for i, rule := range rules {
 			var found []*Service
 			for _, s := range byNode[nodeID] {
@@ -169,7 +175,7 @@ func matchRecords(nodes []model.Node, snap graph.NodeSnapshot, all []Service, le
 				}
 			}
 			switch {
-			case len(found) == 0 && i == 0 && !(units && containers):
+			case len(found) == 0 && i == 0 && (units != "" || containers != ""):
 				// The looser rules choose by what else is there, which only whole
 				// lists say.
 				return nil, PendingNotFresh
@@ -177,15 +183,20 @@ func matchRecords(nodes []model.Node, snap graph.NodeSnapshot, all []Service, le
 				continue
 			case len(found) > 1:
 				return nil, PendingAmbiguous
-			case !found[0].known:
-				return nil, PendingNotFresh
-			case found[0].isJob():
-				return nil, PendingJob
 			case taken[LedgerKey(found[0].ID)]:
 				return nil, PendingDuplicate
 			}
-			taken[LedgerKey(found[0].ID)] = true
-			return found[0], ""
+			s := found[0]
+			taken[LedgerKey(s.ID)] = true
+			switch {
+			case s.Doubt() != "":
+				return s, PendingNotFresh
+			case s.isJob():
+				return s, PendingJob
+			case !s.Up():
+				return s, PendingNotRunning
+			}
+			return s, ""
 		}
 		return nil, PendingNoMatch
 	}
@@ -208,24 +219,42 @@ func nameRecords(nodes []model.Node, r roster, host Host) []PendingRecord {
 		visible[n.ID] = true
 	}
 	byKey := map[string]string{}
-	var open []model.WorkloadUnit
+	var open, planned []model.WorkloadUnit
 	for _, w := range host.WorkloadUnits() {
-		if key, done := r.ledger.Migrated[w.ID]; done {
+		if key := r.ledger.Migrated[w.ID]; key != "" {
 			byKey[key] = w.ID
-		} else if visible[resolveNodeID(w.Placement.NodeID)] {
+		} else if !visible[resolveNodeID(w.Placement.NodeID)] {
+			continue
+		} else if w.Origin == model.WorkloadOriginAdopted {
 			open = append(open, w)
+		} else {
+			planned = append(planned, w)
 		}
 	}
 	for _, m := range matchRecords(nodes, r.snap, r.all, r.ledger, open, resolveNodeID) {
 		if m.service != nil {
-			m.service.WorkloadID, m.reason = m.record.ID, PendingConfirmation
+			m.service.WorkloadID = m.record.ID
+			switch alone := migrates(m.record, r.ledger); {
+			case !alone && m.service.Declaration != nil:
+				continue // the operator signed it
+			case !alone:
+				m.reason = PendingSignature
+			case m.reason == "":
+				m.reason = PendingConfirmation
+			}
 		}
 		pending = append(pending, PendingRecord{WorkloadID: m.record.ID, NodeID: resolveNodeID(m.record.Placement.NodeID),
 			Name: m.record.Name, ServiceUnitName: m.record.ServiceUnitName, Reason: m.reason})
 	}
+	// A record that nobody adopted names its service and waits for nothing.
+	for _, m := range matchRecords(nodes, r.snap, r.all, r.ledger, planned, resolveNodeID) {
+		if m.service != nil && m.service.WorkloadID == "" {
+			m.service.WorkloadID = m.record.ID
+		}
+	}
 	for _, list := range [][]Service{r.all, r.absent} {
 		for i := range list {
-			if id := byKey[LedgerKey(list[i].ID)]; id != "" && list[i].Declaration != nil {
+			if id := byKey[LedgerKey(list[i].ID)]; id != "" {
 				list[i].WorkloadID = id
 			}
 		}
@@ -233,7 +262,7 @@ func nameRecords(nodes []model.Node, r roster, host Host) []PendingRecord {
 	return pending
 }
 
-// strayRecords lists the WorkloadUnits that name no existing node.
+// strayRecords lists the adopted records that name no existing node.
 func strayRecords(host Host, ledger store.ServiceLedger) []PendingRecord {
 	exists := map[string]bool{}
 	for _, n := range host.Nodes() {
@@ -242,7 +271,7 @@ func strayRecords(host Host, ledger store.ServiceLedger) []PendingRecord {
 	var out []PendingRecord
 	for _, w := range host.WorkloadUnits() {
 		nodeID := host.ResolveNodeID(w.Placement.NodeID)
-		if _, done := ledger.Migrated[w.ID]; done || exists[nodeID] {
+		if w.Origin != model.WorkloadOriginAdopted || ledger.Migrated[w.ID] != "" || exists[nodeID] {
 			continue
 		}
 		reason := PendingNoNode

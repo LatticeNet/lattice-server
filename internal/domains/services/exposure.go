@@ -37,8 +37,10 @@ func NamedPorts(ledger store.ServiceLedger, nodeID string) (Named, bool) {
 // does not settle that.
 func (n Named) Unexpected(s *Service) (ports []string, settled bool) {
 	switch {
-	case !s.known || s.Truncated:
+	case s.Doubt() != "":
 		return nil, false
+	case s.Active == "deactivating":
+		return nil, false // on its way down, or half of a restart
 	case s.Health == HealthStopped, s.Health == HealthFailed:
 		return nil, true
 	case !s.Up():
@@ -50,9 +52,6 @@ func (n Named) Unexpected(s *Service) (ports []string, settled bool) {
 	}
 	named := n.baseline.SystemListen[s.localKey()]
 	if d, ok := n.ledger.Declarations[LedgerKey(s.ID)]; ok && d.State == store.ServiceDeclared {
-		if d.Snapshot.Listen == nil {
-			return nil, false // signed while the agent had cut the list
-		}
 		named = d.Snapshot.Listen
 	}
 	names := widths{}

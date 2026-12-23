@@ -14,7 +14,6 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
-	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 // call sends an operator's request with a session that has not expired.
@@ -504,9 +503,20 @@ func TestAPortHasToBeThereTwice(t *testing.T) {
 	f.signBaseline("node-a")
 	for i := range 6 {
 		f.units("node-a", listening("ftp.service", "tcp/*:21", fmt.Sprintf("tcp/*:%d", 40000+7*i)))
-		got := f.minute()
-		if slices.ContainsFunc(got, func(m string) bool { return strings.HasPrefix(m, "exposure.") }) {
-			t.Fatalf("scan %d: %q", i, got)
+		f.sent(fmt.Sprintf("scan %d", i), f.minute())
+	}
+	// One of them stays. The ones that come and go beside it change nothing, and
+	// neither do they keep the incident open.
+	for i := range 4 {
+		f.units("node-a", listening("ftp.service", "tcp/*:21", "tcp/*:50000", fmt.Sprintf("tcp/*:%d", 40000+7*i)))
+		if got := f.minute(); len(got) != map[bool]int{true: 1}[i == 1] {
+			t.Fatalf("with a port that stays, scan %d: %q", i, got)
+		}
+	}
+	for i := range 4 {
+		f.units("node-a", listening("ftp.service", "tcp/*:21", fmt.Sprintf("tcp/*:%d", 41000+7*i)))
+		if got := f.minute(); len(got) != map[bool]int{true: 1}[i == 1] {
+			t.Fatalf("it is gone, scan %d: %q", i, got)
 		}
 	}
 }
@@ -527,10 +537,9 @@ func TestAPoolOfAThousandPorts(t *testing.T) {
 	f.units("node-a", cut)
 	f.sent("cut by the agent", f.minutes(4))
 	f.balance("cut by the agent", "node-a/systemd/pool.service", services.BalanceUnknown)
-	f.sign("node-a/systemd/pool.service")
-	f.units("node-a", pool("tcp/0.0.0.0:20000-20999", "tcp/0.0.0.0:1"))
-	f.sent("signed while it was cut", f.minutes(4))
-	f.balance("signed while it was cut", "node-a/systemd/pool.service", services.BalanceUnknown)
+	f.units("node-a", pool("tcp/0.0.0.0:20000-20999"))
+	f.sent("whole again", f.minutes(4))
+	f.balance("whole again", "node-a/systemd/pool.service", services.BalanceOK)
 }
 
 func workloadRecord(id, name, node, service string, at time.Time) model.WorkloadUnit {
@@ -540,18 +549,13 @@ func workloadRecord(id, name, node, service string, at time.Time) model.Workload
 
 func TestMigrationOfOldRecords(t *testing.T) {
 	f := newAttentionFixture(t, "node-a", "node-b")
-	for _, w := range []model.WorkloadUnit{
+	f.oldRecords(
 		workloadRecord("wl_web", "Shop front", "node-a", "web", time.Time{}),
 		workloadRecord("wl_again", "The same", "node-a", "web.service", time.Time{}),
 		workloadRecord("wl_absent", "Gone", "node-a", "absent.service", time.Time{}),
 		workloadRecord("wl_silent", "Silent", "node-b", "api.service", time.Time{}),
 		workloadRecord("wl_nowhere", "Nowhere", "node-x", "api.service", time.Time{}),
-	} {
-		if _, err := f.store.UpsertWorkloadUnit(w); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Millisecond) // the store stamps the creation, and the older record wins
-	}
+	)
 	records := f.store.WorkloadUnits()
 	pending := func(when string, want map[string]string) {
 		t.Helper()
@@ -570,7 +574,10 @@ func TestMigrationOfOldRecords(t *testing.T) {
 	f.containers("node-a")
 	// The first report falls into a restart, and its snapshot would be wrong.
 	f.units("node-a", with(listening("web.service"), `{"active":"inactive","sub":"dead"}`), running("other.service"))
-	f.minute()
+	f.minutes(3)
+	if n := len(f.store.ServiceLedger().Declarations); n != 0 {
+		t.Fatalf("%d declarations of a service that does not run", n)
+	}
 	f.units("node-a", listening("web.service", "tcp/127.0.0.1:7001"), running("other.service"))
 	f.minute()
 	pending("one report like this", map[string]string{"wl_web": "waits_for_second_report", "wl_again": "declared_by_another_record", "wl_absent": "no_match",
@@ -603,29 +610,21 @@ func TestMigrationOfOldRecords(t *testing.T) {
 	pending("the silent node came back", want)
 }
 
-// The server before this one drops the ledger and keeps the records.
+// The server before this one drops the ledger and keeps the records, also those
+// that it makes itself.
 func TestTheLedgerAfterThePreviousServerRan(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", listening("web.service", "tcp/*:80"), listening("api.service", "tcp/*:81"))
 	f.containers("node-a")
 	f.minute()
-	var adopted model.WorkloadUnit
-	if status := f.call(http.MethodPost, "/api/cloud/adopt", map[string]string{"node_id": "node-a", "service_unit_name": "web.service", "name": "Front"}, &adopted); status != http.StatusOK {
-		t.Fatalf("adopt = %d", status)
-	}
-	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceOK || s.WorkloadID != adopted.ID || s.Declaration.SignedBy == services.MigratedBy {
-		t.Fatalf("an adopted service: %+v", s)
-	}
+	f.adopt("web.service")
 	f.signBaseline("node-a")
 	f.units("node-a", listening("web.service", "tcp/*:80"), listening("api.service", "tcp/*:82"), looseProcess("nc", "tcp/*:4444"))
 	f.sent("open", f.minutes(2), "exposure.unexpected: 2 services listen on an undeclared port")
 
-	if err := f.store.UpdateServiceLedger(func(l *store.ServiceLedger) error { *l = store.ServiceLedger{}; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	f.restart()
+	f.oldRecords()
 	f.sent("handed back", f.minutes(5), "exposure.closed: 2 services with an undeclared port retired")
-	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceOK || s.Declaration.Name != "Front" {
+	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceOK || s.Declaration.SignedBy != services.MigratedBy {
 		t.Fatalf("the adopted service: %+v", s)
 	}
 	f.balance("signed without a record", "node-a/systemd/api.service", services.BalanceUndeclared)
@@ -654,7 +653,7 @@ func TestDeclareAnswersEachItem(t *testing.T) {
 
 	var one declareAnswer
 	if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{stale}, "name": "Front"}, &one); status != http.StatusConflict ||
-		one.Error.Code != "changed" || one.Results[0].ObservedHash != hash["service:node-a/systemd/web.service"] || !slices.Equal(one.Results[0].Observed.Listen, []string{"tcp/*:80"}) {
+		one.Error.Code != "changed" || one.Results[0].ObservedHash != hash["service:node-a/systemd/web.service"] || !slices.Equal(one.Results[0].Proposed.Listen, []string{"tcp/*:80"}) {
 		t.Fatalf("a hash of something else = %d %+v", status, one)
 	}
 	if n := len(f.store.ServiceLedger().Declarations); n != 0 {
@@ -681,7 +680,7 @@ func TestDeclareAnswersEachItem(t *testing.T) {
 	for _, r := range out.Results {
 		got = append(got, fmt.Sprintf("%d %s", r.Status, r.Error))
 	}
-	if want := []string{"200 ", "200 ", "400 repeated", "409 no_current_evidence", "404 not_found", "409 packaged_job", "404 not_found"}; status != http.StatusMultiStatus || !slices.Equal(got, want) {
+	if want := []string{"200 ", "200 ", "400 repeated", "409 node_silent", "404 not_found", "409 packaged_job", "404 not_found"}; status != http.StatusMultiStatus || !slices.Equal(got, want) {
 		t.Fatalf("declare = %d %q, want %q", status, got, want)
 	}
 	if n := audits() - before; n != 2 {
@@ -723,6 +722,9 @@ func TestSigningKeepsToTheNodesOfTheToken(t *testing.T) {
 		defer res.Body.Close()
 		var raw json.RawMessage
 		_ = json.NewDecoder(res.Body).Decode(&raw)
+		if token == write && strings.Contains(string(raw), "snapshot") {
+			t.Errorf("%s %s tells a caller without node:read what is signed: %s", method, path, raw)
+		}
 		return res.StatusCode, string(raw)
 	}
 	hashOf := map[string]string{}
@@ -732,11 +734,17 @@ func TestSigningKeepsToTheNodesOfTheToken(t *testing.T) {
 	if status, _ := try(write, http.MethodPost, "/api/services/declare", map[string]any{"items": []any{item("node-a")}}); status != http.StatusOK {
 		t.Errorf("its own node = %d", status)
 	}
+	if status, _ := try(write, http.MethodPost, "/api/services/retire", map[string]string{"id": item("node-a")["id"]}); status != http.StatusOK {
+		t.Errorf("retiring on its own node = %d", status)
+	}
+	for _, b := range f.ledger("").Baselines {
+		hashOf[b.NodeID] = b.Hash
+	}
 	if status, _ := try(write, http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a", "hash": hashOf["node-a"]}); status != http.StatusOK {
 		t.Errorf("the baseline of its own node = %d", status)
 	}
 	// Without node:read a wrong hash does not tell what runs.
-	if status, body := try(write, http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": item("node-a")["id"]}}}); status != http.StatusConflict || strings.Contains(body, "observed") {
+	if status, body := try(write, http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": item("node-a")["id"]}}}); status != http.StatusConflict || strings.Contains(body, "proposed") {
 		t.Errorf("a wrong hash = %d %s", status, body)
 	}
 	if status, body := try(write, http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a"}); status != http.StatusConflict || strings.Contains(body, "observed") {
@@ -772,7 +780,7 @@ func TestABaselineIsSignedOnlyAsShown(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", listening("web.service", "tcp/*:80"))
 	f.minute()
-	if b := f.ledger("").Baselines[0]; b.Hash != "" || b.Reason != "no_current_evidence" {
+	if b := f.ledger("").Baselines[0]; b.Hash != "" || b.Reason != "source_silent" {
 		t.Fatalf("without the containers: %+v", b)
 	}
 	f.containers("node-a")
@@ -818,9 +826,7 @@ func TestDeclarationsFollowARekeyedNode(t *testing.T) {
 // Everything the console shows comes back from the state and the next reports.
 func TestARebuiltGraphGivesTheSameAnswers(t *testing.T) {
 	f := newAttentionFixture(t, "node-a", "node-b")
-	if _, err := f.store.UpsertWorkloadUnit(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{})); err != nil {
-		t.Fatal(err)
-	}
+	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}))
 	f.units("node-a", listening("web.service", "tcp/*:80"), running("api.service"), running("off.service"))
 	f.containers("node-a", composeService("shop", "web", "example/web:1", "active", "running"))
 	f.units("node-b", running("web.service"))

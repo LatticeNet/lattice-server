@@ -9,23 +9,20 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
-	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 // MaxSigned bounds one request to sign services.
 const MaxSigned = 500
 
-// Why a signature was refused. The console translates the codes, so they are
-// wire values.
+// Why a signature was refused, beside the reasons of the evidence (ReasonNodeSilent
+// and so on). The console translates the codes, so they are wire values.
 const (
 	RefusedForbidden   = "forbidden"
 	RefusedNotFound    = "not_found"
 	RefusedRepeated    = "repeated"
-	RefusedChanged     = "changed"             // something else runs than what was shown
-	RefusedNoEvidence  = "no_current_evidence" // stale, or never reported
-	RefusedCut         = "list_cut"            // the node runs more than an agent reports
-	RefusedJob         = "packaged_job"        // listed only while it works, see isJob
+	RefusedChanged     = "changed"      // the service or its declaration is not what was shown
+	RefusedJob         = "packaged_job" // listed only while it works, see isJob
 	RefusedNotDeclared = "not_declared"
 )
 
@@ -50,19 +47,28 @@ type SignItem struct {
 	ObservedHash string `json:"observed_hash"`
 }
 
-// SignResult answers one SignItem. When something else runs than what was shown,
-// it carries what runs now.
+// SignResult answers one SignItem. When it is refused because something else
+// would be signed than what was shown, it carries that.
 type SignResult struct {
-	ID           string                 `json:"id"`
-	NodeID       string                 `json:"-"`
-	Status       int                    `json:"status"`
-	Error        string                 `json:"error,omitempty"`
-	Declaration  *Declaration           `json:"declaration,omitempty"`
-	ObservedHash string                 `json:"observed_hash,omitempty"`
-	Observed     *store.ServiceSnapshot `json:"observed,omitempty"`
+	ID           string       `json:"id"`
+	NodeID       string       `json:"-"`
+	Status       int          `json:"status"`
+	Error        string       `json:"error,omitempty"`
+	Declaration  *Declaration `json:"declaration,omitempty"`
+	ObservedHash string       `json:"observed_hash,omitempty"`
+	Proposed     *Proposal    `json:"proposed,omitempty"`
 }
 
 func (r *SignResult) refuse(status int, code string) { r.Status, r.Error = status, code }
+
+// view is a declaration as the signer may see it.
+func (by Signer) view(d store.ServiceDeclaration) *Declaration {
+	v := viewOf(d)
+	if !by.MayRead(d.NodeID) {
+		v.Snapshot = nil
+	}
+	return v
+}
 
 // SplitID takes the id of a service apart.
 func SplitID(id string) (nodeID, service string, ok bool) {
@@ -115,23 +121,21 @@ func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, na
 				res.refuse(http.StatusNotFound, RefusedNotFound)
 				continue
 			}
-			snapshot, ok := s.snapshot()
-			if !ok {
-				res.refuse(http.StatusConflict, RefusedNoEvidence)
+			if reason := s.refusal(); reason != "" {
+				res.refuse(http.StatusConflict, reason)
 				continue
 			}
-			if hash := snapshotHash(snapshot); hash != items[i].ObservedHash {
+			// Against the declaration as it is now: one that was retired or signed
+			// since the answer was shown is not replaced unseen.
+			proposal := s.propose(*l)
+			if hash := proposal.hash(); hash != items[i].ObservedHash {
 				res.refuse(http.StatusConflict, RefusedChanged)
 				if by.MayRead(s.NodeID) {
-					res.ObservedHash, res.Observed = hash, &snapshot
+					res.ObservedHash, res.Proposed = hash, &proposal
 				}
 				continue
 			}
-			if s.isJob() {
-				res.refuse(http.StatusConflict, RefusedJob)
-				continue
-			}
-			res.Declaration = viewOf(sign(l, s, snapshot, name, note, by.Name, by.Now))
+			res.Declaration = by.view(sign(l, s, proposal.ServiceSnapshot, name, note, by.Name, by.Now))
 			res.Status, signed = http.StatusOK, true
 		}
 		if !signed {
@@ -185,7 +189,7 @@ func Retire(host SignHost, by Signer, id, note string) (*Declaration, error) {
 		}
 		d.State, d.Note, d.Version, d.SignedBy, d.SignedAt = store.ServiceRetired, note, d.Version+1, by.Name, by.Now
 		l.Declarations[LedgerKey(id)] = d
-		out = viewOf(d)
+		out = by.view(d)
 		return nil
 	})
 	return out, err
@@ -202,39 +206,6 @@ func Undeclare(host SignHost, id string) error {
 	})
 }
 
-// Adopt declares the service that a WorkloadUnit names, at the request of an
-// operator who is looking at it. It reports false when the record stays pending.
-func Adopt(ctx context.Context, host SignHost, by Signer, record model.WorkloadUnit) (store.ServiceDeclaration, bool, error) {
-	nodeID := host.ResolveNodeID(record.Placement.NodeID)
-	nodes := visibleNodes(host, func(id string) bool { return id == nodeID })
-	r, err := read(ctx, host, nodes)
-	if err != nil {
-		return store.ServiceDeclaration{}, false, err
-	}
-	// The record may have become a declaration that was removed since.
-	ledger := r.ledger
-	ledger.Migrated = map[string]string{}
-	matches := matchRecords(nodes, r.snap, r.all, ledger, []model.WorkloadUnit{record}, host.ResolveNodeID)
-	if len(matches) == 0 || matches[0].service == nil || matches[0].service.isJob() {
-		return store.ServiceDeclaration{}, false, nil
-	}
-	s := matches[0].service
-	snapshot, ok := s.snapshot()
-	if !ok {
-		return store.ServiceDeclaration{}, false, nil
-	}
-	var signed []store.ServiceDeclaration
-	err = host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
-		delete(l.Migrated, record.ID)
-		signed = Migrate(l, []Migrated{{WorkloadID: record.ID, Service: *s, Name: record.Name, Snapshot: snapshot}}, by.Name, by.Now)
-		return nil
-	})
-	if err != nil || len(signed) == 0 {
-		return store.ServiceDeclaration{}, false, err
-	}
-	return signed[0], true, nil
-}
-
 // Baseline is the state of the baseline of one node, and what a signature would
 // accept now.
 type Baseline struct {
@@ -242,22 +213,51 @@ type Baseline struct {
 	NodeName string     `json:"node_name"`
 	SignedBy string     `json:"signed_by,omitempty"`
 	SignedAt *time.Time `json:"signed_at,omitempty"`
-	// Hash names everything the node runs now. Without it, Reason says why
+	// Hash names everything a signature would cover. Without it, Reason says why
 	// nothing can be signed.
 	Hash   string `json:"hash,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	// Services counts what would be declared.
 	Services int `json:"services"`
+	// Reactivates names the services among them that are retired now.
+	Reactivates []string `json:"reactivates,omitempty"`
+	// LeftOut names the services that would not be covered.
+	LeftOut []LeftOut `json:"left_out,omitempty"`
+}
+
+// LeftOut is a service on whose ports the evidence is not complete. A baseline
+// that covered it would say that its ports are known.
+type LeftOut struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
+// What a baseline does with the declaration of one service.
+const (
+	ActionSign       = "sign"       // there is none
+	ActionRenew      = "renew"      // it differs from what runs
+	ActionKeep       = "keep"       // it says what runs
+	ActionReactivate = "reactivate" // it says that the service should be gone
+)
+
+// BaselineItem is one service that a baseline declares. ObservedHash is that of
+// its Proposal, and with it stands for the declaration that is replaced.
+type BaselineItem struct {
+	ID           string `json:"id"`
+	ObservedHash string `json:"observed_hash"`
+	Action       string `json:"action"`
+
+	service  *Service
+	snapshot store.ServiceSnapshot
 }
 
 // BaselineOffer is what a signature of a baseline covers.
 type BaselineOffer struct {
-	Hash     string     `json:"hash"`
-	Services []SignItem `json:"services"`
+	Hash     string         `json:"hash"`
+	Services []BaselineItem `json:"services"`
 	// SystemListen is where the parts of the system listen beyond loopback.
 	SystemListen map[string][]string `json:"system_listen"`
-
-	signed []*Service
+	LeftOut      []LeftOut           `json:"left_out"`
 }
 
 func baselinesOf(nodes []model.Node, r roster) []Baseline {
@@ -266,65 +266,65 @@ func baselinesOf(nodes []model.Node, r roster) []Baseline {
 	for i := range r.all {
 		byNode[r.all[i].NodeID] = append(byNode[r.all[i].NodeID], &r.all[i])
 	}
-	coverage := coverageByNode(nodes, r.snap)
+	lists := ListsOf(nodes, r.snap)
 	for _, n := range nodes {
 		b := Baseline{NodeID: n.ID, NodeName: n.EffectiveDisplayName()}
 		if signed, ok := r.ledger.Baselines[n.ID]; ok {
 			b.SignedBy, b.SignedAt = signed.SignedBy, &signed.SignedAt
 		}
-		offer, reason := offerOf(byNode[n.ID], coverage[n.ID])
-		b.Hash, b.Reason, b.Services = offer.Hash, reason, len(offer.Services)
-		out = append(out, b)
-	}
-	return out
-}
-
-func coverageByNode(nodes []model.Node, snap graph.NodeSnapshot) map[string]map[string]string {
-	out := map[string]map[string]string{}
-	for _, c := range CoverageOf(nodes, snap) {
-		if out[c.NodeID] == nil {
-			out[c.NodeID] = map[string]string{}
+		offer, reason := offerOf(n.ID, byNode[n.ID], lists, r.ledger)
+		b.Hash, b.Reason, b.Services, b.LeftOut = offer.Hash, reason, len(offer.Services), offer.LeftOut
+		for _, item := range offer.Services {
+			if item.Action == ActionReactivate {
+				b.Reactivates = append(b.Reactivates, item.ID)
+			}
 		}
-		out[c.NodeID][c.Source] = c.Status
+		out = append(out, b)
 	}
 	return out
 }
 
 // offerOf gathers what runs on one node. A baseline says that nothing else runs,
 // so it takes both lists, current and whole.
-func offerOf(all []*Service, coverage map[string]string) (BaselineOffer, string) {
+func offerOf(nodeID string, all []*Service, lists Lists, ledger store.ServiceLedger) (BaselineOffer, string) {
 	for _, source := range []string{SourceUnits, SourceContainers} {
-		switch coverage[source] {
-		case CoverageFresh:
-		case CoveragePartial:
-			return BaselineOffer{}, RefusedCut
-		default:
-			return BaselineOffer{}, RefusedNoEvidence
+		if _, reason := lists.source(nodeID, source); reason != "" {
+			return BaselineOffer{}, reason
 		}
 	}
-	offer := BaselineOffer{Services: []SignItem{}, SystemListen: map[string][]string{}}
+	offer := BaselineOffer{Services: []BaselineItem{}, SystemListen: map[string][]string{}, LeftOut: []LeftOut{}}
 	for _, s := range all {
-		snapshot, ok := s.snapshot()
-		if !ok {
-			continue // on a current list, in a state nobody here knows
-		}
 		switch {
+		case s.gap != "":
+			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, s.gap})
 		case s.System || s.isJob():
-			if open := beyondLoopback(snapshot.Listen); len(open) > 0 {
+			if open := beyondLoopback(portsOf(s.Ports).list()); len(open) > 0 {
 				offer.SystemListen[s.localKey()] = open
 			}
 		case s.Up():
-			offer.Services = append(offer.Services, SignItem{s.ID, snapshotHash(snapshot)})
-			offer.signed = append(offer.signed, s)
+			p := s.propose(ledger)
+			item := BaselineItem{ID: s.ID, ObservedHash: p.hash(), Action: ActionSign, service: s, snapshot: p.ServiceSnapshot}
+			if d, ok := ledger.Declarations[LedgerKey(s.ID)]; ok {
+				switch {
+				case d.State == store.ServiceRetired:
+					item.Action = ActionReactivate
+				case hashOf(d.Snapshot) == hashOf(p.ServiceSnapshot):
+					item.Action = ActionKeep
+				default:
+					item.Action = ActionRenew
+				}
+			}
+			offer.Services = append(offer.Services, item)
 		}
 	}
-	offer.Hash = hashOf([]any{offer.Services, offer.SystemListen})
+	offer.Hash = hashOf([]any{offer.Services, offer.SystemListen, offer.LeftOut})
 	return offer, ""
 }
 
 // SignBaseline declares everything the node runs apart from parts of the system
-// and remembers where those listen. When something else runs than what hash
-// names, it returns the refusal and, when evidence allows, the new offer.
+// and remembers where those listen. When a signature would do something else than
+// what hash names, it returns the refusal and, when evidence allows, the new
+// offer.
 func SignBaseline(ctx context.Context, host SignHost, by Signer, nodeID, hash string) (signed []store.ServiceDeclaration, offer BaselineOffer, refused string, err error) {
 	nodes := visibleNodes(host, func(id string) bool { return id == nodeID })
 	r, err := read(ctx, host, nodes)
@@ -335,27 +335,28 @@ func SignBaseline(ctx context.Context, host SignHost, by Signer, nodeID, hash st
 	for i := range r.all {
 		all[i] = &r.all[i]
 	}
-	offer, refused = offerOf(all, coverageByNode(nodes, r.snap)[nodeID])
-	if refused == "" && offer.Hash != hash {
-		refused = RefusedChanged
-	}
-	if refused != "" {
-		return nil, offer, refused, nil
-	}
+	lists := ListsOf(nodes, r.snap)
 	err = host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
 		signed = nil
-		for i, s := range offer.signed {
-			d, ok := l.Declarations[LedgerKey(s.ID)]
-			if ok && d.State == store.ServiceDeclared && snapshotHash(d.Snapshot) == offer.Services[i].ObservedHash {
-				continue // signed as it runs
+		// Against the declarations as they are now, not as they were read.
+		if offer, refused = offerOf(nodeID, all, lists, *l); refused == "" && offer.Hash != hash {
+			refused = RefusedChanged
+		}
+		if refused != "" {
+			return errNothingSigned
+		}
+		for _, item := range offer.Services {
+			if item.Action != ActionKeep {
+				signed = append(signed, sign(l, item.service, item.snapshot, nil, nil, by.Name, by.Now))
 			}
-			snapshot, _ := s.snapshot()
-			signed = append(signed, sign(l, s, snapshot, nil, nil, by.Name, by.Now))
 		}
 		l.Baselines[nodeID] = store.ServiceBaseline{NodeID: nodeID, SignedBy: by.Name, SignedAt: by.Now, SystemListen: offer.SystemListen}
 		return nil
 	})
-	return signed, offer, "", err
+	if errors.Is(err, errNothingSigned) {
+		err = nil
+	}
+	return signed, offer, refused, err
 }
 
 // ErrNoBaseline answers the removal of a baseline that does not exist.

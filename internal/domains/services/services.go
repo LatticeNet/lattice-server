@@ -106,19 +106,30 @@ type Service struct {
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Links          []Link     `json:"links"`
 
-	Balance     string       `json:"balance"`
+	Balance string `json:"balance"`
+	// BalanceReason says why Balance is BalanceUnknown.
+	BalanceReason string `json:"balance_reason,omitempty"`
+
 	Drift       []Difference `json:"drift,omitempty"`
 	Declaration *Declaration `json:"declaration,omitempty"`
-	// ObservedHash names what a signature would accept now. It is empty when
-	// there is nothing current to sign.
-	ObservedHash string `json:"observed_hash,omitempty"`
+	// Proposed is what a signature would say now, and ObservedHash is its hash.
+	// Without them the service cannot be signed, for SignableReason.
+	Signable       bool      `json:"signable"`
+	SignableReason string    `json:"signable_reason,omitempty"`
+	Proposed       *Proposal `json:"proposed,omitempty"`
+	ObservedHash   string    `json:"observed_hash,omitempty"`
 
 	// Provides is what the machine loses without the service, in words.
 	Provides string `json:"-"`
 	// Oneshot is a unit that runs a job and ends.
 	Oneshot bool `json:"-"`
-	// known says that all three facts of the service are current.
-	known bool
+	// Scan is the report the row comes from, or the last one of the list that does
+	// not have the service.
+	Scan Scan `json:"-"`
+	// gap is what the evidence about this service lacks, and listCut says that
+	// other services may be missing from its list. See Doubt.
+	gap     string
+	listCut bool
 	// expects are the public ports the catalogue names.
 	expects []int
 }
@@ -156,7 +167,10 @@ type Totals struct {
 	// How the services compare with what was signed. The first four count every
 	// declaration, also of a part of the system. A service that is gone is counted
 	// here and in no other number.
-	Declared   int `json:"declared"`
+	Declared int `json:"declared"`
+	// DeclaredUnknown is the part of Declared about which nothing is known now.
+	DeclaredUnknown int `json:"declared_unknown"`
+
 	Drifted    int `json:"drifted"`
 	Gone       int `json:"gone"`
 	Returned   int `json:"returned"`
@@ -196,9 +210,10 @@ func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Qu
 		return Report{}, err
 	}
 	for i := range r.all {
-		if snapshot, ok := r.all[i].snapshot(); ok {
-			r.all[i].ObservedHash = snapshotHash(snapshot)
-		}
+		r.all[i].offer(r.ledger)
+	}
+	for i := range r.absent {
+		r.absent[i].SignableReason = RefusedNotFound
 	}
 	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, r.snap), Baselines: baselinesOf(nodes, r), Pending: r.pending}
 	if q.Fleet {
@@ -311,6 +326,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	for _, n := range nodes {
 		names[n.ID] = n.EffectiveDisplayName()
 	}
+	lists := ListsOf(nodes, snap)
 
 	out := make([]Service, 0, len(snap.Entities))
 	for _, e := range snap.Entities {
@@ -336,7 +352,8 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.Origin = cmp.Or(svc.Origin, spec.Origin)
 		}
 		var listen listenFact
-		knowsPorts := fresh(facts[factKey{e.ID, factListen}], &listen)
+		knowsListen := fresh(facts[factKey{e.ID, factListen}], &listen)
+		knowsPorts := knowsListen
 		var state stateFact
 		stateRecord, reported := facts[factKey{e.ID, factState}]
 		if reported {
@@ -347,7 +364,6 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 				state.Active, listen.Ports = "active", state.OldPorts
 			}
 			svc.Health = healthOf(state.Active, state.Sub)
-			svc.known = knowsSpec && knowsPorts && svc.Health != HealthUnknown
 			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
 			svc.Restarts, svc.Count, svc.Replicas, svc.ExitCode = state.Restarts, state.Count, state.Replicas, state.ExitCode
 			knowsPorts = true // the same batch would have listed them
@@ -359,6 +375,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.UDPHigh, svc.Truncated = listen.UDPHigh, listen.Truncated
 			svc.Exposure = exposureOf(svc.Ports)
 		}
+		svc.judge(lists, e.Source[strings.LastIndexByte(e.Source, '/')+1:], knowsSpec && knowsListen && svc.Health != HealthUnknown)
 		out = append(out, svc)
 	}
 	sortServices(out)
@@ -450,6 +467,9 @@ func CoverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 func (t *Totals) weigh(s Service) {
 	if s.Ownership == OwnershipDeclared {
 		t.Declared++
+		if s.Balance == BalanceUnknown {
+			t.DeclaredUnknown++
+		}
 	}
 	switch s.Balance {
 	case BalanceDrifted:

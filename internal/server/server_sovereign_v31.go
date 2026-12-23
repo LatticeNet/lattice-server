@@ -410,6 +410,10 @@ func (s *Server) handleNodeAssessment(w http.ResponseWriter, r *http.Request, p 
 	}
 }
 
+// handleCloudAdopt keeps a record that names a service. It signs nothing: that
+// takes the hash of what the operator was shown (/api/services/declare), and
+// until then the record is listed as pending. A record that exists is returned
+// as it is.
 func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -448,7 +452,6 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 	// Adopting twice, after a retry or in two windows, is one record.
 	for _, wl := range s.store.WorkloadUnits() {
 		if wl.Origin == model.WorkloadOriginAdopted && wl.ServiceUnitName == unit && s.store.ResolveNodeID(wl.Placement.NodeID) == nodeID {
-			s.declareAdopted(r.Context(), p, wl)
 			writeJSON(w, http.StatusOK, wl)
 			return
 		}
@@ -508,7 +511,6 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 		Decision: "allow",
 		Metadata: map[string]string{"workload_id": saved.ID, "service": unit},
 	})
-	s.declareAdopted(r.Context(), p, saved)
 	writeJSON(w, http.StatusOK, saved)
 }
 

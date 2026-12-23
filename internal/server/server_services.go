@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -19,10 +20,26 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
-// serviceHost gives the services domain the state it reads.
+// serviceHost gives the services domain the state it reads and signs.
 type serviceHost struct {
 	*store.Store
-	graph *graph.Store
+	graph  *graph.Store
+	logger *log.Logger
+}
+
+func (s *Server) serviceHost() serviceHost { return serviceHost{s.store, s.graphStore, s.logger} }
+
+// UpdateServiceLedger reports a change that is stored as stored, as the guard
+// reality route does: it is in effect and a restart reads it, so the caller is
+// answered and the audit written. Readiness says that the directory of the state
+// was not synced.
+func (h serviceHost) UpdateServiceLedger(change func(*store.ServiceLedger) error) error {
+	err := h.Store.UpdateServiceLedger(change)
+	if errors.Is(err, store.ErrServiceLedgerDurabilityDegraded) {
+		h.logger.Printf("services: %v", err)
+		return nil
+	}
+	return err
 }
 
 func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
@@ -53,7 +70,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 	}
-	report, err := services.List(r.Context(), serviceHost{s.store, s.graphStore}, func(nodeID string) bool {
+	report, err := services.List(r.Context(), s.serviceHost(), func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
 	}, query)
 	if err != nil {
@@ -103,7 +120,7 @@ func (s *Server) handleCloudDiscover(w http.ResponseWriter, r *http.Request, p p
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	roster, err := services.Roster(r.Context(), serviceHost{s.store, s.graphStore}, func(string) bool { return true })
+	roster, err := services.Roster(r.Context(), s.serviceHost(), func(string) bool { return true })
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -148,7 +165,7 @@ func (s *Server) handleDNSDiscover(w http.ResponseWriter, r *http.Request, p pri
 		writeJSON(w, http.StatusOK, map[string]any{"candidates": candidates})
 		return
 	}
-	roster, err := services.Roster(r.Context(), serviceHost{s.store, s.graphStore}, func(nodeID string) bool {
+	roster, err := services.Roster(r.Context(), s.serviceHost(), func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "dns:admin", nodeID)
 	})
 	if err != nil {
@@ -253,10 +270,9 @@ func (s *Server) auditService(p principal, action, nodeID, serviceID string, d *
 	ev := model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: action, Scope: "workload:admin", Decision: "allow",
 		Metadata: map[string]string{"service": serviceID}}
 	if d != nil {
+		// Not the note: it is private like the rest of the ledger, and the audit is
+		// not encrypted.
 		ev.Metadata["name"], ev.Metadata["version"] = d.Name, strconv.FormatInt(d.Version, 10)
-		if d.Note != "" {
-			ev.Metadata["note"] = d.Note
-		}
 	}
 	s.recordPrincipalAudit(p, ev)
 }
@@ -311,7 +327,7 @@ func (s *Server) handleServiceDeclare(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	results, err := services.Declare(r.Context(), serviceHost{s.store, s.graphStore}, s.serviceSigner(p), req.Items, req.Name, req.Note)
+	results, err := services.Declare(r.Context(), s.serviceHost(), s.serviceSigner(p), req.Items, req.Name, req.Note)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -366,7 +382,7 @@ func (s *Server) handleServiceRetire(w http.ResponseWriter, r *http.Request, p p
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	d, err := services.Retire(serviceHost{s.store, s.graphStore}, s.serviceSigner(p), req.ID, req.Note)
+	d, err := services.Retire(s.serviceHost(), s.serviceSigner(p), req.ID, req.Note)
 	if err != nil {
 		writeLedgerError(w, err)
 		return
@@ -390,7 +406,7 @@ func (s *Server) handleServiceUndeclare(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return
 	}
-	if err := services.Undeclare(serviceHost{s.store, s.graphStore}, req.ID); err != nil {
+	if err := services.Undeclare(s.serviceHost(), req.ID); err != nil {
 		writeLedgerError(w, err)
 		return
 	}
@@ -437,7 +453,7 @@ func (s *Server) handleServiceBaseline(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusNotFound, errors.New("node not found"))
 		return
 	}
-	host, signer := serviceHost{s.store, s.graphStore}, s.serviceSigner(p)
+	host, signer := s.serviceHost(), s.serviceSigner(p)
 	audited := func(action string, meta map[string]string) {
 		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: action, Scope: "workload:admin", Decision: "allow", Metadata: meta})
 	}
@@ -469,30 +485,13 @@ func (s *Server) handleServiceBaseline(w http.ResponseWriter, r *http.Request, p
 		"services": len(offer.Services), "signed": len(signed)})
 }
 
-// declareAdopted makes the declaration of a record that an operator adopted just
-// now. When the evidence does not allow it, the record stays pending and the
-// migration takes it up.
-func (s *Server) declareAdopted(ctx context.Context, p principal, record model.WorkloadUnit) {
-	if s.graphStore == nil {
-		return
-	}
-	d, ok, err := services.Adopt(ctx, serviceHost{s.store, s.graphStore}, s.serviceSigner(p), record)
-	if err != nil {
-		s.logger.Printf("services: declare adopted %s: %v", record.ID, err)
-		return
-	}
-	if ok {
-		s.auditSigned(p, []store.ServiceDeclaration{d}, "adopt")
-	}
-}
-
 // migrateWorkloads stores the declarations that old records have become.
 func (s *Server) migrateWorkloads(ready []services.Migrated, now time.Time) {
 	if len(ready) == 0 {
 		return
 	}
 	var signed []store.ServiceDeclaration
-	err := s.store.UpdateServiceLedger(func(l *store.ServiceLedger) error {
+	err := s.serviceHost().UpdateServiceLedger(func(l *store.ServiceLedger) error {
 		signed = services.Migrate(l, ready, services.MigratedBy, now.UTC())
 		return nil
 	})

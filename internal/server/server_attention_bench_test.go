@@ -72,8 +72,8 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 		}}); err != nil {
 			tb.Fatal(err)
 		}
-		units := model.FactBatch{NodeID: nodeID, Collector: "units", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
-		certs := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
+		units := model.FactBatch{NodeID: nodeID, Collector: "units", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now}
+		certs := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now}
 		for i := range 100 {
 			name := fmt.Sprintf("job-%03d.service", i)
 			id := "service:" + nodeID + "/systemd/" + name
@@ -98,7 +98,7 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 		}
 		ingest(units)
 		ingest(certs)
-		ingest(model.FactBatch{NodeID: nodeID, Collector: "containers", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400})
+		ingest(model.FactBatch{NodeID: nodeID, Collector: "containers", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now})
 		signFleetNode(tb, srv, nodeID)
 	}
 	return srv, now
@@ -108,7 +108,7 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 // and signs its baseline.
 func signFleetNode(tb testing.TB, srv *Server, nodeID string) {
 	tb.Helper()
-	host := serviceHost{srv.store, srv.graphStore}
+	host := srv.serviceHost()
 	yes := func(string) bool { return true }
 	signer := services.Signer{Name: "admin", May: yes, MayRead: yes, Now: srv.now()}
 	report, err := services.List(tb.Context(), host, func(id string) bool { return id == nodeID }, services.Query{})
@@ -120,6 +120,9 @@ func signFleetNode(tb testing.TB, srv *Server, nodeID string) {
 		items = append(items, services.SignItem{ID: s.ID, ObservedHash: s.ObservedHash})
 	}
 	if _, err := services.Declare(tb.Context(), host, signer, items, nil, nil); err != nil {
+		tb.Fatal(err)
+	}
+	if report, err = services.List(tb.Context(), host, func(id string) bool { return id == nodeID }, services.Query{}); err != nil {
 		tb.Fatal(err)
 	}
 	if _, _, refused, err := services.SignBaseline(tb.Context(), host, signer, nodeID, report.Baselines[0].Hash); refused != "" || err != nil {

@@ -270,7 +270,7 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, p princip
 	s.attention.mu.Lock()
 	inUse := s.attention.watch.InUse()
 	s.attention.mu.Unlock()
-	items, err := attention.Cleanup(r.Context(), serviceHost{s.store, s.graphStore}, s.now(), inUse, func(nodeID string) bool {
+	items, err := attention.Cleanup(r.Context(), s.serviceHost(), s.now(), inUse, func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
 	})
 	if err != nil {

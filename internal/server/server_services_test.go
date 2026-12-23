@@ -25,6 +25,7 @@ type servicesFixture struct {
 	cookies []*http.Cookie
 	csrf    string
 	tokens  map[string]string
+	posted  int // batches so far; no two of them were captured at one instant
 }
 
 func newServicesFixture(t *testing.T, nodeIDs ...string) *servicesFixture {
@@ -86,6 +87,10 @@ func composeService(project, service, image, active, sub string, ports ...string
 
 func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 	f.t.Helper()
+	f.post(f.batch(nodeID, collector, list...))
+}
+
+func (f *servicesFixture) batch(nodeID, collector string, list ...observed) model.FactBatch {
 	b := model.FactBatch{NodeID: nodeID, Collector: collector, Schema: model.GraphSchemaV1, TTLSec: 300}
 	for _, o := range list {
 		id := "service:" + nodeID + "/" + o.path
@@ -101,14 +106,22 @@ func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 				model.GraphFact{Entity: id, Key: "service.spec", Value: json.RawMessage(fmt.Sprintf(`{"supervisor":%q,"enabled":%q,"type":%q}`, o.labels["supervisor"], cmp.Or(o.enabled, "enabled"), cmp.Or(o.typ, "simple")))})
 		}
 	}
-	f.post(b)
+	return b
 }
 
 // post sends a batch with the hash an agent would give it: the server takes a
-// hash it knows as "nothing changed".
+// hash it knows as "nothing changed". Its capture time is not part of the hash.
 func (f *servicesFixture) post(b model.FactBatch) (hash string) {
 	f.t.Helper()
 	b.Hash = fmt.Sprintf("%x", sha256.Sum256(mustJSON(f.t, b)))
+	f.posted++
+	b.ObservedAt = f.clock.now().Add(time.Duration(f.posted) * time.Millisecond)
+	return f.deliver(b)
+}
+
+// deliver sends a batch as it is.
+func (f *servicesFixture) deliver(b model.FactBatch) (hash string) {
+	f.t.Helper()
 	nodeID, collector := b.NodeID, b.Collector
 	rec := doAgentRaw(f.t, f.handler, http.MethodPost, "/api/agent/facts", string(mustJSON(f.t, b)), f.tokens[nodeID])
 	if rec.Code != http.StatusOK {
@@ -487,7 +500,7 @@ func TestServicesAdoptByLocalName(t *testing.T) {
 	for _, svc := range f.list("").Services {
 		wantOwnership, wantID := services.OwnershipObserved, ""
 		if svc.Name == "shop-web-1" {
-			wantOwnership, wantID = services.OwnershipDeclared, adopted.ID
+			wantID = adopted.ID // named, and signed by nobody
 		}
 		if svc.Ownership != wantOwnership || svc.WorkloadID != wantID {
 			t.Errorf("%s: ownership=%q workload=%q, want %q %q", svc.Name, svc.Ownership, svc.WorkloadID, wantOwnership, wantID)

@@ -16,7 +16,7 @@ var testNow = time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 // running is an enabled local unit that listens on ports.
 func running(ports ...string) Service {
 	return Service{ID: "service:n1/systemd/web.service", NodeID: "n1", Name: "web.service", LocalName: "web.service", Unit: "web.service",
-		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports, known: true, ObservedAt: testNow}
+		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports}
 }
 
 func container(image string) Service {
@@ -26,8 +26,7 @@ func container(image string) Service {
 }
 
 func declared(s Service) store.ServiceDeclaration {
-	snap, _ := s.snapshot()
-	return store.ServiceDeclaration{NodeID: s.NodeID, Service: s.localKey(), State: store.ServiceDeclared, Snapshot: snap}
+	return store.ServiceDeclaration{NodeID: s.NodeID, Service: s.localKey(), State: store.ServiceDeclared, Snapshot: s.propose(store.ServiceLedger{}).ServiceSnapshot}
 }
 
 func TestBalance(t *testing.T) {
@@ -41,6 +40,7 @@ func TestBalance(t *testing.T) {
 		retired  bool
 		want     string
 		fields   []string
+		reason   string
 	}{
 		{name: "the same", declared: web, observed: web, want: BalanceOK},
 		{name: "another port", declared: web, observed: running("tcp/127.0.0.1:7002"), want: BalanceDrifted, fields: []string{"listen"}},
@@ -54,15 +54,16 @@ func TestBalance(t *testing.T) {
 		{name: "still starting", declared: web, observed: change(web, func(s *Service) { s.Active, s.Ports = "activating", nil }), want: BalanceOK},
 		{name: "unit file deleted", declared: web, observed: change(web, func(s *Service) { s.Origin, s.Enabled = "", "" }), want: BalanceDrifted, fields: []string{"origin", "enabled"}},
 		{name: "another program", declared: web, observed: change(web, func(s *Service) { s.Exe = "sh" }), want: BalanceDrifted, fields: []string{"exe"}},
-		{name: "stale", declared: web, observed: change(web, func(s *Service) { s.known, s.Health, s.Ports = false, HealthUnknown, nil }), want: BalanceUnknown},
-		{name: "cut ports", declared: web, observed: change(web, func(s *Service) { s.Ports, s.Truncated = nil, true }), want: BalanceUnknown},
-		{name: "cut ports and another program", declared: web, observed: change(web, func(s *Service) { s.Ports, s.Truncated, s.Exe = nil, true, "sh" }), want: BalanceDrifted, fields: []string{"exe"}},
-		{name: "signed with cut ports", declared: change(web, func(s *Service) { s.Truncated = true }), observed: web, want: BalanceUnknown},
+		{name: "stale", declared: web, observed: change(web, func(s *Service) { s.gap, s.Health, s.Ports = ReasonNodeSilent, HealthUnknown, nil }), want: BalanceUnknown, reason: ReasonNodeSilent},
+		{name: "cut ports", declared: web, observed: change(web, func(s *Service) { s.Ports, s.gap = nil, ReasonListenCut }), want: BalanceUnknown, reason: ReasonListenCut},
+		{name: "cut ports and another program", declared: web, observed: change(web, func(s *Service) { s.Ports, s.gap, s.Exe = nil, ReasonListenCut, "sh" }), want: BalanceUnknown, reason: ReasonListenCut},
+		{name: "another port on a cut list", declared: web, observed: change(running("tcp/*:1"), func(s *Service) { s.listCut = true }), want: BalanceUnknown, reason: ReasonListCut},
 		{name: "a new tag", declared: container("shop/web:1"), observed: container("shop/web:2"), want: BalanceDrifted, fields: []string{"image"}},
-		{name: "the tag was pulled again", declared: container("shop/web:1"), observed: container("sha256:" + strings.Repeat("a", 64)), want: BalanceUnknown},
+		{name: "the tag was pulled again", declared: container("shop/web:1"), observed: container("sha256:" + strings.Repeat("a", 64)), want: BalanceUnknown, reason: ReasonImageByID},
 		{name: "retired and stopped", declared: web, observed: change(web, stop), retired: true, want: BalanceOK},
 		{name: "retired and running", declared: web, observed: web, retired: true, want: BalanceReturned},
-		{name: "retired and stale", declared: web, observed: change(web, func(s *Service) { s.Health = HealthUnknown }), retired: true, want: BalanceUnknown},
+		{name: "retired and stale", declared: web, observed: change(web, func(s *Service) { s.gap = ReasonNodeSilent }), retired: true, want: BalanceUnknown, reason: ReasonNodeSilent},
+		{name: "retired and running on a cut list", declared: web, observed: change(web, func(s *Service) { s.listCut = true }), retired: true, want: BalanceUnknown, reason: ReasonListCut},
 	} {
 		d, s := declared(tc.declared), tc.observed
 		if tc.retired {
@@ -73,21 +74,20 @@ func TestBalance(t *testing.T) {
 		for _, diff := range s.Drift {
 			fields = append(fields, diff.Field)
 		}
-		if s.Balance != tc.want || !slices.Equal(fields, tc.fields) {
-			t.Errorf("%s: %s %v, want %s %v", tc.name, s.Balance, fields, tc.want, tc.fields)
+		if s.Balance != tc.want || s.BalanceReason != tc.reason || !slices.Equal(fields, tc.fields) {
+			t.Errorf("%s: %s %q %v, want %s %q %v", tc.name, s.Balance, s.BalanceReason, fields, tc.want, tc.reason, tc.fields)
 		}
 	}
 }
 
 // node has whole lists of both sources with one unit on it.
-func node(status string) (nodes []model.Node, snap graph.NodeSnapshot, all []Service) {
+func node(status string) (nodes []model.Node, snap graph.NodeSnapshot) {
 	nodes = []model.Node{{ID: "n1", Name: "n1"}}
 	for _, collector := range []string{SourceUnits, SourceContainers} {
 		snap.Sources = append(snap.Sources, graph.SourceRecord{NodeID: "n1", Collector: collector, Status: status, ObservedAt: testNow, ExpiresAt: testNow.Add(5 * time.Minute)})
 	}
-	agent := running()
-	agent.ID, agent.LocalName, agent.Unit = "service:n1/systemd/lattice-agent.service", "lattice-agent.service", "lattice-agent.service"
-	return nodes, snap, []Service{agent}
+	snap.Entities = []graph.EntityRecord{{ID: "service:n1/systemd/lattice-agent.service", Kind: EntityKind, Source: "agent:n1/units", Labels: map[string]string{"supervisor": "systemd"}}}
+	return nodes, snap
 }
 
 func TestAbsentIsGoneOnlyWhenAListProvesIt(t *testing.T) {
@@ -99,33 +99,36 @@ func TestAbsentIsGoneOnlyWhenAListProvesIt(t *testing.T) {
 		name    string
 		signed  Service
 		retired bool
-		change  func(snap *graph.NodeSnapshot, all *[]Service)
+		change  func(snap *graph.NodeSnapshot)
 		want    string
+		reason  string
 	}{
 		{name: "whole list", signed: running(), want: BalanceGone},
 		{name: "a container", signed: container("x"), want: BalanceGone},
 		{name: "an enabled packaged unit", signed: packaged, want: BalanceGone},
-		{name: "a packaged unit that agents list only while it runs", signed: idle, want: BalanceUnknown},
-		{name: "stale", signed: running(), want: BalanceUnknown, change: func(snap *graph.NodeSnapshot, _ *[]Service) { snap.Sources[0].Status = graph.StatusUnknown }},
-		{name: "docker is stale, the unit is not", signed: running(), want: BalanceGone, change: func(snap *graph.NodeSnapshot, _ *[]Service) { snap.Sources[1].Status = graph.StatusUnknown }},
-		{name: "never reported", signed: container("x"), want: BalanceUnknown, change: func(snap *graph.NodeSnapshot, _ *[]Service) { snap.Sources = snap.Sources[:1] }},
-		{name: "cut", signed: running(), want: BalanceUnknown, change: func(snap *graph.NodeSnapshot, _ *[]Service) {
+		{name: "a packaged unit that agents list only while it runs", signed: idle, want: BalanceUnknown, reason: ReasonNotListedNow},
+		{name: "stale", signed: running(), want: BalanceUnknown, reason: ReasonSourceSilent, change: func(snap *graph.NodeSnapshot) { snap.Sources[0].Status = graph.StatusUnknown }},
+		{name: "docker is stale, the unit is not", signed: running(), want: BalanceGone, change: func(snap *graph.NodeSnapshot) { snap.Sources[1].Status = graph.StatusUnknown }},
+		{name: "never reported", signed: container("x"), want: BalanceUnknown, reason: ReasonSourceSilent, change: func(snap *graph.NodeSnapshot) { snap.Sources = snap.Sources[:1] }},
+		{name: "the node is silent", signed: running(), want: BalanceUnknown, reason: ReasonNodeSilent, change: func(snap *graph.NodeSnapshot) { snap.Sources = nil }},
+		{name: "cut", signed: running(), want: BalanceUnknown, reason: ReasonListCut, change: func(snap *graph.NodeSnapshot) {
 			snap.Entities = slices.Repeat([]graph.EntityRecord{{Source: "agent:n1/units"}}, MaxReported)
 		}},
-		{name: "a list without any unit", signed: running(), want: BalanceUnknown, change: func(_ *graph.NodeSnapshot, all *[]Service) { *all = nil }},
+		{name: "a list without any unit", signed: running(), want: BalanceUnknown, reason: ReasonNoUnitsListed, change: func(snap *graph.NodeSnapshot) { snap.Entities = nil }},
 		{name: "retired", signed: running(), retired: true, want: BalanceOK},
+		{name: "retired, and the node is silent", signed: running(), retired: true, want: BalanceUnknown, reason: ReasonNodeSilent, change: func(snap *graph.NodeSnapshot) { snap.Sources = nil }},
 	} {
-		nodes, snap, all := node(graph.StatusFresh)
+		nodes, snap := node(graph.StatusFresh)
 		if tc.change != nil {
-			tc.change(&snap, &all)
+			tc.change(&snap)
 		}
 		d := declared(tc.signed)
 		if tc.retired {
 			d.State = store.ServiceRetired
 		}
-		absent := Weigh(nodes, snap, all, store.ServiceLedger{Declarations: map[string]store.ServiceDeclaration{d.Key(): d}})
-		if len(absent) != 1 || absent[0].Balance != tc.want {
-			t.Errorf("%s: %+v, want %s", tc.name, absent, tc.want)
+		absent := Weigh(nodes, snap, nil, store.ServiceLedger{Declarations: map[string]store.ServiceDeclaration{d.Key(): d}})
+		if len(absent) != 1 || absent[0].Balance != tc.want || absent[0].BalanceReason != tc.reason {
+			t.Errorf("%s: %+v, want %s %s", tc.name, absent, tc.want, tc.reason)
 		}
 	}
 }
@@ -144,18 +147,14 @@ func TestUnexpectedPorts(t *testing.T) {
 	rpc.ID = "service:n1/systemd/rpc.service"
 
 	d := declared(web)
-	cut := declared(rpc)
-	cut.Service, cut.Snapshot.Listen = "systemd/pool.service", nil
 	ledger := store.ServiceLedger{
-		Declarations: map[string]store.ServiceDeclaration{d.Key(): d, cut.Key(): cut},
+		Declarations: map[string]store.ServiceDeclaration{d.Key(): d},
 		Baselines: map[string]store.ServiceBaseline{"n1": {NodeID: "n1", SystemListen: map[string][]string{
 			"systemd/init.scope": {"tcp/*:9090"}, "systemd/rpc.service": {"tcp/*:111"}}}},
 	}
 	with := func(s Service, ports ...string) Service { s.Ports = ports; return s }
-	pool := with(web, "tcp/*:1-1000")
-	pool.ID = "service:n1/systemd/pool.service"
-	truncated := with(web, "tcp/*:1")
-	truncated.Truncated = true
+	truncated, onCutList := with(web, "tcp/*:1"), with(web, "tcp/*:1")
+	truncated.gap, onCutList.listCut = ReasonListenCut, true
 	stopped := with(web)
 	stopped.Health = HealthStopped
 	for _, tc := range []struct {
@@ -178,7 +177,7 @@ func TestUnexpectedPorts(t *testing.T) {
 		{"a socket systemd held when it was signed", holder, nil, true},
 		{"the unit that socket belongs to", cockpit, nil, true},
 		{"systemd holds a signed port", with(holder, "tcp/*:80"), nil, true},
-		{"signed with cut ports", pool, nil, false},
+		{"on a cut list", onCutList, nil, false},
 		{"cut", truncated, nil, false},
 		{"stopped", stopped, nil, true},
 	} {
@@ -210,15 +209,17 @@ func TestMatchRecords(t *testing.T) {
 		return s
 	}
 	record := func(id, node, name string) model.WorkloadUnit {
-		return model.WorkloadUnit{ID: id, ServiceUnitName: name, Placement: model.PlacementSpec{NodeID: node}, CreatedAt: testNow}
+		return model.WorkloadUnit{ID: id, ServiceUnitName: name, Origin: model.WorkloadOriginAdopted, Placement: model.PlacementSpec{NodeID: node}, CreatedAt: testNow}
 	}
 	stale, job := unit("stale.service", "stale"), unit("renew.service", "")
-	stale.known = false
+	stale.gap = ReasonFieldMissing
 	job.Origin, job.Oneshot = "package", true
+	off := unit("off.service", "")
+	off.Health = HealthStopped
 	roster := func() []Service {
 		return []Service{unit("nginx.service", "nginx"), unit("nginx-debug.service", "nginx"), unit("push.service", "bark-server_linux_amd64"),
 			unit("realm-1.service", "realm"), unit("realm-2.service", "realm"), other("compose/shop/web", "shop/web", "compose"),
-			unit("cache.service", "cached"), other("container/cache", "cache", "container"), user("0"), user("1000"), stale, job}
+			unit("cache.service", "cached"), other("container/cache", "cache", "container"), user("0"), user("1000"), stale, job, off}
 	}
 	records := []model.WorkloadUnit{
 		record("w-nginx", "n1", "nginx"), // the unit decides although two units run that program
@@ -230,8 +231,9 @@ func TestMatchRecords(t *testing.T) {
 		record("w-xray", "n1", "xray"),
 		record("w-stale", "n1", "stale.service"),
 		record("w-job", "n1", "renew.service"),
+		record("w-off", "n1", "off.service"),
+		record("w-cached", "n1", "cache.service"), // used up by another record
 		record("w-zz-second", "n1", "nginx.service"),
-		record("w-done", "n1", "cache.service"),
 		record("w-empty", "n1", " "), record("w-nowhere", "n9", "nginx"),
 	}
 	ledger := store.ServiceLedger{Migrated: map[string]string{"w-done": "n1/systemd/cache.service"}}
@@ -243,11 +245,11 @@ func TestMatchRecords(t *testing.T) {
 	}
 	check := func(when string, status string, want map[string]string) {
 		t.Helper()
-		nodes, snap, _ := node(status)
+		nodes, snap := node(status)
 		got := map[string]string{}
 		for _, m := range matchRecords(nodes, snap, roster(), ledger, records, resolve) {
 			got[m.record.ID] = m.reason
-			if m.service != nil {
+			if m.reason == "" {
 				got[m.record.ID] = m.service.localKey()
 			}
 		}
@@ -256,15 +258,65 @@ func TestMatchRecords(t *testing.T) {
 				t.Errorf("%s: %s = %q, want %q", when, id, got[id], w)
 			}
 		}
-		if len(got) != len(records)-1 {
-			t.Errorf("%s: %d of %d records answered", when, len(got), len(records)-1)
+		if len(got) != len(records) {
+			t.Errorf("%s: %d of %d records answered", when, len(got), len(records))
 		}
 	}
 	check("whole lists", graph.StatusFresh, map[string]string{
 		"w-nginx": "systemd/nginx.service", "w-bark": "systemd/push.service", "w-realm": PendingAmbiguous, "w-web": "compose/shop/web",
 		"w-cache": "container/cache", "w-sync": "systemd-user/1000/sync.service", "w-xray": PendingNoMatch, "w-stale": PendingNotFresh,
-		"w-job": PendingJob, "w-zz-second": PendingDuplicate, "w-empty": PendingNoName, "w-nowhere": PendingNoNode,
+		"w-job": PendingJob, "w-off": PendingNotRunning, "w-zz-second": PendingDuplicate, "w-empty": PendingNoName, "w-nowhere": PendingNoNode,
 	})
 	// "nginx" may name something that is not on the lists right now.
 	check("lists that prove nothing", graph.StatusUnknown, map[string]string{"w-nginx": PendingNotFresh, "w-xray": PendingNotFresh, "w-web": "compose/shop/web"})
+}
+
+func TestOnlyUntouchedAdoptedRecordsMigrate(t *testing.T) {
+	ledger := store.ServiceLedger{RecordsUntil: testNow, Migrated: map[string]string{"used": "n1/systemd/web.service", "its-node-is-gone": ""}}
+	record := func(id, origin string, updated time.Time) model.WorkloadUnit {
+		return model.WorkloadUnit{ID: id, Origin: origin, UpdatedAt: updated}
+	}
+	for _, tc := range []struct {
+		w    model.WorkloadUnit
+		want bool
+	}{
+		{record("old", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), true},
+		{record("at that moment", model.WorkloadOriginAdopted, testNow), true},
+		{record("newer", model.WorkloadOriginAdopted, testNow.Add(time.Nanosecond)), false},
+		{record("planned", model.WorkloadOriginDeclared, testNow.Add(-time.Hour)), false},
+		{record("no origin", "", testNow.Add(-time.Hour)), false},
+		{record("used", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), false},
+		{record("its-node-is-gone", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), false},
+	} {
+		if got := migrates(tc.w, ledger); got != tc.want {
+			t.Errorf("%s: %v", tc.w.ID, got)
+		}
+	}
+}
+
+func TestWhichReportsFollowEachOther(t *testing.T) {
+	scan := func(captured, arrived time.Duration) Scan {
+		return Scan{Captured: testNow.Add(captured), Arrived: testNow.Add(arrived), Expires: testNow.Add(arrived + 5*time.Minute)}
+	}
+	first := scan(0, 0)
+	for _, tc := range []struct {
+		name          string
+		next          Scan
+		isNew, inARow bool
+	}{
+		{"the next minute", scan(time.Minute, time.Minute), true, true},
+		{"the same capture later", scan(0, time.Minute), false, false},
+		{"no capture time", Scan{Arrived: testNow.Add(time.Minute), Expires: testNow.Add(6 * time.Minute)}, false, false},
+		{"after a long silence", scan(11*time.Minute, 11*time.Minute), true, false},
+		{"captured in a row, held up on the way", scan(time.Minute, 11*time.Minute), true, false},
+		{"a clock set back", scan(-time.Hour, 6*time.Minute), true, false},
+		{"a clock set forward", scan(time.Hour, time.Minute), true, false},
+	} {
+		if isNew, inARow := tc.next.Follows(first); isNew != tc.isNew || inARow != tc.inARow {
+			t.Errorf("%s: new %v in a row %v", tc.name, isNew, inARow)
+		}
+	}
+	if isNew, inARow := first.Follows(Scan{}); !isNew || inARow {
+		t.Errorf("the first one: new %v in a row %v", isNew, inARow)
+	}
 }

@@ -137,6 +137,7 @@ type Watch struct {
 
 	standings map[string]*standing  // declared service
 	ports     map[string]*listening // service on a node with a baseline
+	starts    map[string]start      // service, declared or not, so that signing one loses nothing
 	migration services.Migration
 }
 

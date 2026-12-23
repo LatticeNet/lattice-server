@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
@@ -14,20 +15,39 @@ import (
 // This file reports where the services differ from what an operator signed
 // (ledger.drift) and where a node with a baseline listens on a port that nothing
 // names (exposure.unexpected). Both take two reports in a row to open and two to
-// end, and a report that is stale or cut counts for neither.
+// end. A report that is stale or cut counts for neither: it breaks a row that is
+// not complete yet, and changes nothing about an incident that is open.
 
-// series notices which reports are new and which of them follow each other.
-type series struct{ last time.Time }
+// ranges holds ports by how long they are there. What matters is that a port
+// stays: a proxy or a file transfer can have another one open in every report.
+type ranges struct {
+	last   []string  // in the last report
+	stayed []string  // in the last two
+	since  time.Time // when those of stayed were first seen
+	// told are the ports an incident is about: the last ones that stayed, or after
+	// a restart of the server the first ones seen.
+	told []string
+	// clear says that the last report had none of told. A port that is missing
+	// from one report and back in the next was never away.
+	clear bool
+}
 
-// next reports whether at is a report that was not seen yet, and whether it is
-// too far from the one before to count as in a row.
-func (r *series) next(at time.Time, expires *time.Time) (isNew, broken bool) {
-	if !at.After(r.last) {
-		return false, false
+func (r *ranges) observe(ports []string, at time.Time) {
+	r.stayed = services.Common(r.last, ports)
+	if len(r.stayed) == 0 {
+		r.since = at
 	}
-	broken = expires != nil && !r.last.IsZero() && apart(r.last, at, expires.Sub(at))
-	r.last = at
-	return true, broken
+	r.last = ports
+	switch {
+	case len(r.stayed) > 0:
+		r.told, r.clear = r.stayed, false
+	case len(ports) == 0:
+		r.clear = true
+	case len(r.told) == 0:
+		r.told, r.clear = ports, false
+	default:
+		r.clear = len(services.Common(r.told, ports)) == 0
+	}
 }
 
 // run counts reports in a row.
@@ -44,61 +64,102 @@ const (
 
 // standing is how the last reports compared one service with its declaration.
 type standing struct {
-	series
-	signedAt time.Time // of the declaration the runs belong to
+	scan     services.Scan // the last one that was counted
+	signedAt time.Time     // of the declaration the rows belong to
 	differs  map[string]run
-	// balanced counts reports without a difference, and balancedUp those of them
-	// that had ports to compare. A service that is stopped proves nothing about
-	// the port it will take next time.
+	// lost and gained are the ports that are declared and not there, and the other
+	// way round.
+	lost, gained ranges
+	// balanced counts reports in a row without a difference that lasts, and
+	// balancedUp those of them that had ports to compare. A service that is stopped
+	// proves nothing about the port it will take next time.
 	balanced, balancedUp int
 }
 
-func (t *standing) observe(s *services.Service) {
+// startGrace is how long a unit may take after its start until a port that it
+// does not have counts as lost or closed. After a restart of the machine some
+// need minutes.
+const startGrace = 5 * time.Minute
+
+// start is the last start of a unit that a report named.
+type start struct {
+	since string    // as the node wrote it
+	seen  time.Time // when this server learned of it; zero for the first one it saw
+}
+
+func (t start) observe(s *services.Service) start {
+	if s.Since == "" || s.Since == t.since {
+		return t
+	}
+	next := start{since: s.Since}
+	if t.since != "" {
+		next.seen = s.Scan.Arrived
+	}
+	return next
+}
+
+// recent reports a service that started a moment ago, by the clock of its node or
+// by that of this server. The first one alone is wrong on a machine that corrects
+// its clock while its services start, the second one after a restart of this
+// server. Containers do not say when they started.
+func (t start) recent(s *services.Service) bool {
+	if !t.seen.IsZero() && s.Scan.Arrived.Sub(t.seen) < startGrace {
+		return true
+	}
+	since, err := time.Parse(time.RFC3339, s.Since)
+	return err == nil && s.Scan.Captured.Sub(since).Abs() < startGrace
+}
+
+func (t *standing) observe(s *services.Service, justStarted bool) {
 	if !t.signedAt.Equal(s.Declaration.SignedAt) {
-		*t = standing{series: t.series, signedAt: s.Declaration.SignedAt}
+		*t = standing{scan: t.scan, signedAt: s.Declaration.SignedAt}
+	}
+	isNew, inARow := s.Scan.Follows(t.scan)
+	if !isNew {
+		return
+	}
+	t.scan = s.Scan
+	if !inARow || s.Balance == services.BalanceUnknown {
+		*t = standing{scan: t.scan, signedAt: t.signedAt}
 	}
 	if s.Balance == services.BalanceUnknown {
 		return
 	}
-	isNew, broken := t.next(s.ObservedAt, s.ExpiresAt)
-	if !isNew {
-		return
-	}
-	if broken {
-		*t = standing{series: t.series, signedAt: t.signedAt}
-	}
-	if s.Balance == services.BalanceOK {
-		t.balanced++
-		if s.Up() {
-			t.balancedUp++
-		}
-	} else {
-		t.balanced, t.balancedUp = 0, 0
-	}
-	var next map[string]run
-	keep := func(name string, reports int, since time.Time) {
-		if next == nil {
-			next = map[string]run{}
-		}
-		next[name] = run{reports, since}
-	}
+	at := s.Scan.Arrived
+	next := map[string]run{}
 	count := func(name string) {
 		r := t.differs[name]
 		if r.reports == 0 {
-			r.since = s.ObservedAt
+			r.since = at
 		}
-		keep(name, r.reports+1, r.since)
+		next[name] = run{r.reports + 1, r.since}
 	}
 	if s.Balance == services.BalanceGone || s.Balance == services.BalanceReturned {
 		count(s.Balance)
 	}
+	var lost, gained []string
 	for _, d := range s.Drift {
-		count(d.Field)
-	}
-	if r, ok := t.differs[services.FieldListen]; ok && s.Balance != services.BalanceGone && !s.Up() {
-		keep(services.FieldListen, r.reports, r.since) // not compared this time
+		if d.Field == services.FieldListen {
+			lost, gained = d.ListenChange()
+		} else {
+			count(d.Field)
+		}
 	}
 	t.differs = next
+	if justStarted {
+		t.lost.observe(nil, at)
+	} else {
+		t.lost.observe(lost, at)
+	}
+	t.gained.observe(gained, at)
+	if len(next)+len(lost) > 0 || !t.gained.clear {
+		t.balanced, t.balancedUp = 0, 0
+		return
+	}
+	t.balanced++
+	if s.Up() && !justStarted {
+		t.balancedUp++
+	}
 }
 
 func (t *standing) confirmed(name string) bool { return t.differs[name].reports >= confirmScans }
@@ -106,33 +167,34 @@ func (t *standing) confirmed(name string) bool { return t.differs[name].reports 
 // listening is where the last reports found a service on ports that nothing
 // names.
 type listening struct {
-	series
-	open      []string // in the last report
-	confirmed []string // in the last two
-	since     time.Time
-	closed    int // reports in a row without any
+	scan   services.Scan
+	open   ranges
+	closed int // reports in a row without the ports of the incident
 }
 
-func (t *listening) observe(ports []string, at time.Time, expires *time.Time) {
-	isNew, broken := t.next(at, expires)
+// observe takes a report whose evidence is complete, interrupt one whose is not.
+func (t *listening) observe(ports []string, scan services.Scan) {
+	isNew, inARow := scan.Follows(t.scan)
 	if !isNew {
 		// The same report can read differently after a signature.
-		t.open, t.confirmed = services.Common(t.open, ports), services.Common(t.confirmed, ports)
+		t.open.last, t.open.stayed = services.Common(t.open.last, ports), services.Common(t.open.stayed, ports)
 		return
 	}
-	if broken {
-		*t = listening{series: t.series}
+	if !inARow {
+		*t = listening{}
 	}
-	if len(ports) == 0 {
-		t.open, t.confirmed = nil, nil
-		t.closed++
-		return
+	t.scan = scan
+	t.open.observe(ports, scan.Arrived)
+	t.closed++
+	if !t.open.clear {
+		t.closed = 0
 	}
-	if len(t.open) == 0 {
-		t.since = at
+}
+
+func (t *listening) interrupt(scan services.Scan) {
+	if isNew, _ := scan.Follows(t.scan); isNew {
+		*t = listening{scan: scan}
 	}
-	t.confirmed = services.Common(t.open, ports)
-	t.open, t.closed = ports, 0
 }
 
 // weigh compares every service with the ledger. failing holds the services whose
@@ -144,9 +206,9 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 			named[nodeID] = n
 		}
 	}
-	standings, ports := map[string]*standing{}, map[string]*listening{}
+	standings, ports, starts := map[string]*standing{}, map[string]*listening{}, map[string]start{}
 	each := func(s *services.Service, present bool) {
-		exposed := false
+		justStarted, exposed := starts[s.ID].recent(s), false
 		n, watched := named[s.NodeID]
 		if watched && present {
 			t := w.ports[s.ID]
@@ -154,7 +216,7 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 				t = &listening{}
 			}
 			ports[s.ID] = t
-			p, e := l.exposure(s, n, t, in, open.exposure[s.ID])
+			p, e := l.exposure(s, n, t, justStarted, in, open.exposure[s.ID])
 			out.add(p, e)
 			exposed = p != nil || open.exposure[s.ID] != nil && e == nil
 		}
@@ -166,23 +228,27 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 			t = &standing{}
 		}
 		standings[s.ID] = t
-		t.observe(s)
+		t.observe(s, justStarted)
 		w.drift(l, s, t, in, out, open, failing[s.ID], exposed)
 	}
 	for i := range l.services {
-		if s := &l.services[i]; s.Declaration != nil || len(named) > 0 {
+		s := &l.services[i]
+		starts[s.ID] = w.starts[s.ID].observe(s)
+		if s.Declaration != nil || len(named) > 0 {
 			each(s, true)
 		}
 	}
 	for i := range l.absent {
-		each(&l.absent[i], false)
+		s := &l.absent[i]
+		starts[s.ID] = w.starts[s.ID].observe(s)
+		each(s, false)
 	}
 	for id, inc := range open.drift {
 		if _, declared := in.Ledger.Declarations[services.LedgerKey(id)]; !declared && l.watches(inc) {
 			out.add(nil, retired(inc, "It is no longer declared."))
 		}
 	}
-	var lists services.Lists
+	lists := sync.OnceValue(func() services.Lists { return services.ListsOf(in.Nodes, in.Snapshot) })
 	for id, inc := range open.exposure {
 		if !l.watches(inc) {
 			continue
@@ -199,17 +265,17 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 			t = &listening{}
 		}
 		ports[id] = t
-		if lists == nil {
-			lists = services.ListsOf(in.Nodes, in.Snapshot, l.services)
+		scan, doubt := lists().Absent(inc.NodeID, SubjectKey(inc.NodeID, id))
+		if doubt != "" {
+			t.interrupt(scan)
+			continue
 		}
-		if list, whole := lists.Whole(inc.NodeID, SubjectKey(inc.NodeID, id)); whole {
-			t.observe(nil, list.ObservedAt, &list.ExpiresAt)
-			if t.closed >= confirmScans {
-				out.add(nil, recovered(inc, "is gone, and its port with it", "Two complete lists in a row do not have it."))
-			}
+		t.observe(nil, scan)
+		if t.closed >= confirmScans {
+			out.add(nil, recovered(inc, "is gone, and its port with it", "Two complete lists in a row do not have it."))
 		}
 	}
-	w.standings, w.ports = standings, ports
+	w.standings, w.ports, w.starts = standings, ports, starts
 }
 
 func (w *Watch) drift(l *ledger, s *services.Service, t *standing, in Input, out *Outcome, open openIncidents, failing, exposed bool) {
@@ -232,10 +298,12 @@ func (w *Watch) drift(l *ledger, s *services.Service, t *standing, in Input, out
 	if inc == nil && w.mayBeFailing(s) {
 		return
 	}
-	p := l.driftProblem(s, t, in.Networks[s.NodeID])
+	// While it does not run, nobody knows whether it still takes the wrong port.
+	portsPending := inc != nil && !s.Up() && strings.Contains(inc.Result, services.FieldListen)
+	p := l.driftProblem(s, t, in.Networks[s.NodeID], portsPending)
 	switch {
 	case p == nil && inc != nil && t.balanced >= confirmScans &&
-		(t.balancedUp >= confirmScans || !strings.Contains(inc.Result, services.FieldListen) && t.differs[services.FieldListen].reports == 0):
+		(t.balancedUp >= confirmScans || !strings.Contains(inc.Result, services.FieldListen)):
 		out.add(nil, balanced(inc, s))
 	case p == nil:
 	case inc == nil && exposed && p.Result == services.FieldListen:
@@ -263,7 +331,7 @@ func balanced(inc *store.Incident, s *services.Service) *Ending {
 	if s.Ownership == services.OwnershipRetired {
 		return recovered(inc, "no longer runs", "It is declared as gone.")
 	}
-	detail := "Two reports in a row found no difference."
+	detail := "Two reports in a row found no difference that lasts."
 	if !s.Up() {
 		detail += " It does not run now."
 	}
@@ -285,7 +353,7 @@ var fieldWords = map[string]string{
 }
 
 // driftProblem writes the differences that two reports in a row had.
-func (l *ledger) driftProblem(s *services.Service, t *standing, networks map[string]string) *Problem {
+func (l *ledger) driftProblem(s *services.Service, t *standing, networks map[string]string, portsPending bool) *Problem {
 	p := &Problem{
 		Kind: KindLedgerDrift, NodeID: s.NodeID, SubjectKind: SubjectService, SubjectID: s.ID,
 		SubjectName: s.LocalName + " on " + s.NodeName,
@@ -300,18 +368,30 @@ func (l *ledger) driftProblem(s *services.Service, t *standing, networks map[str
 		state, line, why = "runs although it is retired", "runs although it is retired", "It is declared as gone."
 	default:
 		var fields, words, details []string
-		for _, d := range s.Drift {
-			if !t.confirmed(d.Field) {
-				continue
-			}
-			if since := t.differs[d.Field].since; p.Since.IsZero() || since.Before(p.Since) {
+		add := func(field string, since time.Time, detail string) {
+			if p.Since.IsZero() || since.Before(p.Since) {
 				p.Since = since
 			}
-			fields, words = append(fields, d.Field), append(words, fieldWords[d.Field])
-			details = append(details, fieldWords[d.Field]+": "+difference(d, networks)+".")
+			fields, words = append(fields, field), append(words, fieldWords[field])
+			details = append(details, fieldWords[field]+": "+detail+".")
+		}
+		for _, d := range s.Drift {
+			if t.confirmed(d.Field) {
+				add(d.Field, t.differs[d.Field].since, difference(d))
+			}
+		}
+		if s.Balance == services.BalanceDrifted && len(t.lost.stayed)+len(t.gained.stayed) > 0 {
+			since := t.gained.since
+			if len(t.lost.stayed) > 0 && (len(t.gained.stayed) == 0 || t.lost.since.Before(since)) {
+				since = t.lost.since
+			}
+			add(services.FieldListen, since, portChange(t.lost.stayed, t.gained.stayed, networks))
 		}
 		if len(fields) == 0 {
 			return nil
+		}
+		if portsPending {
+			fields = append(fields, services.FieldListen)
 		}
 		p.Advice, p.Result = AdviceDrifted, strings.Join(fields, ",")
 		state, line, why = "differs from its declaration", "different "+strings.Join(words, ", "), strings.Join(details, " ")
@@ -325,17 +405,17 @@ func (l *ledger) driftProblem(s *services.Service, t *standing, networks map[str
 	return p
 }
 
-func difference(d services.Difference, networks map[string]string) string {
-	if d.Field != services.FieldListen {
-		word := func(v any) string {
-			if v == "" {
-				return "none"
-			}
-			return fmt.Sprint(v)
+func difference(d services.Difference) string {
+	word := func(v any) string {
+		if v == "" {
+			return "none"
 		}
-		return "declared " + word(d.Declared) + ", now " + word(d.Observed)
+		return fmt.Sprint(v)
 	}
-	lost, gained := d.ListenChange()
+	return "declared " + word(d.Declared) + ", now " + word(d.Observed)
+}
+
+func portChange(lost, gained []string, networks map[string]string) string {
 	var parts []string
 	if len(lost) > 0 {
 		parts = append(parts, "no longer "+describePorts(lost, networks))
@@ -347,34 +427,38 @@ func difference(d services.Difference, networks map[string]string) string {
 }
 
 // exposure judges the ports of one service on a node with a baseline.
-func (l *ledger) exposure(s *services.Service, named services.Named, t *listening, in Input, open *store.Incident) (*Problem, *Ending) {
+func (l *ledger) exposure(s *services.Service, named services.Named, t *listening, justStarted bool, in Input, open *store.Incident) (*Problem, *Ending) {
 	ports, settled := named.Unexpected(s)
 	if !settled {
+		t.interrupt(s.Scan)
 		return nil, nil
 	}
-	t.observe(ports, s.ObservedAt, s.ExpiresAt)
-	if open != nil && len(ports) == 0 {
+	t.observe(ports, s.Scan)
+	if s.Up() && justStarted {
+		t.closed = 0
+	}
+	if len(t.open.stayed) == 0 {
+		if open == nil {
+			return nil, nil
+		}
 		signedAt := in.Ledger.Baselines[s.NodeID].SignedAt
 		if s.Declaration != nil && s.Declaration.SignedAt.After(signedAt) {
 			signedAt = s.Declaration.SignedAt
 		}
-		if !signedAt.Before(open.OpenedAt) {
+		if len(ports) == 0 && !signedAt.Before(open.OpenedAt) {
 			return nil, recovered(open, "has its ports declared", "They were signed after the message.")
 		}
 		if t.closed >= confirmScans {
-			return nil, recovered(open, "no longer listens on an undeclared port", "Two reports in a row did not have one.")
+			return nil, recovered(open, "no longer listens on an undeclared port", "Two reports in a row did not have it.")
 		}
-		return nil, nil
-	}
-	if len(t.confirmed) == 0 {
 		return nil, nil
 	}
 	p := &Problem{
 		Kind: KindExposureUnexpected, NodeID: s.NodeID, SubjectKind: SubjectService, SubjectID: s.ID,
-		SubjectName: s.LocalName + " on " + s.NodeName, Since: t.since, Affects: l.affectedByService(s),
-		Advice: AdvicePortUnexpected, Result: firstOf(t.confirmed),
+		SubjectName: s.LocalName + " on " + s.NodeName, Since: t.open.since, Affects: l.affectedByService(s),
+		Advice: AdvicePortUnexpected, Result: firstOf(t.open.stayed),
 	}
-	where := describePorts(t.confirmed, in.Networks[s.NodeID])
+	where := describePorts(t.open.stayed, in.Networks[s.NodeID])
 	p.Text = Text{
 		Title: p.SubjectName + " listens on an undeclared port",
 		Detail: p.SubjectName + " listens on " + where + ". Neither its declaration nor the catalogue names this. " +

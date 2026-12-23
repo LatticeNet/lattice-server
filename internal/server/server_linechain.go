@@ -362,23 +362,23 @@ func lineChainAuditMetadata(approval model.Approval, taskID string) map[string]s
 }
 
 func lineChainPlanAudit(p principal, approval model.Approval) model.AuditEvent {
-	return model.AuditEvent{ID: lineChainAuditID("plan", approval.ID, ""), At: approval.CreatedAt, ActorID: p.ActorID, TokenID: p.TokenID,
+	return p.withSource(model.AuditEvent{ID: lineChainAuditID("plan", approval.ID, ""), At: approval.CreatedAt, ActorID: p.ActorID, TokenID: p.TokenID,
 		NodeID: approval.NodeID, Action: "linechain.plan", Scope: "network:plan", Decision: "allow", CorrelationID: p.CorrelationID,
-		Metadata: lineChainAuditMetadata(approval, "")}
+		Metadata: lineChainAuditMetadata(approval, "")})
 }
 
 func lineChainApproveAudit(p principal, approval model.Approval, taskID string) model.AuditEvent {
-	return model.AuditEvent{ID: lineChainAuditID("approve", approval.ID, taskID), At: approval.UpdatedAt, ActorID: p.ActorID, TokenID: p.TokenID,
+	return p.withSource(model.AuditEvent{ID: lineChainAuditID("approve", approval.ID, taskID), At: approval.UpdatedAt, ActorID: p.ActorID, TokenID: p.TokenID,
 		NodeID: approval.NodeID, Action: "linechain.approve", Scope: approvalDecisionAuditScope(approval), Decision: "allow", CorrelationID: p.CorrelationID,
-		Metadata: lineChainAuditMetadata(approval, taskID)}
+		Metadata: lineChainAuditMetadata(approval, taskID)})
 }
 
 func lineChainFailedAudit(p principal, approval model.Approval, taskID, code, reason string) model.AuditEvent {
 	metadata := lineChainAuditMetadata(approval, taskID)
 	metadata["error_code"] = code
-	return model.AuditEvent{ID: lineChainAuditID("failed", approval.ID, taskID+"\x00"+code), At: time.Now().UTC(), ActorID: p.ActorID, TokenID: p.TokenID,
+	return p.withSource(model.AuditEvent{ID: lineChainAuditID("failed", approval.ID, taskID+"\x00"+code), At: time.Now().UTC(), ActorID: p.ActorID, TokenID: p.TokenID,
 		NodeID: approval.NodeID, Action: "linechain.failed", Scope: approvalDecisionAuditScope(approval), Decision: "deny", Reason: reason,
-		CorrelationID: p.CorrelationID, Metadata: metadata}
+		CorrelationID: p.CorrelationID, Metadata: metadata})
 }
 
 func (s *Server) lineChainTerminalAudit(approval model.Approval, task model.Task, result model.TaskResult, status, driftCode string) model.AuditEvent {

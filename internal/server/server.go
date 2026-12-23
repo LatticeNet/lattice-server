@@ -707,6 +707,8 @@ type principal struct {
 	CorrelationID string
 	sessionID     string
 	viaBearer     bool
+	// sourceIP is the client address of the request that authenticated.
+	sourceIP string
 }
 
 type requestIDContextKey struct{}
@@ -2036,16 +2038,13 @@ func (s *Server) requireNodeScope(w http.ResponseWriter, p principal, scope, nod
 	if rbac.Allows(p.Principal, scope, nodeID) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        nodeID,
-		Action:        "authorize.node",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "missing scope or server allowlist denied",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   nodeID,
+		Action:   "authorize.node",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "missing scope or server allowlist denied",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false
@@ -2055,15 +2054,12 @@ func (s *Server) requireScope(w http.ResponseWriter, p principal, scope string) 
 	if rbac.Allows(p.Principal, scope, "") {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.scope",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "missing scope",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.scope",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "missing scope",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false
@@ -2187,6 +2183,7 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 			},
 			CorrelationID: correlationIDFromRequest(r),
 			viaBearer:     true,
+			sourceIP:      s.clientIP(r),
 		}, nil
 	}
 	cookie, err := r.Cookie("lattice_session")
@@ -2220,6 +2217,7 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 		CSRFToken:     session.CSRFToken,
 		CorrelationID: correlationIDFromRequest(r),
 		sessionID:     session.ID,
+		sourceIP:      s.clientIP(r),
 	}, nil
 }
 
@@ -9376,17 +9374,14 @@ func (s *Server) requireApprovalPrimaryRead(w http.ResponseWriter, p principal, 
 	if s.approvalPrimaryScopeAllows(p, approval) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        approval.NodeID,
-		Action:        "authorize.approval",
-		Scope:         "network:plan",
-		Decision:      "deny",
-		Reason:        "the caller may not read this approval's plan, so it may not decide it",
-		Metadata:      map[string]string{"approval_id": approval.ID, "plugin": approval.Plugin},
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   approval.NodeID,
+		Action:   "authorize.approval",
+		Scope:    "network:plan",
+		Decision: "deny",
+		Reason:   "the caller may not read this approval's plan, so it may not decide it",
+		Metadata: map[string]string{"approval_id": approval.ID, "plugin": approval.Plugin},
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied,
 		"deciding this approval requires reading its plan, which this session may not do"))
@@ -9402,16 +9397,13 @@ func (s *Server) requireApprovalNodeReach(w http.ResponseWriter, p principal, ap
 		return true
 	}
 	denied := s.deniedApprovalNodeCount(p, approval)
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        approval.NodeID,
-		Action:        "authorize.approval",
-		Scope:         "network:plan",
-		Decision:      "deny",
-		Reason:        fmt.Sprintf("%d node(s) in the approval are outside the session server allowlist", denied),
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   approval.NodeID,
+		Action:   "authorize.approval",
+		Scope:    "network:plan",
+		Decision: "deny",
+		Reason:   fmt.Sprintf("%d node(s) in the approval are outside the session server allowlist", denied),
 	})
 	writeError(w, http.StatusForbidden, fmt.Errorf(
 		"deciding this approval would disclose a plan covering %d node(s) this session cannot read: %w",
@@ -10453,6 +10445,20 @@ func (s *Server) recordAudit(ev model.AuditEvent) {
 	}
 }
 
+// withSource names the address the principal called from. A principal the
+// server made for its own work has none.
+func (p principal) withSource(ev model.AuditEvent) model.AuditEvent {
+	if _, named := ev.Metadata["source_ip"]; named || p.sourceIP == "" {
+		return ev
+	}
+	// A copy: callers keep their map, and some hand it to two events.
+	metadata := make(map[string]string, len(ev.Metadata)+1)
+	maps.Copy(metadata, ev.Metadata)
+	metadata["source_ip"] = p.sourceIP
+	ev.Metadata = metadata
+	return ev
+}
+
 func (s *Server) recordPrincipalAudit(p principal, ev model.AuditEvent) {
 	if ev.ActorID == "" {
 		ev.ActorID = p.ActorID
@@ -10463,7 +10469,7 @@ func (s *Server) recordPrincipalAudit(p principal, ev model.AuditEvent) {
 	if ev.CorrelationID == "" {
 		ev.CorrelationID = p.CorrelationID
 	}
-	s.recordAudit(ev)
+	s.recordAudit(p.withSource(ev))
 }
 
 func (s *Server) recordRequestAudit(r *http.Request, ev model.AuditEvent) {

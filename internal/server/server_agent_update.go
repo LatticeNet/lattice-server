@@ -239,7 +239,7 @@ func (s *Server) handleAgentUpdatePlan(w http.ResponseWriter, r *http.Request, p
 	if !s.requireNodeScope(w, p, "network:plan", nodeID) {
 		return
 	}
-	approval, err := s.createAgentUpdateApproval(r.Context(), nodeID, p.ActorID, req.Force, "manual", s.now())
+	approval, err := s.createAgentUpdateApprovalFor(r.Context(), nodeID, p, req.Force, "manual", s.now())
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, errAgentUpdateNoop) {
@@ -459,7 +459,13 @@ func (s *Server) evaluateAgentUpdatePolicies(now time.Time) {
 	}
 }
 
+// createAgentUpdateApproval plans an update for an actor who is not calling:
+// the sweep.
 func (s *Server) createAgentUpdateApproval(ctx context.Context, nodeID, actorID string, force bool, mode string, now time.Time) (model.Approval, error) {
+	return s.createAgentUpdateApprovalFor(ctx, nodeID, principal{Principal: rbac.Principal{ActorID: actorID}}, force, mode, now)
+}
+
+func (s *Server) createAgentUpdateApprovalFor(ctx context.Context, nodeID string, p principal, force bool, mode string, now time.Time) (model.Approval, error) {
 	node, ok := s.store.Node(nodeID)
 	if !ok {
 		return model.Approval{}, errors.New("node not found")
@@ -507,7 +513,7 @@ func (s *Server) createAgentUpdateApproval(ctx context.Context, nodeID, actorID 
 		Action:    agentUpdateApprovalAction(payload),
 		Plan:      plan,
 		Status:    model.ApprovalPending,
-		ActorID:   actorID,
+		ActorID:   p.ActorID,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -525,9 +531,8 @@ func (s *Server) createAgentUpdateApproval(ctx context.Context, nodeID, actorID 
 	if err := s.store.UpsertAgentUpdatePolicy(policy); err != nil {
 		return model.Approval{}, err
 	}
-	s.recordAudit(model.AuditEvent{
+	s.recordPrincipalAudit(p, model.AuditEvent{
 		ID:       id.New("audit"),
-		ActorID:  actorID,
 		NodeID:   nodeID,
 		Action:   "agent.update.plan",
 		Scope:    "network:plan",

@@ -424,15 +424,12 @@ func (s *Server) requireGlobalNetGuardScope(w http.ResponseWriter, p principal, 
 	if !principalHasNodeRestriction(p) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.scope",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "global netguard objects require an unrestricted server allowlist",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.scope",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "global netguard objects require an unrestricted server allowlist",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false

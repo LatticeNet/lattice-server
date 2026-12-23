@@ -68,15 +68,12 @@ func (s *Server) requireReadableNodes(w http.ResponseWriter, p principal, scope,
 	if denied == 0 {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.nodeset",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        fmt.Sprintf("%d node(s) outside the session server allowlist", denied),
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.nodeset",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   fmt.Sprintf("%d node(s) outside the session server allowlist", denied),
 	})
 	writeError(w, http.StatusForbidden, unreadableNodesError(denied, scope, what))
 	return false
@@ -230,15 +227,12 @@ func (s *Server) writeRefusal(w http.ResponseWriter, p principal, r *scopedNodeR
 	if err == nil {
 		return false
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.nodeset",
-		Scope:         r.scope,
-		Decision:      "deny",
-		Reason:        fmt.Sprintf("%d node(s) outside the session server allowlist", r.Denied()),
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.nodeset",
+		Scope:    r.scope,
+		Decision: "deny",
+		Reason:   fmt.Sprintf("%d node(s) outside the session server allowlist", r.Denied()),
 	})
 	writeError(w, http.StatusForbidden, err)
 	return true

@@ -28,6 +28,8 @@ const (
 	// ReasonStarting is for a signature alone: which ports the service has cannot
 	// be told yet.
 	ReasonStarting = "starting"
+	// ReasonNotRunning is for a baseline alone, which covers only what runs.
+	ReasonNotRunning = PendingNotRunning
 )
 
 // StartGrace is how long a unit may take after its start until a port that it

@@ -1035,3 +1035,32 @@ func TestSigningIsNoOrder(t *testing.T) {
 		do(http.MethodPost, "/api/services/undeclare", map[string]string{"id": id})
 	}
 }
+
+// A baseline covers what runs, and names what does not.
+func TestABaselineNamesWhatDoesNotRun(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	down := func(name, origin, enabled string) observed {
+		o := with(running(name), `{"active":"inactive","sub":"dead"}`)
+		o.labels["origin"], o.enabled = origin, enabled
+		return o
+	}
+	f.units("node-a", running("web.service"), running("signed.service"), running("old.service"))
+	f.containers("node-a")
+	f.minutes(2)
+	f.sign("node-a/systemd/signed.service", "node-a/systemd/old.service")
+	f.retire("node-a/systemd/old.service", "")
+	f.units("node-a", running("web.service"), down("signed.service", "local", "enabled"), down("old.service", "local", "enabled"),
+		down("spare.service", "local", "disabled"), failed("broken.service"),
+		down("ssh.service", "package", "enabled"), down("rpcbind.service", "package", "disabled"))
+	f.minutes(2)
+	b := f.ledger("").Baselines[0]
+	want := []services.LeftOut{
+		{ID: "service:node-a/systemd/broken.service", Reason: "not_running"},
+		{ID: "service:node-a/systemd/spare.service", Reason: "not_running"},
+		{ID: "service:node-a/systemd/ssh.service", Reason: "not_running"},
+	}
+	if b.Hash == "" || b.Services != 1 || !slices.Equal(b.LeftOut, want) {
+		t.Errorf("baseline = %+v", b)
+	}
+	f.signBaseline("node-a")
+}

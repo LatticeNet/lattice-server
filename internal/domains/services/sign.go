@@ -246,8 +246,8 @@ type Baseline struct {
 	LeftOut []LeftOut `json:"left_out,omitempty"`
 }
 
-// LeftOut is a service whose ports are not known, now or yet. A baseline that
-// covered it would say that they are.
+// LeftOut is a service whose ports are not known, now or yet, or that does not
+// run. A baseline that covered it would say that they are known.
 type LeftOut struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
@@ -323,6 +323,12 @@ func offerOf(nodeID string, all []*Service, lists Lists, ledger store.ServiceLed
 			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, s.gap})
 		case !s.isJob() && s.starting(declaredPorts(ledger, s)):
 			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, ReasonStarting})
+		case !s.isJob() && !s.Up() && (!s.System || s.Enabled == unitEnabled):
+			// Its ports are news when it starts, unless a declaration names them. A part
+			// of the system that is not enabled is not expected to start.
+			if _, declared := ledger.Declarations[LedgerKey(s.ID)]; !declared {
+				offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, ReasonNotRunning})
+			}
 		case s.System || s.isJob():
 			if open := beyondLoopback(s.stays); len(open) > 0 {
 				offer.SystemListen[s.localKey()] = open

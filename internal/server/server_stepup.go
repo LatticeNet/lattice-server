@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"strconv"
@@ -65,12 +66,12 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p 
 
 // requireSessionCode checks a second-factor code sent from inside a session. A
 // passcode works once: its time step is advanced as at login. A recovery code
-// is accepted only where the caller says so. Failures share the per-user budget
-// of the login path; once it is spent every code answers 429 with Retry-After,
-// the right one included, and the operator gets one message an hour. Login with
-// a right code and passkey step-up do not draw on the budget, so neither closes.
+// is accepted only where the caller says so. Failures draw on a budget per user
+// that is apart from the one for logins; once it is spent every code answers 429
+// with Retry-After, the right one included, and the operator gets one message an
+// hour. Passkey step-up does not draw on it.
 func (s *Server) requireSessionCode(w http.ResponseWriter, r *http.Request, p principal, user model.User, code, action string, allowRecovery bool) bool {
-	key := "totp:" + user.ID
+	key := "session-totp:" + user.ID
 	deny := func(status int, reason, message string) bool {
 		if emit, suppressed, _ := s.authFailAuditThrottle.Allow("session-code|"+action+"|"+reason+"|"+user.ID, s.now()); emit {
 			ev := model.AuditEvent{ID: id.New("audit"), Action: action, Decision: "deny", Reason: reason, Metadata: map[string]string{"source_ip": s.clientIP(r)}}
@@ -186,6 +187,13 @@ func (s *Server) issueStepUpGrant(p principal) (string, time.Time, error) {
 	}
 	s.stepUp.mu.Unlock()
 	return token, now.Add(stepUpGrantTTL), nil
+}
+
+// dropStepUpGrants ends every grant of the account, in all its sessions.
+func (s *Server) dropStepUpGrants(userID string) {
+	s.stepUp.mu.Lock()
+	defer s.stepUp.mu.Unlock()
+	maps.DeleteFunc(s.stepUp.grants, func(_ string, g stepUpGrant) bool { return g.ActorID == userID })
 }
 
 // pruneStepUpGrantsLocked drops grants too old for any use.

@@ -1974,7 +1974,9 @@ func (s *Server) withAuth(scope string, next func(http.ResponseWriter, *http.Req
 
 func mfaSetupAllowedPath(path string) bool {
 	switch path {
-	case "/api/me", "/api/logout", "/api/2fa/totp/enroll", "/api/2fa/totp/activate":
+	case "/api/me", "/api/logout", "/api/2fa/totp/enroll", "/api/2fa/totp/activate",
+		// An account with a passkey sets up its authenticator with a grant.
+		"/api/security/step-up/webauthn/begin", "/api/security/step-up/webauthn/finish":
 		return true
 	default:
 		return false
@@ -2589,6 +2591,15 @@ func (s *Server) handle2FAEnroll(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, http.StatusConflict, errors.New("2fa already enabled; disable it first"))
 		return
 	}
+	var req struct {
+		StepUpGrant string `json:"step_up_grant"`
+	}
+	if r.ContentLength != 0 && !decodeClientJSON(w, r, &req) {
+		return
+	}
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "2fa.enroll") {
+		return
+	}
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2629,7 +2640,8 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	var req struct {
-		Code string `json:"code"`
+		Code        string `json:"code"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -2637,6 +2649,9 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 	user, ok := s.store.User(p.ActorID)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, errors.New("unknown user"))
+		return
+	}
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "2fa.activate") {
 		return
 	}
 	if user.TOTPSecret == "" {

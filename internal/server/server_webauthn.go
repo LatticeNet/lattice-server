@@ -226,9 +226,7 @@ func (s *Server) requireInteractiveUser(w http.ResponseWriter, p principal) (mod
 }
 
 // handleWebAuthnRegisterBegin starts a passkey registration for the current
-// operator. Registering a login-capable credential is security-sensitive, so a
-// user who has TOTP enrolled must present a fresh step-up grant (the same verb
-// used to reveal secrets or perform destructive actions).
+// operator. An account that has a factor adds the next one with a step-up grant.
 func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -244,7 +242,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 	if !decodeClientJSON(w, r, &req) {
 		return
 	}
-	if user.TOTPEnabled && !s.requireStepUpGrant(w, p, strings.TrimSpace(req.StepUpGrant), "webauthn.register") {
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "webauthn.register") {
 		return
 	}
 	if s.store.CountWebAuthnCredentialsByUser(user.ID) >= store.MaxWebAuthnCredentialsPerUser {
@@ -303,7 +301,7 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 	if !decodeClientJSON(w, r, &req) {
 		return
 	}
-	if user.TOTPEnabled && !s.requireStepUpGrant(w, p, strings.TrimSpace(req.StepUpGrant), "webauthn.register") {
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "webauthn.register") {
 		return
 	}
 	challenge, session, ok := s.loadWebAuthnChallenge(w, req.ChallengeID, s.clientIP(r), auth.WebAuthnPurposeRegister)
@@ -412,7 +410,7 @@ func (s *Server) handleWebAuthnRename(w http.ResponseWriter, r *http.Request, p 
 }
 
 // handleWebAuthnDelete removes a passkey. Deleting a login-capable credential is
-// security-sensitive, so a TOTP-enrolled user must present a fresh step-up grant.
+// security-sensitive, so it takes a step-up grant, and ends the account's grants.
 // Deleting the operator's last passkey is blocked only when the account has no
 // other way in (no password) — in this deployment every account keeps a
 // password, so removing all passkeys is permitted.
@@ -432,7 +430,7 @@ func (s *Server) handleWebAuthnDelete(w http.ResponseWriter, r *http.Request, p 
 	if !decodeClientJSON(w, r, &req) {
 		return
 	}
-	if user.TOTPEnabled && !s.requireStepUpGrant(w, p, strings.TrimSpace(req.StepUpGrant), "webauthn.delete") {
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "webauthn.delete") {
 		return
 	}
 	cred, found := s.store.WebAuthnCredential(strings.TrimSpace(req.ID))
@@ -456,6 +454,7 @@ func (s *Server) handleWebAuthnDelete(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusNotFound, errors.New("passkey not found"))
 		return
 	}
+	s.dropStepUpGrants(user.ID)
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "webauthn.delete", Decision: "allow"})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -40,6 +40,14 @@ func (s *Server) orderStepUpState(p principal) string {
 	return orderStepUpNoSecondFactor
 }
 
+// requireFactorStepUp is the gate in front of a change of the caller's factors:
+// a passkey added or removed, an authenticator set up. The first factor of an
+// account asks for none, because there is nothing to ask. Turning the
+// authenticator off is not behind it: that takes a code of its own.
+func (s *Server) requireFactorStepUp(w http.ResponseWriter, p principal, grantID, action string) bool {
+	return s.requireOrderStepUp(w, p, grantID, model.AuditEvent{Action: action})
+}
+
 // requireOrderStepUp is the gate in front of an order. It answers a missing or
 // expired grant as the secret reveal gate does, 403 step_up_required, and
 // audits the refusal as ev. The handler checks scope first.

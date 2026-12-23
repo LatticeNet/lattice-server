@@ -106,7 +106,7 @@ func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 
 // post sends a batch with the hash an agent would give it: the server takes a
 // hash it knows as "nothing changed".
-func (f *servicesFixture) post(b model.FactBatch) {
+func (f *servicesFixture) post(b model.FactBatch) (hash string) {
 	f.t.Helper()
 	b.Hash = fmt.Sprintf("%x", sha256.Sum256(mustJSON(f.t, b)))
 	nodeID, collector := b.NodeID, b.Collector
@@ -114,6 +114,7 @@ func (f *servicesFixture) post(b model.FactBatch) {
 	if rec.Code != http.StatusOK {
 		f.t.Fatalf("POST facts %s/%s = %d %s", nodeID, collector, rec.Code, rec.Body)
 	}
+	return b.Hash
 }
 
 func (f *servicesFixture) get(path string, into any) {

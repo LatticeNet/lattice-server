@@ -37,6 +37,9 @@ const attentionKnockGate = attention.ControlKnockGate
 const (
 	attentionEvery       = time.Minute
 	attentionReadTimeout = 10 * time.Second
+	// absentCoreAge is how old an incident has to be before the absence of the
+	// core means that it was removed.
+	absentCoreAge = 24 * time.Hour
 )
 
 // attentionState is what the sweeps that open and send incidents keep.
@@ -104,8 +107,8 @@ func (s *Server) evaluateAttention(now time.Time) {
 // would take the record for a page it still has to answer (adoptLegacyAlerts).
 //
 // A core that is merely absent may have died a moment ago, and that is what the
-// probe pages for. Its absence closes an incident the operator was told about
-// and never holds one back.
+// probe pages for. Its absence closes an incident the operator was told about,
+// after a day, and never holds one back.
 func (s *Server) settleRetiredCores(cores map[string]attention.CoreState, now time.Time) {
 	for nodeID, state := range cores {
 		key := incidentKey(EventServiceDown, nodeID, "", "")
@@ -116,7 +119,7 @@ func (s *Server) settleRetiredCores(cores map[string]attention.CoreState, now ti
 			}
 			continue
 		case attention.CoreAbsent:
-			if inc, ok := s.store.ActiveIncident(key); !ok || inc.Notified != store.IncidentNotifiedOpen || inc.OwedOpen {
+			if inc, ok := s.store.ActiveIncident(key); !ok || inc.Notified != store.IncidentNotifiedOpen || inc.OwedOpen || now.Sub(inc.OpenedAt) <= absentCoreAge {
 				continue
 			}
 		}
@@ -211,7 +214,10 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, p princip
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	items, err := attention.Cleanup(r.Context(), serviceHost{s.store, s.graphStore}, s.now(), func(nodeID string) bool {
+	s.attention.mu.Lock()
+	inUse := s.attention.watch.InUse()
+	s.attention.mu.Unlock()
+	items, err := attention.Cleanup(r.Context(), serviceHost{s.store, s.graphStore}, s.now(), inUse, func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
 	})
 	if err != nil {

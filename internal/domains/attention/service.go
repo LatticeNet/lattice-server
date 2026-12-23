@@ -174,8 +174,9 @@ func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*
 	case noFile(s) && !isUp(s):
 		return nil, retired(open, "Its unit file was deleted.")
 	// Switching a failed unit off leaves it failed. Whether that happened, or
-	// the unit was never enabled, only an earlier scan can tell.
-	case unitOff(s) && (s.Active == activeInactive || s.Health == services.HealthFailed && t.wasOn):
+	// the unit was already off when it ran and failed, only earlier scans can
+	// tell.
+	case unitOff(s) && (s.Active == activeInactive || s.Health == services.HealthFailed && t.wasOn && !t.offWhileUp):
 		return nil, retired(open, "It is disabled and does not run.")
 	case s.Health == services.HealthFailed:
 		return l.serviceProblem(open.Kind, AdviceUnitFailed, s, t), nil

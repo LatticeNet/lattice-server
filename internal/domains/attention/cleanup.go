@@ -43,8 +43,8 @@ type Host interface {
 // Cleanup lists, on the nodes visible reports true for, the certificates that
 // expired more than a week ago without a service seen using them, the containers
 // that exited more than a week ago and the processes outside any service that
-// listen beyond the machine.
-func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID string) bool) ([]CleanupItem, error) {
+// listen beyond the machine. inUse is what Watch.InUse returns.
+func Cleanup(ctx context.Context, host Host, now time.Time, inUse map[string]bool, visible func(nodeID string) bool) ([]CleanupItem, error) {
 	nodes := slices.DeleteFunc(host.Nodes(), func(n model.Node) bool { return !visible(n.ID) })
 	snap, err := host.NodeSnapshot(ctx, NodeIDs(nodes), EntityKinds...)
 	if err != nil {
@@ -53,7 +53,7 @@ func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID 
 	l := newLedger(now, nodes, snap)
 	items := []CleanupItem{}
 	for _, c := range l.certs {
-		if !c.known || len(c.servedBy) > 0 || c.left(now) >= -leftOverAge || !l.whole[[2]string{c.nodeID, sourceCerts}] {
+		if !c.known || c.used() || inUse[c.id] || c.left(now) >= -leftOverAge || !l.whole[[2]string{c.nodeID, sourceCerts}] {
 			continue
 		}
 		items = append(items, CleanupItem{Kind: CleanupCertificate, NodeID: c.nodeID, ID: c.id, Name: c.name,

@@ -357,6 +357,7 @@ func TestARetiredDigestSaysSo(t *testing.T) {
 		}
 	}
 	f.srv.adoptLegacyAlerts(f.clock.now())
+	f.clock.advance(25 * time.Hour)
 	f.sent("three removed cores", f.minutes(2), "service.recovered: 3 sing-box cores retired")
 
 	f.units("node-a", failed("a.service"), failed("b.service"), failed("c.service"), failed("d.service"), failed("e.service"))
@@ -478,7 +479,7 @@ func TestAnExpiredLinkProvesNothing(t *testing.T) {
 			links++
 		}
 	}
-	items, err := attention.Cleanup(t.Context(), snapshotHost{nodes, snap}, now, func(string) bool { return true })
+	items, err := attention.Cleanup(t.Context(), snapshotHost{nodes, snap}, now, nil, func(string) bool { return true })
 	if err != nil || links != 1 || len(items) != 1 || items[0].Name != "shop.example" {
 		t.Fatalf("links=%d items=%+v err=%v", links, items, err)
 	}
@@ -595,4 +596,328 @@ func TestALoopingCertbotIsToldWhileNoCertificateSaysIt(t *testing.T) {
 	quiet.scheduled = "false"
 	f.certs["node-a"] = []testCert{quiet, f.certExpiring("shop.example", 28*testDay)}
 	f.sent("certbot itself", f.minutes(3), "service.crash_loop: certbot.service on name-node-a keeps restarting")
+}
+
+func TestAUnitDisabledWhileItRanAndThenFailedIsOneIncident(t *testing.T) {
+	const opened = "service.failed: hand.service on name-node-a failed"
+	setup := func(t *testing.T) *attentionFixture {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", running("hand.service"))
+		f.minutes(2)
+		f.units("node-a", disabledUnit("hand.service", "active", "running"))
+		f.minutes(2)
+		f.units("node-a", disabledUnit("hand.service", "failed", "failed"))
+		f.sent("failed", f.minutes(90), opened)
+		if inc := f.incidents("?state=open"); len(inc) != 1 || inc[0].Flaps != 0 {
+			t.Fatalf("incidents = %+v", inc)
+		}
+		return f
+	}
+	t.Run("works", func(t *testing.T) {
+		f := setup(t)
+		f.units("node-a", disabledUnit("hand.service", "active", "running"))
+		f.sent("works", f.minutes(3), "service.fixed: hand.service on name-node-a is running again")
+	})
+	t.Run("stopped", func(t *testing.T) {
+		f := setup(t)
+		f.units("node-a", disabledUnit("hand.service", "inactive", "dead"))
+		f.sent("stopped", f.minutes(3), "service.fixed: hand.service on name-node-a is retired")
+	})
+	t.Run("gone", func(t *testing.T) {
+		f := setup(t)
+		f.units("node-a", running("web.service"))
+		f.sent("gone", f.minutes(3), "service.fixed: hand.service on name-node-a is retired")
+	})
+}
+
+// The first report of an agent has the lineages and no links: it has not asked
+// anybody yet.
+func TestAnAgentThatStartsSaysNothingAboutUses(t *testing.T) {
+	setup := func(t *testing.T, left time.Duration) (*attentionFixture, testCert) {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", failed("certbot.service"), failed("nginx.service"))
+		return f, f.certExpiring("shop.example", left)
+	}
+	t.Run("nothing is known yet", func(t *testing.T) {
+		for title, left := range map[string]time.Duration{"9 days left": 10*testDay - time.Hour, "2 days left": 3*testDay - time.Hour} {
+			for _, scheduled := range []string{"true", "false", ""} {
+				f, due := setup(t, left)
+				due.scheduled = scheduled
+				f.units("node-a", failed("certbot.service"), running("nginx.service"))
+				f.certs["node-a"] = []testCert{noUseSeen(due)}
+				f.sent("no links yet", f.minute())
+				// The same report is still the last one when the next evaluations run.
+				delete(f.certs, "node-a")
+				f.sent("no new report", f.minutes(3))
+				f.certs["node-a"] = []testCert{due}
+				f.sent("links", f.minutes(3), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: "+title)
+				if inc := f.incidents("?state=open")[0]; inc.Affects.Status != "named" || (inc.Severity == "critical") != (left < 5*testDay) {
+					t.Fatalf("incident = %+v", inc)
+				}
+			}
+		}
+	})
+	t.Run("open incidents stay as they are", func(t *testing.T) {
+		f, due := setup(t, 3*testDay-time.Hour)
+		f.certs["node-a"] = []testCert{due}
+		if got := f.minutes(3); len(got) != 2 {
+			t.Fatalf("sent %q", got)
+		}
+		texts := func() string {
+			out := ""
+			for _, inc := range f.store.ActiveIncidents() {
+				out += fmt.Sprintf("%s %s %s %s %v\n", inc.Key, inc.Severity, inc.Title, inc.Detail, *inc.Affects)
+			}
+			return out
+		}
+		before := texts()
+		for _, name := range []string{"shop.example", "nginx.service"} {
+			if !strings.Contains(before, name) {
+				t.Fatalf("incidents = %s", before)
+			}
+		}
+		for range 3 {
+			f.certs["node-a"] = []testCert{noUseSeen(due)}
+			f.sent("agent started", f.minute())
+			if got := texts(); got != before {
+				t.Fatalf("changed from\n%s to\n%s", before, got)
+			}
+			f.certs["node-a"] = []testCert{due}
+			f.sent("links", f.minutes(2))
+		}
+	})
+	t.Run("the server started as well", func(t *testing.T) {
+		for _, scheduled := range []string{"true", "false"} {
+			f, due := setup(t, 3*testDay-time.Hour)
+			due.scheduled = scheduled
+			f.units("node-a", running("nginx.service"))
+			f.certs["node-a"] = []testCert{due}
+			f.minutes(2)
+			before := f.incidents("?state=open")[0]
+			f.restart()
+			f.certs["node-a"] = []testCert{noUseSeen(due)}
+			f.sent("no links yet", f.minute())
+			if got := f.incidents("?state=open")[0]; got.Detail != before.Detail || got.Severity != before.Severity || got.Affects.Status != "named" {
+				t.Fatalf("scheduled %s: incident = %+v", scheduled, got)
+			}
+		}
+	})
+	t.Run("certbot's own incident names the same hosts", func(t *testing.T) {
+		f, healthy := setup(t, 80*testDay)
+		f.units("node-a", failed("certbot.service"), running("nginx.service"))
+		f.certs["node-a"] = []testCert{healthy}
+		f.sent("open", f.minutes(3), "service.failed: certbot.service on name-node-a failed")
+		before := f.incidents("?state=open")[0]
+		f.certs["node-a"] = []testCert{noUseSeen(healthy)}
+		f.sent("agent started", f.minute())
+		if got := f.incidents("?state=open")[0]; !strings.Contains(before.Detail, "shop.example") || got.Detail != before.Detail {
+			t.Fatalf("detail = %q, was %q", got.Detail, before.Detail)
+		}
+	})
+}
+
+func TestNoUseSeenTakesTwoReportsOfTheAgent(t *testing.T) {
+	const opened = "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 9 days left"
+	setup := func(t *testing.T) (*attentionFixture, testCert) {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", running("nginx.service"))
+		return f, noUseSeen(f.certExpiring("shop.example", 10*testDay-time.Hour))
+	}
+	t.Run("the second one is only a hash", func(t *testing.T) {
+		f, due := setup(t)
+		f.certs["node-a"] = []testCert{due}
+		f.clock.advance(time.Minute)
+		hash := f.postCerts("node-a")
+		delete(f.certs, "node-a")
+		f.sent("one report", f.minutes(5))
+		batch := model.FactBatch{NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600, Hash: hash}
+		if rec := doAgentRaw(t, f.handler, http.MethodPost, "/api/agent/facts", string(mustJSON(t, batch)), f.tokens["node-a"]); !strings.Contains(rec.Body.String(), `"skipped":true`) {
+			t.Fatalf("hash-only report = %s", rec.Body)
+		}
+		f.sent("two reports", f.minute(), opened)
+	})
+	t.Run("they have to agree about the schedule", func(t *testing.T) {
+		f, due := setup(t)
+		blind := due
+		blind.scheduled = ""
+		for range 3 {
+			f.certs["node-a"] = []testCert{due}
+			f.sent("scheduled", f.minute())
+			f.certs["node-a"] = []testCert{blind}
+			f.sent("cannot tell", f.minutes(2))
+		}
+		f.certs["node-a"] = []testCert{due}
+		f.sent("scheduled twice", f.minutes(2), opened)
+	})
+	t.Run("in a row", func(t *testing.T) {
+		f, due := setup(t)
+		f.certs["node-a"] = []testCert{due}
+		f.sent("one", f.minute())
+		delete(f.certs, "node-a")
+		f.clock.advance(3 * time.Hour)
+		f.certs["node-a"] = []testCert{due}
+		f.sent("one more after hours of silence", f.minute())
+		f.sent("two", f.minute(), opened)
+	})
+	t.Run("one report without a schedule sends nothing", func(t *testing.T) {
+		f, _ := setup(t)
+		list := func(scheduled string) []testCert {
+			var out []testCert
+			for _, name := range []string{"a.example", "b.example", "c.example"} {
+				c := noUseSeen(f.certExpiring(name, -3*testDay))
+				c.scheduled = scheduled
+				out = append(out, c)
+			}
+			return out
+		}
+		f.certs["node-a"] = list("false")
+		f.sent("quiet", f.minutes(3))
+		f.certs["node-a"] = list("")
+		f.sent("systemctl did not answer", f.minutes(3))
+		f.certs["node-a"] = list("false")
+		f.sent("it answers again", f.minutes(3))
+		if got := f.active(); len(got) != 0 {
+			t.Fatalf("incidents = %v", got)
+		}
+	})
+}
+
+func TestAUseThatWasSeenKeepsACertificateOffTheCleanupListForOneReport(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", running("nginx.service"))
+	old := f.certExpiring("shop.example", -8*testDay)
+	f.certs["node-a"] = []testCert{old}
+	f.minutes(2)
+	f.certs["node-a"] = []testCert{noUseSeen(old)}
+	f.minute()
+	if got := f.cleanupNames(); len(got) != 0 {
+		t.Fatalf("after one report without the use: %v", got)
+	}
+	f.minute()
+	if got := f.cleanupNames(); len(got) != 1 {
+		t.Fatalf("after two: %v", got)
+	}
+}
+
+func TestAWatchedEndpointCountsAsUsed(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	target := noUseSeen(f.certExpiring("shop.example", 2*testDay+time.Hour))
+	target.manager, target.scheduled = "target", ""
+	f.certs["node-a"] = []testCert{target}
+	f.sent("one critical message", f.minutes(3), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 2 days left")
+	if inc := f.incidents("?state=open")[0]; inc.Severity != "critical" || strings.Contains(inc.Detail, "No service was seen") {
+		t.Fatalf("incident = %+v", inc)
+	}
+	f.clock.advance(12 * testDay)
+	f.minute()
+	if got := f.cleanupNames(); len(got) != 0 {
+		t.Fatalf("clean-up = %v", got)
+	}
+}
+
+func TestAnAbsentCoreIsRetiredAfterADay(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	loose := unit("sing-box", "sing-box", "active", "session", "tcp/0.0.0.0:443")
+	loose.path, loose.labels = "process/0/sing-box", map[string]string{"supervisor": "process", "uid": "0", "exe": "sing-box"}
+	f.units("node-a", loose)
+	f.probeCore(true)
+	f.minutes(2)
+	f.units("node-a", running("web.service"))
+	f.sent("died", f.coreMinutes(10), "service.down: sing-box down on name-node-a")
+	opened := f.incidents("?state=open")[0].OpenedAt
+	f.clock.set(opened.Add(24*time.Hour - 2*time.Minute))
+	if got := f.coreMinutes(2); slices.Contains(got, "service.recovered: sing-box on name-node-a is retired") {
+		t.Fatalf("within a day: %q", got)
+	}
+	f.sent("older than a day", f.coreMinutes(1), "service.recovered: sing-box on name-node-a is retired")
+}
+
+func TestADisabledNodeEndsItsAttentionIncidents(t *testing.T) {
+	f := newAttentionFixture(t, "node-a", "node-b")
+	for _, id := range []string{"node-a", "node-b"} {
+		f.gated(id).ForeignTables = nil
+		f.units(id, failed("backup.service"), looping("worker.service", 7), running("nginx.service"))
+		f.certs[id] = []testCert{f.certExpiring("shop.example", 20*testDay)}
+	}
+	f.minutes(5)
+	if got := f.active(); len(got) != 8 {
+		t.Fatalf("incidents = %v", got)
+	}
+	disable := func(disabled bool) {
+		res := doJSON(t, f.handler, http.MethodPost, "/api/nodes/disable", fmt.Sprintf(`{"node_id":"node-a","disabled":%t}`, disabled), f.cookies, f.csrf)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("disable = %d", res.StatusCode)
+		}
+	}
+	lists, certs, guard := f.lists["node-a/units"], f.certs["node-a"], f.guards["node-a"]
+	disable(true)
+	f.silence("node-a")
+	f.sent("retired", f.minute(), "cert.renewed: Certificate shop.example on name-node-a is retired", "control.restored: SSH knock gate on name-node-a is retired",
+		"service.fixed: backup.service on name-node-a is retired", "service.stable: worker.service on name-node-a is retired")
+	if got := f.active(); len(got) != 4 || slices.ContainsFunc(got, func(key string) bool { return strings.Contains(key, "node-a") }) {
+		t.Fatalf("incidents = %v", got)
+	}
+	f.sent("only the other node is reminded of", f.minutes(35), "control.lost: Not acknowledged after 30 min: SSH knock gate on name-node-b is missing")
+
+	disable(false)
+	f.lists["node-a/units"], f.certs["node-a"], f.guards["node-a"] = lists, certs, guard
+	if got := f.minutes(5); len(got) != 4 {
+		t.Fatalf("enabled again: %q", got)
+	}
+}
+
+// Agents before the lineages name a certificate by its fingerprint. Such a list
+// says nothing about lineages, however short it is.
+func TestAListOfOldCertificateIDsIsNotAWholeList(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", running("nginx.service"))
+	f.certs["node-a"] = []testCert{f.certExpiring("shop.example", 20*testDay)}
+	f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left")
+	delete(f.certs, "node-a")
+	f.units("node-a", running("nginx.service"), failed("certbot.service"))
+	const old = "cert:node-a/5f1c2a"
+	for range 3 {
+		f.clock.advance(time.Minute)
+		f.post(model.FactBatch{NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600,
+			Entities: []model.GraphEntity{{ID: old, Kind: "cert"}},
+			Facts:    []model.GraphFact{{Entity: old, Key: "tls.not_after", Value: json.RawMessage(`"2027-01-01T00:00:00Z"`)}}})
+		f.reportAll()
+		f.sent("an agent rolled back", f.sweep())
+	}
+	if got := f.active(); !slices.Equal(got, []string{"cert.renewal_failing/node-a/lineage/certbot/shop.example"}) {
+		t.Fatalf("incidents = %v", got)
+	}
+
+	// Without an incident of a certificate, nothing says why certbot fails.
+	g := newAttentionFixture(t, "node-a")
+	g.units("node-a", failed("certbot.service"))
+	for range 3 {
+		g.clock.advance(time.Minute)
+		g.post(model.FactBatch{NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600, Entities: []model.GraphEntity{{ID: old, Kind: "cert"}}})
+		g.reportAll()
+		g.sent("certbot waits for the list", g.sweep())
+	}
+}
+
+// Several nodes were hardened before task results reached the approvals. Their
+// only arm wrote an sshd drop-in, and both records were later dismissed as
+// superseded. Lattice never put a gate there.
+func TestAHardeningOnlyArmPromisesNoGate(t *testing.T) {
+	f := newAttentionFixture(t, "node-a", "node-b")
+	enrolSSHGuard(t, f.store, "node-a")
+	enrolSSHGuard(t, f.store, "node-b")
+	at := f.clock.now().Add(-30 * testDay)
+	arm := func(node string, ports []int, mgmt []string) {
+		seedSSHGuardArm(t, f.store, model.Approval{ID: "arm-" + node, NodeID: node, Status: model.ApprovalApproved, CreatedAt: at, UpdatedAt: at}, ports, mgmt)
+		seedSSHGuardConfirm(t, f.store, model.Approval{ID: "confirm-" + node, NodeID: node, Status: model.ApprovalApproved, CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute)})
+		dismissAsSuperseded(t, f.handler, f.cookies, f.csrf, "arm-"+node)
+		dismissAsSuperseded(t, f.handler, f.cookies, f.csrf, "confirm-"+node)
+		f.guards[node] = &model.GuardNodeReality{NFTVersion: "1.0.9", ForeignTables: []string{"inet docker"}}
+	}
+	arm("node-a", nil, nil)
+	arm("node-b", knockTestPorts, []string{"203.0.113.5"}) // the same history with a gate
+	f.sent("only the gate that was installed", f.minutes(10), "control.lost: SSH knock gate on name-node-b is missing")
+	if got := f.active(); !slices.Equal(got, []string{"control.lost/node-b/knock-gate"}) {
+		t.Fatalf("incidents = %v", got)
+	}
 }

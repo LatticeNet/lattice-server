@@ -81,7 +81,7 @@ type Ending struct {
 
 type Input struct {
 	Now      time.Time
-	Nodes    []model.Node
+	Nodes    []model.Node // without the disabled ones
 	Snapshot graph.NodeSnapshot
 	Controls []Control
 	Active   []store.Incident
@@ -111,7 +111,8 @@ type Watch struct {
 	// only while it runs or has failed, so when it leaves the list its last run
 	// may well have worked.
 	jobs   map[string]bool
-	misses map[string]miss // control subject
+	uses   map[string]certUse // certificate
+	misses map[string]miss    // control subject
 }
 
 // apart reports that two reports are too far from each other to count as in a
@@ -125,6 +126,7 @@ func apart(earlier, later time.Time, ttl time.Duration) bool { return later.Sub(
 func (w *Watch) Evaluate(in Input) Outcome {
 	l := newLedger(in.Now, in.Nodes, in.Snapshot)
 	w.observe(l)
+	w.observeUses(l)
 
 	open := map[string]*store.Incident{} // by subject id
 	for i, inc := range in.Active {
@@ -159,12 +161,18 @@ func (w *Watch) Evaluate(in Input) Outcome {
 		s := &l.services[i]
 		// Without the whole list nobody can say which of the two it is.
 		if open[s.ID] == nil && s.Kind == kindCertbot &&
-			(told[s.NodeID] || l.quietDue(s.NodeID) || !l.whole[[2]string{s.NodeID, sourceCerts}]) {
+			(told[s.NodeID] || l.holdsCertbot(s.NodeID) || !l.whole[[2]string{s.NodeID, sourceCerts}]) {
 			continue
 		}
 		out.add(w.service(l, s, open[s.ID]))
 	}
 	for id, inc := range open {
+		// Nodes leaves the disabled ones out, and a deleted node takes its
+		// incidents with it.
+		if _, watched := l.nodeNames[inc.NodeID]; !watched {
+			out.Endings = append(out.Endings, *retired(inc, "Its node is disabled."))
+			continue
+		}
 		if !l.gone(id, inc) {
 			continue
 		}
@@ -217,6 +225,9 @@ type ledger struct {
 	// whole holds the sources whose last list is current and complete, so that
 	// what is not on it does not exist. Keyed by node and collector.
 	whole map[[2]string]bool
+	// certReports holds the last certificate report of a node while it is
+	// current.
+	certReports map[string]graph.SourceRecord
 }
 
 const sourceCerts = "certs"
@@ -225,7 +236,7 @@ func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledg
 	l := &ledger{
 		now: now, nodeNames: map[string]string{}, services: services.FromSnapshot(nodes, snap),
 		byID: map[string]*services.Service{}, certByID: map[string]*certificate{}, linksOf: map[string][]int{},
-		whole: map[[2]string]bool{},
+		whole: map[[2]string]bool{}, certReports: map[string]graph.SourceRecord{},
 	}
 	for _, n := range nodes {
 		l.nodeNames[n.ID] = n.EffectiveDisplayName()
@@ -240,12 +251,16 @@ func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledg
 		if e.Rel == "runs_on" || (e.ExpiresAt != nil && now.After(*e.ExpiresAt)) {
 			continue
 		}
-		l.linksOf[e.From] = append(l.linksOf[e.From], len(l.links))
-		l.linksOf[e.To] = append(l.linksOf[e.To], len(l.links))
-		l.links = append(l.links, e)
+		l.link(e)
 	}
 	l.readCertificates(snap)
 	return l
+}
+
+func (l *ledger) link(e graph.EdgeRecord) {
+	l.linksOf[e.From] = append(l.linksOf[e.From], len(l.links))
+	l.linksOf[e.To] = append(l.linksOf[e.To], len(l.links))
+	l.links = append(l.links, e)
 }
 
 // gone reports that a complete list no longer has the unit, container or

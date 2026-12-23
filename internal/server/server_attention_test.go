@@ -113,7 +113,9 @@ type testCert struct {
 	unreadable    bool     // its file gave no tls.cert
 }
 
-func (f *attentionFixture) postCerts(nodeID string) {
+// postCerts returns the hash of the batch, which is all an agent sends while
+// nothing changes.
+func (f *attentionFixture) postCerts(nodeID string) (hash string) {
 	b := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600}
 	for _, c := range f.certs[nodeID] {
 		id := "cert:" + nodeID + "/lineage/" + c.manager + "/" + c.name
@@ -140,7 +142,7 @@ func (f *attentionFixture) postCerts(nodeID string) {
 			b.Facts[i].TTLSec = 60
 		}
 	}
-	f.post(b)
+	return f.post(b)
 }
 
 func (f *attentionFixture) reportAll() {
@@ -611,7 +613,8 @@ func TestCertificateRules(t *testing.T) {
 		{name: "no use seen, scheduled, certbot failed", left: 28 * day, scheduled: "true", noUse: true, certbotFailed: true, advice: "renewal_failed"},
 		{name: "no use seen, scheduled, below five days", left: 4 * day, scheduled: "true", noUse: true, advice: "renewal_overdue"},
 		{name: "no use seen, scheduled, expired", left: -10 * day, scheduled: "true", noUse: true, advice: "renewal_overdue"},
-		{name: "no use seen, cannot tell the schedule", left: 10 * day, noUse: true, advice: "renewal_overdue"},
+		{name: "no use seen, cannot tell the schedule", left: 10 * day, noUse: true},
+		{name: "no use seen, cannot tell the schedule, certbot failed", left: 10 * day, noUse: true, certbotFailed: true, silent: true},
 		{name: "no use seen, not scheduled", left: 10 * day, scheduled: "false", noUse: true, certbotFailed: true, silent: true},
 		{name: "no use seen, not scheduled, expired", left: -10 * day, scheduled: "false", noUse: true, certbotFailed: true, silent: true},
 	} {

@@ -448,6 +448,7 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 	// Adopting twice, after a retry or in two windows, is one record.
 	for _, wl := range s.store.WorkloadUnits() {
 		if wl.Origin == model.WorkloadOriginAdopted && wl.ServiceUnitName == unit && s.store.ResolveNodeID(wl.Placement.NodeID) == nodeID {
+			s.declareAdopted(r.Context(), p, wl)
 			writeJSON(w, http.StatusOK, wl)
 			return
 		}
@@ -507,6 +508,7 @@ func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p prin
 		Decision: "allow",
 		Metadata: map[string]string{"workload_id": saved.ID, "service": unit},
 	})
+	s.declareAdopted(r.Context(), p, saved)
 	writeJSON(w, http.StatusOK, saved)
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 const (
@@ -27,6 +28,7 @@ const (
 
 	OwnershipObserved = "observed"
 	OwnershipDeclared = "declared"
+	OwnershipRetired  = "retired"
 
 	CoverageFresh   = "fresh"
 	CoveragePartial = "partial"
@@ -59,6 +61,7 @@ type Host interface {
 	Nodes() []model.Node
 	ResolveNodeID(raw string) string
 	WorkloadUnits() []model.WorkloadUnit
+	ServiceLedger() store.ServiceLedger
 	NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
 }
 
@@ -70,8 +73,8 @@ type Service struct {
 	Name     string `json:"name"`
 	// LocalName is what an operator calls the service on its node: the unit,
 	// the compose project and service, or the container or process name.
-	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, and bind
-	// finds the service by it.
+	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, by which the
+	// migration finds the service.
 	LocalName      string     `json:"local_name"`
 	Title          string     `json:"title"`
 	Kind           string     `json:"kind"`
@@ -99,13 +102,25 @@ type Service struct {
 	Exposure       string     `json:"exposure"`
 	Ownership      string     `json:"ownership"`
 	WorkloadID     string     `json:"workload_id,omitempty"`
-	ObservedAt     time.Time  `json:"observed_at"`
+	ObservedAt     time.Time  `json:"observed_at,omitzero"` // zero for a declared service nobody reported
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Links          []Link     `json:"links"`
+
+	Balance     string       `json:"balance"`
+	Drift       []Difference `json:"drift,omitempty"`
+	Declaration *Declaration `json:"declaration,omitempty"`
+	// ObservedHash names what a signature would accept now. It is empty when
+	// there is nothing current to sign.
+	ObservedHash string `json:"observed_hash,omitempty"`
+
 	// Provides is what the machine loses without the service, in words.
 	Provides string `json:"-"`
 	// Oneshot is a unit that runs a job and ends.
 	Oneshot bool `json:"-"`
+	// known says that all three facts of the service are current.
+	known bool
+	// expects are the public ports the catalogue names.
+	expects []int
 }
 
 type Link struct {
@@ -137,12 +152,25 @@ type Totals struct {
 	// SystemFailed is the failed part of System. Nobody is told about it, so
 	// this count is where it shows.
 	SystemFailed int `json:"system_failed"`
+
+	// How the services compare with what was signed. The first four count every
+	// declaration, also of a part of the system. A service that is gone is counted
+	// here and in no other number.
+	Declared   int `json:"declared"`
+	Drifted    int `json:"drifted"`
+	Gone       int `json:"gone"`
+	Returned   int `json:"returned"`
+	Undeclared int `json:"undeclared"`
 }
 
 type Report struct {
 	Services []Service  `json:"services"`
 	Coverage []Coverage `json:"coverage"`
 	Totals   Totals     `json:"totals"`
+	// Baselines has an entry for every node.
+	Baselines []Baseline `json:"baselines"`
+	// Pending are the WorkloadUnits that are not declarations yet.
+	Pending []PendingRecord `json:"pending"`
 }
 
 // Query narrows Report.Services. NodeID narrows the coverage and totals too.
@@ -153,6 +181,9 @@ type Query struct {
 	Category   string
 	Supervisor string
 	System     bool
+	// Fleet is a question about every node by somebody who may see them all. The
+	// answer then has the records whose node does not exist.
+	Fleet bool
 }
 
 // List answers GET /api/services for the nodes visible reports true for.
@@ -160,43 +191,72 @@ func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Qu
 	nodes := visibleNodes(host, func(nodeID string) bool {
 		return (q.NodeID == "" || nodeID == q.NodeID) && visible(nodeID)
 	})
-	all, snap, err := read(ctx, host, nodes)
+	r, err := read(ctx, host, nodes)
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, snap)}
-	for _, svc := range all {
+	for i := range r.all {
+		if snapshot, ok := r.all[i].snapshot(); ok {
+			r.all[i].ObservedHash = snapshotHash(snapshot)
+		}
+	}
+	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, r.snap), Baselines: baselinesOf(nodes, r), Pending: r.pending}
+	if q.Fleet {
+		report.Pending = append(report.Pending, strayRecords(host, r.ledger)...)
+	}
+	for _, svc := range r.all {
 		report.Totals.add(svc)
 		if q.matches(svc) {
 			report.Services = append(report.Services, svc)
 		}
 	}
+	for _, svc := range r.absent {
+		// A service that was retired and is gone is as it should be.
+		if svc.Ownership == OwnershipRetired {
+			continue
+		}
+		report.Totals.weigh(svc)
+		if q.matches(svc) {
+			report.Services = append(report.Services, svc)
+		}
+	}
+	sortServices(report.Services)
 	return report, nil
 }
 
-// Roster returns every service, plumbing included, on the nodes visible reports
-// true for.
+// Roster returns every service that was observed, plumbing included, on the
+// nodes visible reports true for.
 func Roster(ctx context.Context, host Host, visible func(nodeID string) bool) ([]Service, error) {
-	all, _, err := read(ctx, host, visibleNodes(host, visible))
-	return all, err
+	r, err := read(ctx, host, visibleNodes(host, visible))
+	return r.all, err
 }
 
 func visibleNodes(host Host, visible func(nodeID string) bool) []model.Node {
 	return slices.DeleteFunc(host.Nodes(), func(n model.Node) bool { return !visible(n.ID) })
 }
 
-func read(ctx context.Context, host Host, nodes []model.Node) ([]Service, graph.NodeSnapshot, error) {
+// roster is one read of some nodes, weighed against the ledger.
+type roster struct {
+	snap    graph.NodeSnapshot
+	ledger  store.ServiceLedger
+	all     []Service
+	absent  []Service // declared and on no list
+	pending []PendingRecord
+}
+
+func read(ctx context.Context, host Host, nodes []model.Node) (roster, error) {
 	ids := make([]string, 0, len(nodes))
 	for _, n := range nodes {
 		ids = append(ids, n.ID)
 	}
 	snap, err := host.NodeSnapshot(ctx, ids, EntityKind)
 	if err != nil {
-		return nil, snap, fmt.Errorf("read services: %w", err)
+		return roster{}, fmt.Errorf("read services: %w", err)
 	}
-	all := FromSnapshot(nodes, snap)
-	bind(all, host.WorkloadUnits(), host.ResolveNodeID)
-	return all, snap, nil
+	r := roster{snap: snap, ledger: host.ServiceLedger(), all: FromSnapshot(nodes, snap)}
+	r.absent = Weigh(nodes, snap, r.all, r.ledger)
+	r.pending = nameRecords(nodes, r, host)
+	return r, nil
 }
 
 type specFact struct {
@@ -267,14 +327,11 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			ObservedAt: e.ObservedAt, ExpiresAt: e.ExpiresAt,
 			Ports: []string{}, Links: []Link{},
 		}
-		svc.Title, svc.Category = svc.Name, categoryOther
-		if entry, ok := lookup(svc.Supervisor, svc.Unit, svc.Exe, svc.Image); ok {
-			svc.Title, svc.Kind, svc.Category, svc.System = entry.Title, entry.Kind, entry.Category, entry.System
-			svc.Provides = entry.Provides
-		}
+		svc.describe()
 
 		var spec specFact
-		if fresh(facts[factKey{e.ID, factSpec}], &spec) {
+		knowsSpec := fresh(facts[factKey{e.ID, factSpec}], &spec)
+		if knowsSpec {
 			svc.Enabled, svc.Oneshot = spec.Enabled, spec.Type == "oneshot"
 			svc.Origin = cmp.Or(svc.Origin, spec.Origin)
 		}
@@ -290,6 +347,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 				state.Active, listen.Ports = "active", state.OldPorts
 			}
 			svc.Health = healthOf(state.Active, state.Sub)
+			svc.known = knowsSpec && knowsPorts && svc.Health != HealthUnknown
 			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
 			svc.Restarts, svc.Count, svc.Replicas, svc.ExitCode = state.Restarts, state.Count, state.Replicas, state.ExitCode
 			knowsPorts = true // the same batch would have listed them
@@ -303,11 +361,15 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 		}
 		out = append(out, svc)
 	}
-	slices.SortFunc(out, func(a, b Service) int {
+	sortServices(out)
+	return out
+}
+
+func sortServices(list []Service) {
+	slices.SortFunc(list, func(a, b Service) int {
 		return cmp.Or(cmp.Compare(a.NodeName, b.NodeName), cmp.Compare(a.NodeID, b.NodeID),
 			cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.ID, b.ID))
 	})
-	return out
 }
 
 // fresh decodes a fact that exists and has not expired. The graph clears the
@@ -347,51 +409,6 @@ func localName(name string, labels map[string]string) string {
 	return name
 }
 
-// bind marks the services that a WorkloadUnit declares. A record made from the
-// roster holds the LocalName, which is unique on its node. Older records hold
-// unit names with and without ".service", and process names the kernel cut at
-// 15 characters. The first rule that matches anything on the node decides, and
-// only when it matches one service.
-func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(string) string) {
-	byNode := map[string][]*Service{}
-	for i := range all {
-		byNode[all[i].NodeID] = append(byNode[all[i].NodeID], &all[i])
-	}
-	rules := []func(s *Service, name string) bool{
-		func(s *Service, name string) bool { return s.LocalName == name },
-		func(s *Service, name string) bool {
-			return s.Unit != "" && strings.EqualFold(strings.TrimSuffix(s.Unit, ".service"), strings.TrimSuffix(name, ".service"))
-		},
-		func(s *Service, name string) bool {
-			return strings.EqualFold(s.Exe, name) || (len(s.Exe) > 15 && strings.EqualFold(s.Exe[:15], name))
-		},
-	}
-	// Two records can name one service; the older record keeps it.
-	workloads = slices.SortedFunc(slices.Values(workloads), func(a, b model.WorkloadUnit) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
-	})
-	for _, w := range workloads {
-		name := strings.TrimSpace(w.ServiceUnitName)
-		if name == "" {
-			continue
-		}
-		for _, rule := range rules {
-			var found []*Service
-			for _, s := range byNode[resolveNodeID(w.Placement.NodeID)] {
-				if rule(s, name) {
-					found = append(found, s)
-				}
-			}
-			if len(found) == 1 && found[0].WorkloadID == "" {
-				found[0].Ownership, found[0].WorkloadID = OwnershipDeclared, w.ID
-			}
-			if len(found) > 0 {
-				break
-			}
-		}
-	}
-}
-
 // CoverageOf says how far each roster source of nodes can be trusted.
 func CoverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 	type sourceKey struct{ nodeID, collector string }
@@ -429,7 +446,27 @@ func CoverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 	return out
 }
 
+// weigh counts how a service compares with its declaration.
+func (t *Totals) weigh(s Service) {
+	if s.Ownership == OwnershipDeclared {
+		t.Declared++
+	}
+	switch s.Balance {
+	case BalanceDrifted:
+		t.Drifted++
+	case BalanceGone:
+		t.Gone++
+	case BalanceReturned:
+		t.Returned++
+	case BalanceUndeclared:
+		if !s.System {
+			t.Undeclared++
+		}
+	}
+}
+
 func (t *Totals) add(s Service) {
+	t.weigh(s)
 	if s.System {
 		t.System++
 		if s.Health == HealthFailed {
@@ -456,7 +493,7 @@ func (t *Totals) add(s Service) {
 }
 
 func (q Query) matches(s Service) bool {
-	return (q.System || !s.System) &&
+	return (q.System || !s.System || s.Declaration != nil) &&
 		(q.Health == "" || q.Health == s.Health) &&
 		(q.Category == "" || q.Category == s.Category) &&
 		(q.Supervisor == "" || q.Supervisor == s.Supervisor) &&

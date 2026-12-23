@@ -179,14 +179,14 @@ func TestServicesFromBothCollectors(t *testing.T) {
 	}
 
 	all := f.list("")
-	want := services.Totals{Services: 7, Running: 4, Failed: 1, Flapping: 1, Stopped: 1, Loose: 1, System: 1}
+	want := services.Totals{Services: 7, Running: 4, Failed: 1, Flapping: 1, Stopped: 1, Loose: 1, System: 1, Undeclared: 7}
 	if all.Totals != want || len(all.Services) != 7 {
 		t.Fatalf("totals = %+v with %v, want %+v", all.Totals, serviceNames(all), want)
 	}
 	got := serviceNamed(t, all, "nginx.service")
 	if got.NodeName != "name-node-a" || got.Kind != "nginx" || got.Category != "web" || got.Health != services.HealthRunning ||
 		got.Exposure != services.ExposurePublic || got.Enabled != "enabled" || got.Origin != "local" || len(got.Ports) != 2 ||
-		got.Ownership != services.OwnershipDeclared || got.WorkloadID != "wl_nginx" ||
+		got.Ownership != services.OwnershipObserved || got.WorkloadID != "wl_nginx" ||
 		!slices.Equal(got.Links, []services.Link{{Rel: "proxies_to", To: "service:node-a/compose/shop/web"}}) {
 		t.Fatalf("nginx = %+v", got)
 	}
@@ -253,7 +253,7 @@ func TestServicesExpireBySource(t *testing.T) {
 	if got.Health != services.HealthUnknown || got.Exposure != services.ExposureUnknown || got.Active != "" || len(got.Ports) != 0 || got.ExpiresAt == nil {
 		t.Fatalf("expired container = %+v", got)
 	}
-	if r.Totals != (services.Totals{Services: 2, Running: 1, Unknown: 1}) {
+	if r.Totals != (services.Totals{Services: 2, Running: 1, Unknown: 1, Undeclared: 2}) {
 		t.Fatalf("totals = %+v", r.Totals)
 	}
 	type row struct {
@@ -306,7 +306,7 @@ func TestServicesOfAnOldAgentUntilItIsUpgraded(t *testing.T) {
 	if got.Health != services.HealthRunning || got.Kind != "dnsproxy" || !slices.Equal(got.Ports, []string{"tcp/127.0.0.1:5353"}) || got.Exposure != services.ExposureLocal {
 		t.Fatalf("old agent = %+v", got)
 	}
-	if r.Totals != (services.Totals{Services: 1, Running: 1, System: 1}) || r.Coverage[0].Status != services.CoverageNever {
+	if r.Totals != (services.Totals{Services: 1, Running: 1, System: 1, Undeclared: 1}) || r.Coverage[0].Status != services.CoverageNever {
 		t.Fatalf("old agent: totals %+v coverage %+v", r.Totals, r.Coverage)
 	}
 
@@ -397,7 +397,7 @@ func TestServicesNodeRestrictedToken(t *testing.T) {
 		if len(r.Coverage) != 1 || r.Coverage[0].NodeID != "node-a" {
 			t.Errorf("%q coverage = %+v", query, r.Coverage)
 		}
-		if r.Totals != (services.Totals{Services: 1, Running: 1}) {
+		if r.Totals != (services.Totals{Services: 1, Running: 1, Undeclared: 1}) {
 			t.Errorf("%q totals = %+v", query, r.Totals)
 		}
 	}

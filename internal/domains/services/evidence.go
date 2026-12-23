@@ -179,7 +179,8 @@ func (s *Service) remember(listen, state json.RawMessage) {
 	}
 	var then stateFact
 	_ = json.Unmarshal(state, &then)
-	s.twice, s.wasUp = true, healthOf(then.Active, then.Sub) == HealthRunning && then.Active != "activating"
+	s.twice, s.wasStopped = true, then.Active == "inactive"
+	s.wasUp = healthOf(then.Active, then.Sub) == HealthRunning && then.Active != "activating"
 	before, now := portsOf(was.Ports), portsOf(s.Ports)
 	s.stays, s.seenOnce = Common(was.Ports, s.Ports), now.minus(before).list()
 }
@@ -196,12 +197,10 @@ func (s *Service) JustStarted() bool {
 // signature would replace.
 func (s *Service) starting(declared []string) bool {
 	switch {
-	case s.Active == "deactivating", s.Active == "activating" && s.Health == HealthRunning:
-		return true // on its way down or up, or half of a restart
+	case !s.twice, s.Active == "deactivating", s.Active == "activating" && s.Health == HealthRunning:
+		return true // seen once, on its way down or on its way up
 	case !s.Up():
-		return s.wasUp && s.Health == HealthStopped
-	case !s.twice:
-		return true
+		return s.Health == HealthStopped && !s.wasStopped // it can be half of a restart
 	case s.JustStarted() || !s.wasUp:
 		return len(s.stays) == 0 || len(s.seenOnce) > 0 || len(portsOf(declared).minus(portsOf(s.stays))) > 0
 	}

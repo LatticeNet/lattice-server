@@ -875,3 +875,22 @@ func TestAServiceThatStartsIsNotSigned(t *testing.T) {
 	f.minutes(3)
 	f.sign("node-a/systemd/quiet.service")
 }
+
+// A stop that takes two reports is still half of a restart, also for a service
+// that should be gone.
+func TestARestartDoesNotEndThatAServiceReturned(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", running("web.service"), running("old.service"))
+	f.minutes(2)
+	f.sign("node-a/systemd/old.service")
+	f.retire("node-a/systemd/old.service", "replaced")
+	f.sent("it still runs", f.minutes(3), "ledger.drift: old.service on name-node-a runs although it is retired")
+	for _, state := range []string{`{"active":"deactivating","sub":"stop-sigterm"}`, `{"active":"inactive","sub":"dead"}`} {
+		f.units("node-a", running("web.service"), with(running("old.service"), state))
+		f.sent(state, f.minute())
+	}
+	f.units("node-a", running("web.service"), running("old.service"))
+	f.sent("it was a restart", f.minutes(3))
+	f.units("node-a", running("web.service"), with(running("old.service"), `{"active":"inactive","sub":"dead"}`))
+	f.sent("stopped", f.minutes(3), "ledger.balanced: old.service on name-node-a no longer runs")
+}

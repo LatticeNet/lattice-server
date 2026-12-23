@@ -147,7 +147,8 @@ func (t *standing) observe(s *services.Service, justStarted bool) {
 		t.lost.observe(lost, at)
 	}
 	t.gained.observe(gained, at)
-	if len(next)+len(lost) > 0 || !t.gained.clear {
+	// On its way down a service can be in the middle of a restart.
+	if len(next)+len(lost) > 0 || !t.gained.clear || s.Active == "deactivating" {
 		t.balanced, t.balancedUp = 0, 0
 		return
 	}

@@ -307,6 +307,8 @@ func TestStarting(t *testing.T) {
 		s.Health, s.Active = health, active
 		return s
 	}
+	stoppedTwice := down(HealthStopped, "inactive", false)
+	stoppedTwice.wasStopped = true
 	web, more := []string{"tcp/*:80"}, []string{"tcp/*:80", "tcp/*:443"}
 	for _, tc := range []struct {
 		name     string
@@ -329,7 +331,8 @@ func TestStarting(t *testing.T) {
 		{"on its way up", down(HealthRunning, "activating", false), nil, true},
 		{"on its way down", down(HealthStopped, "deactivating", true), nil, true},
 		{"just stopped", down(HealthStopped, "inactive", true), nil, true},
-		{"stopped", down(HealthStopped, "inactive", false), nil, false},
+		{"stopped after it was stopping", down(HealthStopped, "inactive", false), nil, true},
+		{"stopped", stoppedTwice, nil, false},
 		{"tried again and again", down(HealthFlapping, "activating", false), nil, false},
 	} {
 		if got := tc.s.starting(tc.declared); got != tc.want {

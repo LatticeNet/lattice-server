@@ -23,9 +23,10 @@ import (
 // refuses API tokens with a scope that reaches root.
 //
 // Everything a node reports is still accepted, and nothing that runs on it is
-// touched. Its checks, address and beacon settings stay as they are, and nobody
-// can change them. A task that a node already started is not recalled; its
-// result is accepted. A task that waits in the queue stays there, and lifting
+// touched. Nobody can change a stopped node's address and beacon settings, and it
+// keeps the ones it has. The checks belong to the fleet: they can be changed
+// under a node's switch and not under the fleet's. A task that a node already
+// started is not recalled; its result is accepted. A task that waits in the queue stays there, and lifting
 // the cut-off cancels it, unless whoever lifts it asks to keep what waited.
 
 const (

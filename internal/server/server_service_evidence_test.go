@@ -877,8 +877,8 @@ func TestAServiceThatStartsIsNotSigned(t *testing.T) {
 }
 
 // A stop that takes two reports is still half of a restart, also for a service
-// that should be gone.
-func TestARestartDoesNotEndThatAServiceReturned(t *testing.T) {
+// that should be gone. Nor does a silence or a cut list end that it runs.
+func TestOnlyAStopEndsThatAServiceReturned(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("web.service"), running("old.service"))
 	f.minutes(2)
@@ -891,6 +891,12 @@ func TestARestartDoesNotEndThatAServiceReturned(t *testing.T) {
 	}
 	f.units("node-a", running("web.service"), running("old.service"))
 	f.sent("it was a restart", f.minutes(3))
+	f.units("node-a", many(500)...)
+	f.sent("a cut list without it", f.minutes(4))
+	f.silence("node-a")
+	f.sent("a silence", f.minutes(15))
+	f.units("node-a", running("web.service"), running("old.service"))
+	f.sent("it still runs", f.minutes(4))
 	f.units("node-a", running("web.service"), with(running("old.service"), `{"active":"inactive","sub":"dead"}`))
 	f.sent("stopped", f.minutes(3), "ledger.balanced: old.service on name-node-a no longer runs")
 }

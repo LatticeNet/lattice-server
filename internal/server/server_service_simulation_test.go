@@ -409,7 +409,9 @@ func (sim *simulation) disturb(n *simNode) {
 	if did("node is silent", 24*time.Hour) {
 		n.silent = 2 + sim.rng.IntN(min(180, sim.hours*8))
 	}
-	if did("clock jumps", 48*time.Hour) {
+	// Reports that were held up for an hour, by a clock that was set back by an hour
+	// meanwhile, look exactly like current ones. That is not simulated.
+	if n.silentAt == 0 && did("clock jumps", 48*time.Hour) {
 		n.skew += time.Duration(sim.rng.IntN(120)-60) * time.Minute
 	}
 	if did("somebody uses a port", 6*time.Hour) {

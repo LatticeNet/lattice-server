@@ -120,7 +120,9 @@ func newSimulation(t *testing.T, seed uint64) *simulation {
 		add("nginx.service", "nginx", "package", "enabled", "tcp/0.0.0.0:443", "tcp/0.0.0.0:80", "tcp/0.0.0.0:8443", "tcp/[::]:80")
 		add("rpcbind.service", "rpcbind", "package", "enabled", "tcp/*:111", "udp/*:111")
 		add("ssh.service", "sshd", "package", "enabled", "tcp/*:2222")
-		add("render.service", "renderd", "package", "static") // started by a socket now and then
+		// It is started by a socket now and then, and systemd has the socket until then.
+		add("render.service", "renderd", "package", "static", "tcp/*:6010")
+		add("init.scope", "systemd", "package", "static", "tcp/*:6010").hidden = true
 		if i%5 == 1 {
 			add("ftp.service", "vsftpd", "local", "enabled", "tcp/*:21").ftp = true
 		}
@@ -154,8 +156,8 @@ func (n *simNode) unit(name string) *simService {
 // restart shows a service on its way down, on its way up, or up without its
 // ports.
 func (sim *simulation) restart(s *simService) {
-	if s.user != "" {
-		return // it is not listed while it does not run
+	if s.user != "" || s.name == "init.scope" {
+		return // it is not listed while it does not run, or always runs
 	}
 	s.phases = nil
 	for _, phase := range []string{"stopping", "stopped", "starting", "no ports yet"} {
@@ -479,7 +481,9 @@ func (sim *simulation) disturb(n *simNode) {
 		n.silent = max(n.silent, 8)
 	}
 	if s := n.unit("render.service"); did("socket unit comes or goes", 3*time.Hour) {
-		s.hidden = !s.hidden
+		// It has the socket from its start.
+		s.hidden, s.started, s.phases = !s.hidden, true, nil
+		n.unit("init.scope").hidden = !s.hidden
 	}
 }
 
@@ -658,7 +662,7 @@ func (sim *simulation) run(changes map[int]func()) {
 	sim.t.Logf("%d hours of %d nodes: %v", sim.hours, len(sim.nodes), sim.noise)
 	for _, what := range []string{"agent restarts", "service restarts", "docker restarts", "late", "repeated", "list is cut", "clock jumps", "node is silent",
 		"clock set back", "an hour late", "user logs out", "new id", "signed beside a data port",
-		"signatures renewed", "baseline renewed", "evaluation skipped", "private for a moment"} {
+		"signatures renewed", "baseline renewed", "socket unit comes or goes", "evaluation skipped", "private for a moment"} {
 		if sim.noise[what] == 0 {
 			sim.t.Errorf("the day had no %q", what)
 		}

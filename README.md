@@ -936,6 +936,10 @@ While the release before this one runs on this data directory, after going back
 to it, do not give a node a new id: that release does not move the open service
 incidents with the node, and they are sent again after the next upgrade.
 
+Signing the service baseline of a node again keeps the ports of a system service
+that is not listed at that moment (`not_listed_now` in `left_out`). To drop them,
+remove the baseline and sign a new one.
+
 - The default server store is still the encrypted JSON state file plus the
   append-only hash-chained audit WAL (`<state>.audit-wal`) and a local sidecar
   head anchor (`<state>.audit-anchor`) that detects end-truncation on open and

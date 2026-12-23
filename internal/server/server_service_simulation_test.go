@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
@@ -23,7 +25,9 @@ import (
 // services, container engines and machines restart, reports come late, twice,
 // cut or not at all, clocks jump, a proxy pool and a file server change ports in
 // every report, a user logs out, a clock is set back, a node gets a new id and the
-// server itself restarts. All of this goes on while an operator signs what runs. A
+// server itself restarts. All of this goes on while an operator signs what runs,
+// and signs it again now and then. The nodes report and the server evaluates by
+// clocks of their own, so that some reports are evaluated twice or never. A
 // container has its ports as soon as it runs or one report later; a unit can take
 // four.
 
@@ -59,11 +63,17 @@ type simNode struct {
 	skew       time.Duration // of its clock
 	guests     []observed    // loose processes in the next report only
 	guestAt    int           // minute of the last one that listened
-	updateAt   int           // minute of the agent update
-	silentAt   int           // minute in which it falls silent for a while
-	backAt     int           // minute in which its user logs in again
-	lastHash   map[string]string
-	held       []simDelivery
+	commandAt  int           // minute of the last one that a new agent took for a process
+	at         time.Duration // second of the minute in which it reports
+	// again is a guest that comes back, and so is in two reports that are not in a
+	// row: another one is between them, or the node was private for a moment.
+	again                []observed
+	againReady, isPublic bool
+	updateAt             int // minute of the agent update
+	silentAt             int // minute in which it falls silent for a while
+	backAt               int // minute in which its user logs in again
+	lastHash             map[string]string
+	held                 []simDelivery
 }
 
 type simDelivery struct {
@@ -79,8 +89,9 @@ type simulation struct {
 	sent    []string
 	noise   map[string]int
 	hours   int
-	rate    float64 // how much more often than usual everything happens
-	moveAt  int     // minute in which the maintenance of a node began
+	rate    float64   // how much more often than usual everything happens
+	moveAt  int       // minute in which the maintenance of a node began
+	tick    time.Time // when the server looks at the fleet next
 }
 
 func newSimulation(t *testing.T, seed uint64) *simulation {
@@ -97,7 +108,7 @@ func newSimulation(t *testing.T, seed uint64) *simulation {
 		if err := sim.store.UpsertNode(model.Node{ID: id, Name: id}); err != nil {
 			t.Fatal(err)
 		}
-		n := &simNode{id: id, updateAt: hours*15 + sim.rng.IntN(4), lastHash: map[string]string{}, skew: time.Duration(sim.rng.IntN(240)-120) * time.Second}
+		n := &simNode{id: id, updateAt: hours*15 + sim.rng.IntN(4), lastHash: map[string]string{}, at: time.Duration(sim.rng.IntN(56000)) * time.Millisecond, skew: time.Duration(sim.rng.IntN(240)-120) * time.Second}
 		add := func(name, exe, origin, enabled string, ports ...string) *simService {
 			s := &simService{name: name, exe: exe, enabled: enabled, ports: ports, labels: map[string]string{"origin": origin}}
 			n.units = append(n.units, s)
@@ -114,7 +125,7 @@ func newSimulation(t *testing.T, seed uint64) *simulation {
 			add("ftp.service", "vsftpd", "local", "enabled", "tcp/*:21").ftp = true
 		}
 		if i%11 == 2 {
-			add("pool.service", "poold", "local", "enabled", "tcp/0.0.0.0:20000-20999")
+			add("pool.service", "poold", "local", "enabled", "tcp/0.0.0.0:20000-20999").pool = true
 		}
 		if i%3 == 1 {
 			add("syncthing.service", "syncthing", "", "", "tcp/*:22000").user = "1000"
@@ -199,10 +210,10 @@ func (sim *simulation) observe(s *simService, captured time.Time) observed {
 		ports = append(ports, fmt.Sprintf("tcp/*:%d", 30000+sim.rotate(s, 20000)))
 	}
 	if len(ports) > 0 && s.pool {
-		switch sim.rng.IntN(20) {
-		case 0:
+		switch chance := sim.rng.IntN(20); {
+		case chance == 0:
 			truncated, ports = true, ports[:0]
-		default:
+		case chance < 8:
 			hole := 20001 + sim.rotate(s, 997)
 			ports = []string{fmt.Sprintf("tcp/0.0.0.0:20000-%d", hole-1), fmt.Sprintf("tcp/0.0.0.0:%d-20999", hole+1)}
 		}
@@ -259,6 +270,17 @@ func (sim *simulation) report(n *simNode) {
 		}
 		return false
 	})
+	if n.isPublic && len(n.again) > 0 && len(n.guests) == 0 {
+		// Private and back, in a moment that no evaluation sees.
+		n.isPublic, n.againReady = false, true
+		sim.noise["private for a moment"]++
+		for _, level := range []string{model.AgentLevelPrivate, model.AgentLevelOpen} {
+			sim.clock.advance(time.Second)
+			if err := sim.store.SetNodeAgentLevel(n.id, agentlevel.Clean(model.AgentLevelReport{Level: level}), sim.clock.now()); err != nil {
+				sim.t.Fatal(err)
+			}
+		}
+	}
 	captured := sim.clock.now().Add(n.skew - time.Duration(sim.rng.IntN(5000))*time.Millisecond)
 	if n.silent > 0 {
 		n.silent--
@@ -266,6 +288,18 @@ func (sim *simulation) report(n *simNode) {
 			s.next(captured)
 		}
 		return
+	}
+	guests := n.guests
+	if n.againReady {
+		guests, n.again, n.againReady, n.guestAt = append(guests, n.again...), nil, false, sim.minuteN
+	}
+	delivered := func(collector string) {
+		if collector != "units" || len(n.again) == 0 {
+			return
+		}
+		if len(guests) == 0 {
+			n.againReady = true // something else was reported since then
+		}
 	}
 	send := func(collector string, list []observed) {
 		b := sim.batch(n.id, collector, list...)
@@ -296,11 +330,13 @@ func (sim *simulation) report(n *simNode) {
 				sim.t.Fatal(err)
 			}
 			if !ack.NeedsFull {
+				delivered(collector)
 				return
 			}
 		}
 		sim.deliver(b)
 		n.lastHash[collector] = b.Hash
+		delivered(collector)
 	}
 	var units []observed
 	for _, s := range n.units {
@@ -309,7 +345,7 @@ func (sim *simulation) report(n *simNode) {
 		}
 		units = append(units, sim.observe(s, captured))
 	}
-	units = append(units, n.guests...)
+	units = append(units, guests...)
 	n.guests = nil
 	if n.cut > 0 {
 		n.cut--
@@ -329,7 +365,7 @@ func (sim *simulation) report(n *simNode) {
 	containers := []observed{}
 	for _, s := range n.containers {
 		if s.hidden {
-			s.hidden = false // recreated
+			s.hidden, s.created = false, sim.minuteN // recreated
 			continue
 		}
 		containers = append(containers, sim.observe(s, captured))
@@ -350,7 +386,7 @@ func (sim *simulation) disturb(n *simNode) {
 	// A port that somebody opens for a moment is in one report. The same one in
 	// two reports in a row would be news.
 	guest := func(o observed) {
-		if sim.minuteN-n.guestAt > 20 {
+		if sim.minuteN-n.guestAt > 20 && len(n.again) == 0 {
 			n.guestAt = sim.minuteN
 			n.guests = append(n.guests, o)
 		}
@@ -361,7 +397,10 @@ func (sim *simulation) disturb(n *simNode) {
 		clear(n.lastHash)
 		// The first look of a new agent takes every command for a process that
 		// stays.
-		n.guests = append(n.guests, looseProcess("rsync"))
+		if n.commandAt == 0 || sim.minuteN-n.commandAt > 20 { // not in two reports in a row
+			n.commandAt = sim.minuteN
+			n.guests = append(n.guests, looseProcess("rsync"))
+		}
 		guest(looseProcess("python3", "tcp/0.0.0.0:8000"))
 	}
 	if did("agent restarts", 12*time.Hour) || sim.minuteN == n.updateAt {
@@ -416,6 +455,12 @@ func (sim *simulation) disturb(n *simNode) {
 	}
 	if did("somebody uses a port", 6*time.Hour) {
 		guest(looseProcess("croc", "tcp/0.0.0.0:9009-9013"))
+		if len(n.guests) > 0 && len(n.again) == 0 {
+			n.again = []observed{looseProcess("croc", "tcp/0.0.0.0:9009-9013")}
+			if sim.noise["private for a moment"] == 0 || sim.rng.IntN(3) == 0 {
+				n.isPublic = true
+			}
+		}
 	}
 	users := slices.DeleteFunc(slices.Clone(n.units), func(s *simService) bool { return s.user == "" })
 	if len(users) > 0 && n.backAt == 0 && did("user logs out", 8*time.Hour) {
@@ -441,14 +486,38 @@ func (sim *simulation) disturb(n *simNode) {
 // pass is one minute of the fleet and of the server.
 func (sim *simulation) pass(calm bool) {
 	sim.minuteN++
-	sim.clock.advance(time.Minute)
-	for _, n := range sim.nodes {
+	begin := sim.clock.now()
+	order := slices.SortedFunc(slices.Values(sim.nodes), func(a, b *simNode) int { return cmp.Compare(a.at, b.at) })
+	for _, n := range order {
+		sim.until(begin.Add(n.at + time.Duration(sim.rng.IntN(1500))*time.Millisecond))
 		if !calm {
 			sim.disturb(n)
 		}
 		sim.report(n)
 	}
-	sim.sent = append(sim.sent, sim.sweep()...)
+	sim.until(begin.Add(time.Minute))
+}
+
+// until lets the server run up to an instant. It looks at the fleet every twenty
+// seconds and a little more, and now and then not at all.
+func (sim *simulation) until(to time.Time) {
+	if sim.tick.IsZero() {
+		sim.tick = sim.clock.now().Add(time.Duration(sim.rng.IntN(20000)) * time.Millisecond)
+	}
+	for !sim.tick.After(to) {
+		if sim.tick.After(sim.clock.now()) {
+			sim.clock.set(sim.tick)
+		}
+		sim.tick = sim.tick.Add(20*time.Second + time.Duration(sim.rng.IntN(300))*time.Millisecond)
+		if sim.rng.IntN(12) == 0 {
+			sim.noise["evaluation skipped"]++
+			continue
+		}
+		sim.sent = append(sim.sent, sim.sweep()...)
+	}
+	if to.After(sim.clock.now()) {
+		sim.clock.set(to)
+	}
 }
 
 // sign is an operator who signs everything a node runs, in the middle of what
@@ -462,7 +531,7 @@ func (sim *simulation) sign(n *simNode) bool {
 		sim.t.Fatal(err)
 	}
 	b := report.Baselines[0]
-	if b.Hash == "" || len(b.LeftOut) > 0 {
+	if b.Hash == "" || len(b.LeftOut) > 0 && b.SignedAt == nil {
 		return false
 	}
 	running := map[string]bool{}
@@ -471,7 +540,7 @@ func (sim *simulation) sign(n *simNode) bool {
 	}
 	for _, name := range []string{"web", "db", "syncthing.service", "bar.service", "nginx.service", "ssh.service", "rpcbind.service", "app.service", "helper.service", "ftp.service", "pool.service", "old.service"} {
 		has := slices.ContainsFunc(slices.Concat(n.units, n.containers), func(s *simService) bool { return s.name == name })
-		if has && !running[name] {
+		if has && !running[name] && b.SignedAt == nil {
 			return false
 		}
 	}
@@ -481,6 +550,13 @@ func (sim *simulation) sign(n *simNode) bool {
 	beside := slices.ContainsFunc(report.Services, func(s services.Service) bool { return s.Proposed != nil && len(s.Proposed.SeenOnce) > 0 })
 	if !beside && b.SignedAt == nil && slices.ContainsFunc(n.units, func(s *simService) bool { return s.ftp }) {
 		return false // it is signed while a data port is open
+	}
+	// A pool that is signed while one of its ports is missing has that port as news
+	// later: a first signature can only go by what two reports have.
+	if b.SignedAt == nil && slices.ContainsFunc(report.Services, func(s services.Service) bool {
+		return s.LocalName == "pool.service" && (s.Proposed == nil || !slices.Equal(s.Proposed.Listen, []string{"tcp/0.0.0.0:20000-20999"}))
+	}) {
+		return false
 	}
 	if beside {
 		sim.noise["signed beside a data port"]++
@@ -493,6 +569,37 @@ func (sim *simulation) sign(n *simNode) bool {
 	return true
 }
 
+// renew is an operator who signs again what a node runs, all of it or one service.
+func (sim *simulation) renew(n *simNode) {
+	sim.t.Helper()
+	if sim.noise["baseline renewed"] <= sim.noise["signatures renewed"] {
+		if sim.sign(n) {
+			sim.noise["baseline renewed"]++
+		}
+		return
+	}
+	yes := func(string) bool { return true }
+	report, err := services.List(sim.t.Context(), sim.srv.serviceHost(), func(id string) bool { return id == n.id }, services.Query{})
+	if err != nil {
+		sim.t.Fatal(err)
+	}
+	items := []services.SignItem{}
+	for _, s := range report.Services {
+		if s.Signable && s.Declaration != nil && !strings.HasPrefix(s.Image, "sha256:") {
+			items = append(items, services.SignItem{ID: s.ID, ObservedHash: s.ObservedHash})
+		}
+	}
+	if len(items) == 0 {
+		return
+	}
+	signer := services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}
+	results, err := services.Declare(sim.t.Context(), sim.srv.serviceHost(), signer, items, nil, nil)
+	if err != nil || slices.ContainsFunc(results, func(r services.SignResult) bool { return r.Status != http.StatusOK }) {
+		sim.t.Fatalf("renew %s: %+v %v", n.id, results, err)
+	}
+	sim.noise["signatures renewed"]++
+}
+
 // run simulates a day. changes are what really happens, by minute.
 func (sim *simulation) run(changes map[int]func()) {
 	sim.t.Helper()
@@ -500,17 +607,9 @@ func (sim *simulation) run(changes map[int]func()) {
 	for sim.minuteN < 2 || len(open) > 0 {
 		sim.pass(false)
 		open = slices.DeleteFunc(open, func(n *simNode) bool {
-			if sim.minuteN < 2 || !sim.sign(n) {
-				return false
-			}
-			// A pool that is signed while one of its ports is missing has that port
-			// as news later. Two reports without it are all that a signature can go by.
-			for _, s := range n.units {
-				s.pool = s.exe == "poold"
-			}
-			return true
+			return sim.minuteN >= 2 && sim.sign(n)
 		})
-		if sim.minuteN > 240 {
+		if sim.minuteN > 480 { // the operator waits until nothing is left out
 			sim.t.Fatalf("%d nodes cannot be signed", len(open))
 		}
 	}
@@ -548,14 +647,18 @@ func (sim *simulation) run(changes map[int]func()) {
 			moved.unit("app.service").ports = []string{"tcp/127.0.0.1:7001"}
 		}
 		// An operator signs again what did not change.
-		if n := sim.nodes[sim.rng.IntN(len(sim.nodes))]; changes == nil && n != moved && !slices.ContainsFunc(n.units, func(s *simService) bool { return s.pool }) && sim.chance(time.Hour) && sim.sign(n) {
-			sim.noise["signed again"]++
+		moving := sim.moveAt > 0 && (movedAt == 0 || sim.minuteN < movedAt+12)
+		for i, n := range sim.nodes {
+			if changed := changes != nil && i != 2 && i < 6; !changed && !(n == moved && moving) && (sim.chance(4*time.Hour) || n == moved && sim.noise["signatures renewed"] == 0) {
+				sim.renew(n)
+			}
 		}
 		sim.pass(calm)
 	}
 	sim.t.Logf("%d hours of %d nodes: %v", sim.hours, len(sim.nodes), sim.noise)
 	for _, what := range []string{"agent restarts", "service restarts", "docker restarts", "late", "repeated", "list is cut", "clock jumps", "node is silent",
-		"clock set back", "an hour late", "user logs out", "new id", "signed beside a data port"} {
+		"clock set back", "an hour late", "user logs out", "new id", "signed beside a data port",
+		"signatures renewed", "baseline renewed", "evaluation skipped", "private for a moment"} {
 		if sim.noise[what] == 0 {
 			sim.t.Errorf("the day had no %q", what)
 		}
@@ -600,6 +703,9 @@ func (sim *simulation) rekey(n *simNode) {
 }
 
 func simSeeds(t *testing.T) []uint64 {
+	if one, err := strconv.ParseUint(os.Getenv("LATTICE_SIM_SEED"), 10, 64); err == nil {
+		return []uint64{one}
+	}
 	raw := os.Getenv("LATTICE_SIM_SEEDS") // "20" runs the seeds 1 to 20
 	n, err := strconv.Atoi(raw)
 	if raw != "" && err != nil {

@@ -2165,6 +2165,9 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 		if !auth.VerifySecret(token.TokenHash, secret) {
 			return principal{}, errors.New("invalid bearer token")
 		}
+		if err := s.admitTokenUse(r, token); err != nil {
+			return principal{}, err
+		}
 		return principal{
 			Principal: rbac.Principal{
 				ActorID:         token.ActorID,
@@ -2419,6 +2422,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request, p 
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		RevokeTokens    bool   `json:"revoke_tokens"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -2459,7 +2463,14 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), ActorID: user.ID, Action: "auth.password.change", Decision: "allow"})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	tokens, ok := s.settleAccountTokens(w, p, user.ID, req.RevokeTokens)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		OK bool `json:"ok"`
+		accountTokens
+	}{true, tokens})
 }
 
 // issueTOTPChallenge gates a 2FA-enabled user: it stores a short-lived, IP-bound,
@@ -3007,7 +3018,7 @@ func normalizeNodeInventory(inv *model.NodeInventory) (*model.NodeInventory, err
 	return &out, nil
 }
 
-func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
+func normalizeSourceAllowlist(field string, values []string) ([]string, error) {
 	out := []string{}
 	seen := map[string]bool{}
 	for _, value := range values {
@@ -3019,13 +3030,13 @@ func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
 		if strings.Contains(value, "/") {
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid agent_source_allowlist entry %q", value)
+				return nil, fmt.Errorf("invalid %s entry %q", field, value)
 			}
 			normalized = prefix.Masked().String()
 		} else {
 			addr, err := netip.ParseAddr(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid agent_source_allowlist entry %q", value)
+				return nil, fmt.Errorf("invalid %s entry %q", field, value)
 			}
 			normalized = addr.Unmap().String()
 		}
@@ -3033,7 +3044,7 @@ func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
 			continue
 		}
 		if len(out) >= maxAgentSourceAllowlistEntries {
-			return nil, fmt.Errorf("agent_source_allowlist must contain at most %d entries", maxAgentSourceAllowlistEntries)
+			return nil, fmt.Errorf("%s must contain at most %d entries", field, maxAgentSourceAllowlistEntries)
 		}
 		seen[normalized] = true
 		out = append(out, normalized)
@@ -3204,7 +3215,7 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 		writeJSON(w, http.StatusConflict, conflict)
 		return
 	}
-	agentSourceAllowlist, err := normalizeAgentSourceAllowlist(req.AgentSourceAllowlist)
+	agentSourceAllowlist, err := normalizeSourceAllowlist("agent_source_allowlist", req.AgentSourceAllowlist)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -3697,7 +3708,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, p prin
 	}
 	var agentSourceAllowlist *[]string
 	if req.AgentSourceAllowlist != nil {
-		normalized, err := normalizeAgentSourceAllowlist(*req.AgentSourceAllowlist)
+		normalized, err := normalizeSourceAllowlist("agent_source_allowlist", *req.AgentSourceAllowlist)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
@@ -7135,245 +7146,6 @@ func (s *Server) runDDNSWithAudit(profile model.DDNSProfile, v4, v6 string, reco
 	}
 	record(model.AuditEvent{ID: id.New("audit"), NodeID: profile.NodeID, Action: "ddns.run", Scope: "ddns:admin", Metadata: map[string]string{"ddns_id": profile.ID, "ok": fmt.Sprintf("%t", applyErr == nil)}})
 	return applyErr
-}
-
-// tokenView is the safe projection of a token returned to clients: it never
-// includes the hash or the secret.
-type tokenView struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	ActorID         string     `json:"actor_id"`
-	Tier            string     `json:"tier,omitempty"`
-	Scopes          []string   `json:"scopes"`
-	ServerAllowlist []string   `json:"server_allowlist"`
-	CreatedAt       time.Time  `json:"created_at"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
-}
-
-func toTokenView(t model.Token) tokenView {
-	v := tokenView{
-		ID:              t.ID,
-		Name:            t.Name,
-		ActorID:         t.ActorID,
-		Tier:            t.Tier,
-		Scopes:          t.Scopes,
-		ServerAllowlist: t.ServerAllowlist,
-		CreatedAt:       t.CreatedAt,
-	}
-	if !t.ExpiresAt.IsZero() {
-		e := t.ExpiresAt.UTC()
-		v.ExpiresAt = &e
-	}
-	// Serialize empty lists as [] (not null): a nil slice marshals to JSON null,
-	// and clients that do `server_allowlist.length` would throw on it.
-	if v.ServerAllowlist == nil {
-		v.ServerAllowlist = []string{}
-	}
-	if v.Scopes == nil {
-		v.Scopes = []string{}
-	}
-	// Only emit revoked_at for genuinely revoked tokens. encoding/json's omitempty
-	// does NOT omit a zero time.Time (it is a struct), so emitting it raw makes
-	// active tokens look revoked to clients — use a pointer so it is nil (omitted)
-	// while the token is active.
-	if !t.RevokedAt.IsZero() {
-		r := t.RevokedAt.UTC()
-		v.RevokedAt = &r
-	}
-	return v
-}
-
-func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principal) {
-	switch r.Method {
-	case http.MethodGet:
-		// tokenView carries ServerAllowlist, so listing every token handed a
-		// node-confined principal the node ids of the whole fleet out of other
-		// tokens' allowlists, plus who holds which scope. The route's node check
-		// keys on ?node_id, which this GET never carries, so nothing applied.
-		//
-		// Filtered, not refused: this is a list. A confined principal sees the
-		// tokens whose allowlist is a subset of its own, which is the same
-		// containment rule token creation already enforces on the write side.
-		tokens := s.store.Tokens()
-		views := make([]tokenView, 0, len(tokens))
-		for _, t := range tokens {
-			if principalHasNodeRestriction(p) && !serverAllowlistSubset(p.ServerAllowlist, t.ServerAllowlist) {
-				continue
-			}
-			views = append(views, toTokenView(t))
-		}
-		writeJSON(w, http.StatusOK, views)
-	case http.MethodPost:
-		var req struct {
-			Name            string   `json:"name"`
-			Tier            string   `json:"tier,omitempty"`
-			TTLHours        int      `json:"ttl_hours,omitempty"`
-			Scopes          []string `json:"scopes"`
-			ServerAllowlist []string `json:"server_allowlist"`
-			// StepUpGrant covers any token for orderStepUpTTL; granting
-			// secrets:reveal or minting break_glass needs a fresh one.
-			StepUpGrant string `json:"step_up_grant"`
-		}
-		if !decodeClientJSON(w, r, &req) {
-			return
-		}
-		if strings.TrimSpace(req.Name) == "" || len(req.Scopes) == 0 {
-			writeError(w, http.StatusBadRequest, errors.New("name and at least one scope are required"))
-			return
-		}
-		req.Tier = strings.TrimSpace(req.Tier)
-		if req.Tier != "" && req.Tier != model.TokenTierAutomation && req.Tier != model.TokenTierBreakGlass {
-			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid token tier %q (want automation or break_glass)", req.Tier))
-			return
-		}
-		if req.Tier == model.TokenTierBreakGlass {
-			if req.TTLHours <= 0 || req.TTLHours > 24 {
-				writeError(w, http.StatusBadRequest, errors.New("break_glass tokens require ttl_hours between 1 and 24"))
-				return
-			}
-			if !s.requireSecretRevealGrantAuthority(w, p, req.StepUpGrant) {
-				return
-			}
-		}
-		// Privilege containment: a caller may only mint a token whose scopes are
-		// a subset of its own, so token creation cannot be used to escalate.
-		// secrets:reveal is the exception with its own door
-		// (requireSecretRevealGrantAuthority): nobody holds it by delegation.
-		grantsReveal := false
-		for _, scope := range req.Scopes {
-			if !rbac.ValidScope(scope) {
-				writeError(w, http.StatusBadRequest, fmt.Errorf("unknown scope %q", scope))
-				return
-			}
-			if req.Tier == model.TokenTierAutomation && rbac.AutomationForbidden(scope) {
-				writeError(w, http.StatusBadRequest, fmt.Errorf("automation tier cannot hold scope %q", scope))
-				return
-			}
-			if rbac.ExplicitOnly(scope) {
-				grantsReveal = true
-				continue
-			}
-			if !rbac.CanDelegateScope(p.Principal, scope) {
-				writeError(w, http.StatusForbidden, fmt.Errorf("cannot grant scope %q beyond your own", scope))
-				return
-			}
-		}
-		if grantsReveal && !s.requireSecretRevealGrantAuthority(w, p, req.StepUpGrant) {
-			return
-		}
-		if !serverAllowlistSubset(p.ServerAllowlist, req.ServerAllowlist) {
-			writeError(w, http.StatusForbidden, errors.New("cannot grant server allowlist beyond your own"))
-			return
-		}
-		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "token.create", Scope: "token:admin"}) {
-			return
-		}
-		secret, err := auth.NewRandomToken(32)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		hash, err := auth.HashSecret(secret)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		var expiresAt time.Time
-		if req.TTLHours > 0 {
-			expiresAt = s.now().Add(time.Duration(req.TTLHours) * time.Hour)
-		}
-		tok := model.Token{
-			ID:              id.New("token"),
-			Name:            req.Name,
-			Tier:            req.Tier,
-			TokenHash:       hash,
-			ActorID:         p.ActorID,
-			Scopes:          req.Scopes,
-			ServerAllowlist: req.ServerAllowlist,
-			CreatedAt:       s.now(),
-			ExpiresAt:       expiresAt,
-		}
-		if err := s.store.UpsertToken(tok); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		createMeta := map[string]string{"token_id": tok.ID}
-		if grantsReveal {
-			// The one grant that lets a token read secrets is named in the
-			// trail where it was made, not only in the token's scope list.
-			createMeta["grants_secret_reveal"] = "true"
-		}
-		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.create", Scope: "token:admin", Metadata: createMeta})
-		// The credential is returned exactly once, in "<id>.<secret>" form.
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id":    tok.ID,
-			"token": auth.FormatToken(tok.ID, secret),
-			"view":  toTokenView(tok),
-		})
-	default:
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-	}
-}
-
-func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	var req struct {
-		TokenID string `json:"token_id"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	tok, ok := s.store.Token(req.TokenID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	if tok.RevokedAt.IsZero() {
-		tok.RevokedAt = time.Now().UTC()
-		if err := s.store.UpsertToken(tok); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.revoke", Scope: "token:admin", Metadata: map[string]string{"token_id": tok.ID}})
-	writeJSON(w, http.StatusOK, toTokenView(tok))
-}
-
-func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	var req struct {
-		TokenID string `json:"token_id"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	tok, ok := s.store.Token(req.TokenID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	if tok.RevokedAt.IsZero() {
-		writeError(w, http.StatusConflict, errors.New("token must be revoked before deletion"))
-		return
-	}
-	deleted, ok, err := s.store.DeleteToken(tok.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.delete", Scope: "token:admin", Metadata: map[string]string{"token_id": deleted.ID}})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleNFTPlan(w http.ResponseWriter, r *http.Request, p principal) {

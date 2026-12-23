@@ -151,7 +151,7 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 
 	// Broad "*" legacy token CANNOT exercise explicit-only backup:admin.
 	starTokRes := doJSON(t, handler, http.MethodPost, "/api/tokens",
-		`{"name":"star-legacy","scopes":["*"]}`, cookies, csrf)
+		`{"name":"star-legacy","scopes":["*"],"ttl_hours":24}`, cookies, csrf)
 	if starTokRes.StatusCode != http.StatusOK {
 		t.Fatalf("mint star token: %d", starTokRes.StatusCode)
 	}

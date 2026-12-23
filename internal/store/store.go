@@ -152,6 +152,9 @@ type State struct {
 	// ProbeTargets are the operator's saved outbound probe targets
 	// (probe_targets.go), keyed by id. Written only on an edit.
 	ProbeTargets map[string]ProbeTarget `json:"probe_targets,omitempty"`
+	// TokenAccess is where API tokens may be used and were last used
+	// (token_access.go), keyed by token id.
+	TokenAccess map[string]TokenAccess `json:"token_access,omitempty"`
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.
@@ -366,6 +369,9 @@ type Store struct {
 	// changed nothing moved a clock in memory without a write, cleared by the
 	// next committed write, and written by Close. Guarded by mu.
 	clocksUnflushed bool
+	// tokenUseWrittenAt is when a token's use last wrote the state
+	// (token_access.go).
+	tokenUseWrittenAt map[string]time.Time
 	// loadedLastSeen is each node's LastSeen as Open read it from the state
 	// file. While a node's LastSeen still equals it, the node has not beaten
 	// in this process and the value is a lower bound (NodeLastSeenDiskLag).
@@ -1684,6 +1690,7 @@ func (s *Store) DeleteToken(id string) (model.Token, bool, error) {
 		return model.Token{}, false, nil
 	}
 	delete(s.state.Tokens, id)
+	delete(s.state.TokenAccess, id)
 	return t, true, s.Save()
 }
 
@@ -1736,7 +1743,7 @@ func (s *Store) CountWildcardAdmins(excludeID string) int {
 // revoked. Used when deleting a user: bearer tokens are validated by hash +
 // RevokedAt and ignore the user's SecurityEpoch, so they must be revoked
 // explicitly or they outlive the account. Returns the count revoked.
-func (s *Store) RevokeTokensByActor(actorID string) int {
+func (s *Store) RevokeTokensByActor(actorID string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -1749,9 +1756,9 @@ func (s *Store) RevokeTokensByActor(actorID string) int {
 		}
 	}
 	if n > 0 {
-		_ = s.Save()
+		return n, s.Save()
 	}
-	return n
+	return 0, nil
 }
 
 // DeleteSessionsByActor drops all live cookie sessions for actorID. Used on user

@@ -73,7 +73,7 @@ func (f witnessFixture) witnessStepUp(t *testing.T) string {
 // own door.
 func (f witnessFixture) witnessToken(t *testing.T, scopes []string, withReveal bool) string {
 	t.Helper()
-	body := map[string]any{"name": "witness-key", "scopes": scopes, "server_allowlist": []string{}}
+	body := map[string]any{"name": "witness-key", "scopes": scopes, "server_allowlist": []string{}, "ttl_hours": 24}
 	if withReveal {
 		body["scopes"] = append(append([]string(nil), scopes...), rbac.SecretRevealScope)
 		body["step_up_grant"] = f.witnessStepUp(t)

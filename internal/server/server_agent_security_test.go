@@ -381,11 +381,11 @@ func TestAgentSourceAllowlistHonorsTrustedProxyHeaders(t *testing.T) {
 }
 
 func TestAgentSourceAllowlistRejectsInvalidEntries(t *testing.T) {
-	if _, err := normalizeAgentSourceAllowlist([]string{"198.51.100.10", "198.51.100.0/24"}); err != nil {
+	if _, err := normalizeSourceAllowlist("agent_source_allowlist", []string{"198.51.100.10", "198.51.100.0/24"}); err != nil {
 		t.Fatalf("valid allowlist rejected: %v", err)
 	}
 	for _, value := range []string{"not-an-ip", "198.51.100.0/not-bits", "https://example.com"} {
-		if _, err := normalizeAgentSourceAllowlist([]string{value}); err == nil {
+		if _, err := normalizeSourceAllowlist("agent_source_allowlist", []string{value}); err == nil {
 			t.Fatalf("invalid allowlist entry %q accepted", value)
 		}
 	}
@@ -393,7 +393,7 @@ func TestAgentSourceAllowlistRejectsInvalidEntries(t *testing.T) {
 	for i := 0; i <= maxAgentSourceAllowlistEntries; i++ {
 		tooMany = append(tooMany, fmt.Sprintf("198.51.100.%d", i))
 	}
-	if _, err := normalizeAgentSourceAllowlist(tooMany); err == nil {
+	if _, err := normalizeSourceAllowlist("agent_source_allowlist", tooMany); err == nil {
 		t.Fatal("oversized allowlist accepted")
 	}
 }

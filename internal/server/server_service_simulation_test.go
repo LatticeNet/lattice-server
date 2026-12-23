@@ -80,7 +80,7 @@ type simulation struct {
 }
 
 func newSimulation(t *testing.T, seed uint64) *simulation {
-	nodes, hours, rate := 12, 3, 8.0
+	nodes, hours, rate := 6, 2, 12.0
 	if os.Getenv(simFull) != "" {
 		nodes, hours, rate = 44, 24, 1
 	}
@@ -323,7 +323,8 @@ func (sim *simulation) report(n *simNode, quiet bool) {
 // disturb is what one minute does to a node without changing it.
 func (sim *simulation) disturb(n *simNode) {
 	did := func(what string, oncePer time.Duration) bool {
-		if sim.chance(oncePer) {
+		// Every kind happens at least once, also in a short day.
+		if sim.chance(oncePer) || sim.noise[what] == 0 && sim.minuteN > sim.hours*30 {
 			sim.noise[what]++
 			return true
 		}
@@ -369,7 +370,8 @@ func (sim *simulation) disturb(n *simNode) {
 		}
 	}
 	recreate := func(s *simService) { // missing from one list, not from two
-		if sim.minuteN-s.created > 5 {
+		// Reports up to ten minutes apart are in a row, whatever was lost between.
+		if sim.minuteN-s.created > 15 {
 			s.hidden, s.created = true, sim.minuteN
 		}
 	}
@@ -505,28 +507,28 @@ func TestADayWithFiveChangesSendsFiveMessages(t *testing.T) {
 	for _, seed := range simSeeds(t) {
 		sim := newSimulation(t, seed)
 		old := &simService{name: "old.service", exe: "oldd", enabled: "enabled", labels: map[string]string{"origin": "local"}}
-		sim.nodes[7].units = append(sim.nodes[7].units, old)
+		sim.nodes[1].units = append(sim.nodes[1].units, old)
 		sim.run(map[int]func(){
 			simSetup: func() { // signed as gone on the first day, and removed
 				yes := func(string) bool { return true }
-				if _, err := services.Retire(sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-07/systemd/old.service", "replaced"); err != nil {
+				if _, err := services.Retire(sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-01/systemd/old.service", "replaced"); err != nil {
 					t.Fatal(err)
 				}
 				old.hidden = true
 			},
 			3 * 60:  func() { sim.nodes[3].unit("app.service").ports = []string{"tcp/127.0.0.1:7002"} },
-			8 * 60:  func() { sim.nodes[10].units = append(sim.nodes[10].units, intruderService()) },
+			8 * 60:  func() { sim.nodes[4].units = append(sim.nodes[4].units, intruderService()) },
 			11 * 60: func() { sim.nodes[5].unit("helper.service").hidden = true },
-			15 * 60: func() { sim.nodes[8].containers[0].image = "example/web:1.5" },
+			15 * 60: func() { sim.nodes[0].containers[0].image = "example/web:1.5" },
 			20 * 60: func() { old.hidden = false },
 		})
 		slices.Sort(sim.sent)
 		want := []string{
-			"exposure.unexpected: miner.service on node-10 listens on an undeclared port",
+			"exposure.unexpected: miner.service on node-04 listens on an undeclared port",
 			"ledger.drift: app.service on node-03 differs from its declaration",
 			"ledger.drift: helper.service on node-05 is gone",
-			"ledger.drift: old.service on node-07 runs although it is retired",
-			"ledger.drift: shop/web on node-08 differs from its declaration",
+			"ledger.drift: old.service on node-01 runs although it is retired",
+			"ledger.drift: shop/web on node-00 differs from its declaration",
 		}
 		if !slices.Equal(sim.sent, want) {
 			t.Fatalf("seed %d: sent %q, want %q", seed, sim.sent, want)

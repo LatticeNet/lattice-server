@@ -192,7 +192,7 @@ The `-timeout 25m` is not decorative. `internal/server` alone runs well past
 `go test`'s 10 minute default under `-race -cover`, so a plain `go test ./...`
 fails on a timeout that has nothing to do with the code under test.
 
-`LATTICE_SIM_FULL=1 go test -v -run '^TestADay' ./internal/server/` simulates 44 nodes for 24 hours and checks which messages they send; CI runs a short day of 12 nodes.
+`LATTICE_SIM_FULL=1 go test -v -run '^TestADay' ./internal/server/` simulates 44 nodes for 24 hours and checks which messages they send; CI runs a short day of 6 nodes.
 
 ## Docker
 

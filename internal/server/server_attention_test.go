@@ -71,6 +71,7 @@ func (f *attentionFixture) open() {
 		f.t.Fatal(err)
 	}
 	srv.agentLimiter = ratelimit.New(ratelimit.Config{Rate: 1e6, Burst: 1e6})
+	srv.loginLimiter = ratelimit.New(ratelimit.Config{Rate: 1e6, Burst: 1e6})
 	srv.notifySend = func(context.Context, model.NotifyChannel, notify.Message) error { return nil }
 	f.store, f.graph, f.srv, f.handler = st, gs, srv, srv.Handler()
 	f.cookies, f.csrf = loginSession(f.t, f.handler)

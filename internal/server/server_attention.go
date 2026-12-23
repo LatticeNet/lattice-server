@@ -28,6 +28,10 @@ const (
 	EventControlRestored    = attention.KindControlRestored
 	EventCertRenewalFailing = attention.KindCertRenewalFailing
 	EventCertRenewed        = attention.KindCertRenewed
+	EventLedgerDrift        = attention.KindLedgerDrift
+	EventLedgerBalanced     = attention.KindLedgerBalanced
+	EventExposureUnexpected = attention.KindExposureUnexpected
+	EventExposureClosed     = attention.KindExposureClosed
 )
 
 // attentionKnockGate names the SSH gate for the files that may not import the
@@ -75,16 +79,23 @@ func (s *Server) evaluateAttention(now time.Time) {
 			return
 		}
 	}
+	ledger := s.store.ServiceLedger()
 	out := st.watch.Evaluate(attention.Input{
 		Now: now, Nodes: nodes, Snapshot: snap,
 		Controls: s.attentionControls(nodes, now),
 		Active:   s.store.ActiveIncidents(),
+		Ledger:   ledger, Networks: s.meshAddresses(nodes, ledger),
+		Records: s.store.WorkloadUnits(), ResolveNodeID: s.store.ResolveNodeID,
 	})
+	s.migrateWorkloads(out.Migrated, now)
 	for _, e := range out.Endings {
 		msg := incidentMessage{title: e.Title, detail: e.Detail, line: e.Line}
-		if e.Retired {
+		switch {
+		case e.Silent:
+			s.supersedeIncident(e.Key, now, msg)
+		case e.Retired:
 			s.retireIncident(e.Key, now, msg)
-		} else {
+		default:
 			s.resolveIncident(e.Key, now, msg)
 		}
 	}
@@ -99,6 +110,48 @@ func (s *Server) evaluateAttention(now time.Time) {
 		}, now)
 	}
 	s.settleRetiredCores(out.Cores, now)
+}
+
+// meshAddresses names the addresses of the nodes with a baseline or a
+// declaration that belong to a tailnet or a WireGuard interface, from the
+// interfaces in their firewall reports. A name stays right when the report is
+// old, so its age does not matter.
+func (s *Server) meshAddresses(nodes []model.Node, ledger store.ServiceLedger) map[string]map[string]string {
+	signed := map[string]bool{}
+	for nodeID := range ledger.Baselines {
+		signed[nodeID] = true
+	}
+	for _, d := range ledger.Declarations {
+		signed[d.NodeID] = true
+	}
+	out := map[string]map[string]string{}
+	for _, n := range nodes {
+		if !signed[n.ID] {
+			continue
+		}
+		names := map[string]string{}
+		if n.WireGuardIP != "" {
+			names[strings.TrimSpace(n.WireGuardIP)] = attention.NetworkWireGuard
+		}
+		report, _ := s.store.GuardRealitySnapshot(n.ID)
+		for _, iface := range report.Reality.Interfaces {
+			network := ""
+			switch {
+			case strings.HasPrefix(iface.Name, "tailscale"):
+				network = attention.NetworkTailnet
+			case strings.HasPrefix(iface.Name, "wg"):
+				network = attention.NetworkWireGuard
+			default:
+				continue
+			}
+			for _, addr := range iface.Addresses {
+				host, _, _ := strings.Cut(addr, "/")
+				names[host] = network
+			}
+		}
+		out[n.ID] = names
+	}
+	return out
 }
 
 // settleRetiredCores ends service.down for a sing-box core that was disabled or

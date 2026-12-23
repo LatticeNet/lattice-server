@@ -122,6 +122,8 @@ var incidentKinds = map[string]incidentKind{
 	EventServiceCrashLoop:   {recovery: EventServiceStable, severity: incidentSeverityWarning, noun: "services"},
 	EventControlLost:        {recovery: EventControlRestored, severity: incidentSeverityCritical, noun: "protections"},
 	EventCertRenewalFailing: {recovery: EventCertRenewed, severity: incidentSeverityWarning, noun: "certificates"},
+	EventLedgerDrift:        {recovery: EventLedgerBalanced, severity: incidentSeverityWarning, noun: "declarations"},
+	EventExposureUnexpected: {recovery: EventExposureClosed, severity: incidentSeverityWarning, noun: "services with an undeclared port"},
 }
 
 // incidentRecoveryOf maps each recovery event type to the open it answers.
@@ -298,16 +300,32 @@ func (s *Server) updateIncident(open store.Incident, sig incidentSignal, now tim
 // resolveIncident records that key's problem is over. A recovery is owed only
 // if the open message was sent; nothing happens when no incident is open.
 func (s *Server) resolveIncident(key string, now time.Time, msg incidentMessage) {
-	s.closeIncident(key, now, msg, false)
+	s.closeIncident(key, now, msg, resolveOwed)
 }
 
 // retireIncident is resolveIncident for a problem that ended because its
 // subject was removed, switched off or given up on purpose.
 func (s *Server) retireIncident(key string, now time.Time, msg incidentMessage) {
-	s.closeIncident(key, now, msg, true)
+	s.closeIncident(key, now, msg, func(inc *store.Incident) {
+		inc.Retired = true
+		resolveOwed(inc)
+	})
 }
 
-func (s *Server) closeIncident(key string, now time.Time, msg incidentMessage, retired bool) {
+// supersedeIncident is retireIncident for a problem whose place another incident
+// about the same subject takes. That one sends its own message, so this one owes
+// none. What the phone was told stays on record: when the problem is back within
+// the flap window, the phone still says so and is not told again.
+func (s *Server) supersedeIncident(key string, now time.Time, msg incidentMessage) {
+	s.closeIncident(key, now, msg, func(inc *store.Incident) {
+		inc.Retired = true
+		clearOwedOpen(inc)
+		inc.OwedRecovery = false
+	})
+}
+
+// closeIncident resolves the open incident of key. settle decides what it owes.
+func (s *Server) closeIncident(key string, now time.Time, msg incidentMessage, settle func(*store.Incident)) {
 	s.incidentMu.Lock()
 	defer s.incidentMu.Unlock()
 	inc, ok := s.store.ActiveIncident(key)
@@ -315,11 +333,11 @@ func (s *Server) closeIncident(key string, now time.Time, msg incidentMessage, r
 		return
 	}
 	inc.State = store.IncidentStateResolved
-	inc.Retired = retired
+	inc.Retired = false
 	inc.ResolvedAt = now
 	inc.UpdatedAt = now
 	inc.RecoveryTitle, inc.RecoveryDetail, inc.RecoveryLine = msg.title, msg.detail, msg.line
-	resolveOwed(&inc)
+	settle(&inc)
 	if err := s.store.PutIncidents(inc); err != nil {
 		s.logger.Printf("incidents: record resolve %s: %v", key, err)
 	}
@@ -1066,6 +1084,14 @@ func incidentDigestTitle(eventType string, n int) string {
 		return fmt.Sprintf("%d certificates not being renewed", n)
 	case EventCertRenewed:
 		return countOf(n, "certificate") + " no longer at risk"
+	case EventLedgerDrift:
+		return fmt.Sprintf("%d services differ from their declaration", n)
+	case EventLedgerBalanced:
+		return countOf(n, "service") + " no longer different from the declaration"
+	case EventExposureUnexpected:
+		return fmt.Sprintf("%d services listen on an undeclared port", n)
+	case EventExposureClosed:
+		return countOf(n, "service") + " no longer on an undeclared port"
 	}
 	return alertDigestTitle(eventType, n)
 }

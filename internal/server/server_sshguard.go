@@ -463,7 +463,7 @@ func (s *Server) handleSSHGuardPlan(w http.ResponseWriter, r *http.Request, p pr
 	s.recordPrincipalAudit(p, model.AuditEvent{
 		ID: id.New("audit"), NodeID: req.NodeID, Action: "sshguard.plan", Scope: "network:plan", Metadata: metadata,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"approval": approval, "findings": findings})
+	writeJSON(w, http.StatusOK, map[string]any{"approval": toApprovalView(approval), "findings": findings})
 }
 
 // handleSSHGuardConfirm creates the second approval, whose only effect is to
@@ -531,7 +531,7 @@ func (s *Server) handleSSHGuardConfirm(w http.ResponseWriter, r *http.Request, p
 		ID: id.New("audit"), NodeID: req.NodeID, Action: "sshguard.confirm.plan", Scope: "network:plan",
 		Metadata: map[string]string{"approval_id": approval.ID, "stage": string(sshguard.StageConfirm)},
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"approval": approval})
+	writeJSON(w, http.StatusOK, map[string]any{"approval": toApprovalView(approval)})
 }
 
 // handleSSHGuardTaskResult advances an SSH Guard approval once its apply task
@@ -560,7 +560,7 @@ func (s *Server) handleSSHGuardTaskResult(r *http.Request, approval model.Approv
 		"approval_id": approval.ID,
 		"task_id":     task.ID,
 		"stage":       stage,
-		"plan_sha":    approvalPlanSHA(approval),
+		"plan_sha":    approvalPlanSHA256(approvalShownPlan(approval)),
 	}
 	if result.Error == "" && result.ExitCode == 0 {
 		approval.Status = model.ApprovalApplied

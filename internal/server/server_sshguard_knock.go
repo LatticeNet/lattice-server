@@ -37,13 +37,10 @@ import (
 //   - reveal returns the ports, behind the same step-up grant the sing-box
 //     line reveal and the task script reveal use, and writes an audit row.
 //
-// Scope is sshguard:read plus network:plan, which is exactly what
-// approvalPrimaryScopeAllows already requires to read an SSH Guard plan. That
-// is deliberate. The sequence is already readable by that pair through the
-// approvals API, so requiring more here would not protect anything: it would
-// only push an operator to the unaudited path. What the reveal adds over that
-// path is the second factor and the audit row, and it should therefore be the
-// easiest correct way to get the value, not the hardest.
+// Scope is sshguard:read plus network:plan, the pair that
+// approvalPrimaryScopeAllows requires to read an SSH Guard plan. Every view of
+// that plan masks the ports; the reveal adds the second factor and the audit
+// row and is the one place that shows them.
 
 // knockKnowledge names what the control plane can say about a node's sequence.
 type knockKnowledge string
@@ -526,7 +523,7 @@ func (s *Server) handleSSHGuardRevealKnock(w http.ResponseWriter, r *http.Reques
 	// instead: /api/sshguard/knock says whether a sequence exists, and
 	// /api/network/approvals holds the plan that installed it.
 	reveal, ok := s.requireSecretRevealHint(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "sshguard.knock.reveal", Scope: "sshguard:read"},
-		"use /api/sshguard/knock to learn whether a sequence exists and /api/network/approvals to read the plan that installed it")
+		"use /api/sshguard/knock to learn whether a sequence exists and /api/network/approvals to read the plan that installed it, without the sequence")
 	if !ok {
 		return
 	}

@@ -7800,17 +7800,9 @@ func (s *Server) approvalPrimaryScopeAllows(p principal, approval model.Approval
 		return rbac.Allows(p.Principal, "monitor:read", approval.NodeID) &&
 			rbac.Allows(p.Principal, "network:plan", approval.NodeID)
 	case sshGuardPlugin:
-		// An SSH Guard plan carries the node's knock sequence in plaintext,
-		// inside the knockd block a reviewer is meant to read. The sequence is
-		// a credential: it is drawn from crypto/rand precisely so that knowing
-		// a node id tells you nothing about it.
-		//
-		// Authoring one requires sshguard:admin and deciding one requires it
-		// too, so reading one must require the domain as well. Without this it
-		// fell to the default below and bare network:plan on the node was
-		// enough to read the secret, which is the same asymmetry that let
-		// network:apply dispatch a netguard change it could not write, except
-		// that this one leaks rather than acts.
+		// An SSH Guard plan is written and decided with sshguard:admin, so
+		// reading one takes the read scope of that domain. The view masks the
+		// ports of the knock sequence (approvalShownPlan).
 		return rbac.Allows(p.Principal, "sshguard:read", approval.NodeID) &&
 			rbac.Allows(p.Principal, "network:plan", approval.NodeID)
 	default:
@@ -8818,11 +8810,8 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 	if approvalRequiresPlanHash(approval) && planSHA256 == "" {
 		return approval, &approvalDecisionError{status: http.StatusBadRequest, err: apiError(model.APIErrorBadRequest, "plan_sha256 is required for this approval")}
 	}
-	if planSHA256 != "" {
-		sum := sha256.Sum256([]byte(approval.Plan))
-		if !strings.EqualFold(planSHA256, hex.EncodeToString(sum[:])) {
-			return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorApprovalStale, "plan changed since review; re-review before approving")}
-		}
+	if planSHA256 != "" && !approvalPlanMatches(approval, planSHA256) {
+		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorApprovalStale, "plan changed since review; re-review before approving")}
 	}
 	if approval.Plugin == "nftpolicy" {
 		if err := s.requireCurrentNetPolicyApproval(approval); err != nil {

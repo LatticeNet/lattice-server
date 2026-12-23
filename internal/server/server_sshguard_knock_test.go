@@ -633,7 +633,9 @@ func TestRotationPlanKeepsTheInstalledSequenceUntilConfirm(t *testing.T) {
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		t.Fatal(err)
 	}
-	art, err := sshguard.ParseApprovalPlan(out.Approval.Plan)
+	// The answer masks both sequences; the store has them.
+	stored, _ := st.Approval(out.Approval.ID)
+	art, err := sshguard.ParseApprovalPlan(stored.Plan)
 	if err != nil {
 		t.Fatal(err)
 	}

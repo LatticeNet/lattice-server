@@ -352,7 +352,9 @@ func TestKnockSequencesAreNotSharedBetweenPlans(t *testing.T) {
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&out)
 		resp.Body.Close()
-		art, err := sshguard.ParseApprovalPlan(out.Approval.Plan)
+		// The answer masks the sequence; the store has it.
+		stored, _ := st.Approval(out.Approval.ID)
+		art, err := sshguard.ParseApprovalPlan(stored.Plan)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -475,19 +477,68 @@ func TestReadingAnSSHGuardPlanRequiresTheDomainScope(t *testing.T) {
 		t.Fatal("bare network:plan must not be able to read a node's knock sequence")
 	}
 
-	// The domain scope sees it, and sshguard:admin implies sshguard:read so an
-	// operator who can author a plan can list the approval they just created.
+	// The domain scope reads the plan, and sshguard:admin implies sshguard:read
+	// so an operator who can author a plan can list the approval they just
+	// created. The sequence itself is masked for everyone.
 	for _, scopes := range [][]string{
 		{"network:plan", "sshguard:read"},
 		{"network:plan", "sshguard:admin"},
 	} {
 		token := createPAT(t, handler, cookies, csrf, scopes, []string{"node-a"})
-		ok := doBearerJSON(t, handler, http.MethodGet, "/api/network/approvals?include=plan", "", token)
-		raw, _ := io.ReadAll(ok.Body)
-		ok.Body.Close()
-		if !strings.Contains(string(raw), "23853") {
-			t.Fatalf("%v must be able to read the plan it is entitled to", scopes)
+		for _, path := range []string{"/api/network/approvals?include=plan", "/api/network/approvals?id=approval_sshguard_secret"} {
+			ok := doBearerJSON(t, handler, http.MethodGet, path, "", token)
+			raw, _ := io.ReadAll(ok.Body)
+			ok.Body.Close()
+			if !strings.Contains(string(raw), "seq_timeout") {
+				t.Fatalf("%v must be able to read the plan it is entitled to", scopes)
+			}
+			for _, port := range []string{"23853", "36932", "24556"} {
+				if strings.Contains(string(raw), port) {
+					t.Fatalf("%s shows the sequence to %v", path, scopes)
+				}
+			}
+			if strings.Contains(string(raw), approvalPlanSHA256(plan)) {
+				t.Fatal("the hash of the full plan is shown beside the masked one")
+			}
 		}
+	}
+}
+
+// A reviewer binds the approval to the text they were shown, so the hash of
+// the masked plan approves it; a hash of anything else does not.
+func TestMaskedPlanIsApprovedByTheHashOfWhatWasShown(t *testing.T) {
+	_, handler, st := newInventoryServer(t)
+	seedAgentUpdateNode(t, st)
+	enrolSSHGuard(t, st, "node-a")
+	cookies, csrf := loginSession(t, handler)
+	res := doJSON(t, handler, http.MethodPost, "/api/sshguard/plan",
+		`{"node_id":"node-a","mgmt_sources":["203.0.113.5"],"enable_knock":true,"knock_ports":[23853,36932,24556],"accept_findings":true}`, cookies, csrf)
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	var out struct {
+		Approval approvalView `json:"approval"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("plan: %d %v %s", res.StatusCode, err, raw)
+	}
+	if strings.Contains(string(raw), "23853") || out.Approval.PlanSHA256 != approvalPlanSHA256(out.Approval.Plan) {
+		t.Fatalf("the plan answer shows the sequence, or its hash is of another text: %s", raw)
+	}
+	stored, _ := st.Approval(out.Approval.ID)
+	if !strings.Contains(stored.Plan, "23853") {
+		t.Fatal("the stored plan must keep the sequence, or the apply would install a mask")
+	}
+	approve := func(sha string) int {
+		res := doJSON(t, handler, http.MethodPost, "/api/network/approvals/approve",
+			`{"approval_id":"`+stored.ID+`","queue_apply":false,"plan_sha256":"`+sha+`"}`, cookies, csrf)
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	if got := approve(approvalPlanSHA256("another plan")); got != http.StatusConflict {
+		t.Fatalf("another hash: %d, want 409", got)
+	}
+	if got := approve(out.Approval.PlanSHA256); got != http.StatusOK {
+		t.Fatalf("the hash of the shown plan: %d, want 200", got)
 	}
 }
 

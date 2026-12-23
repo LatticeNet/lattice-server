@@ -166,6 +166,8 @@ type State struct {
 	// ReportedAgain is when each node last began to report an item it had
 	// withheld (evidence.go), keyed by node id.
 	ReportedAgain map[string]agentlevel.Again `json:"reported_again,omitempty"`
+	// newerState is carried and not read (newer_state.go).
+	newerState
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.

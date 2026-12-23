@@ -190,6 +190,10 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		delete(staged.AcceptedAgentLevels, oldID)
 		staged.AcceptedAgentLevels[newID] = v
 	}
+	if v, ok := staged.ReportedAgain[oldID]; ok {
+		delete(staged.ReportedAgain, oldID)
+		staged.ReportedAgain[newID] = v
+	}
 	if v, ok := staged.Cutoff.Nodes[oldID]; ok {
 		staged.Cutoff = staged.Cutoff.With(oldID, nil).With(newID, &v)
 	}

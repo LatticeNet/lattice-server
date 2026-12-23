@@ -871,7 +871,7 @@ func (s *Server) vpnUserUsageViews(users []VpnUser, now time.Time) []vpnUserUsag
 	}
 	collectorState := func(nodeID string) string {
 		if p, ok := profiles[nodeID]; ok {
-			return usageCollectorState(p)
+			return usageCollectorState(s.withReportedCollector(p))
 		}
 		return usageCollectorStateNoCollector
 	}

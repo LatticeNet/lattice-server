@@ -625,7 +625,7 @@ func (s *Server) evaluateIncidents(now time.Time) {
 			continue
 		}
 		if inc.Active() {
-			if msg, closing := withheldIncidentClosing(inc, node); closing {
+			if msg, closing := s.withheldIncidentClosing(inc, node); closing {
 				inc.State = store.IncidentStateResolved
 				inc.ResolvedAt = now
 				inc.RecoveryTitle, inc.RecoveryDetail, inc.RecoveryLine = msg.title, msg.detail, msg.line

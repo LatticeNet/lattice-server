@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/netguard"
 	"github.com/LatticeNet/lattice-server/internal/sshguard"
@@ -95,8 +96,10 @@ func (s *Server) sshGuardNodeReality(nodeID string) sshguard.NodeReality {
 		// Prefer what the agent actually reports over what the installer was
 		// told to configure: the launch profile is intent, the runtime snapshot
 		// is fact, and only the second one is a fallback you can use.
-		if runtime := s.agentRuntimeSnapshot(nodeID); runtime != nil {
-			out.TerminalAvailable = runtime.AllowTerminal
+		if agentlevel.Withholds(node, model.AgentWithheldTerminal) {
+			out.TerminalAvailable = false
+		} else if runtime := s.agentRuntimeSnapshot(nodeID); runtime != nil {
+			out.TerminalAvailable = runtime.AllowTerminal && s.store.EvidenceCounts(nodeID, model.AgentWithheldTerminal, runtime.ReportedAt)
 		} else if node.AgentLaunch != nil {
 			out.TerminalAvailable = node.AgentLaunch.AllowTerminal
 		}

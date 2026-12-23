@@ -689,6 +689,7 @@ func (s *Store) buildNodeCascadeLocked(nodeID string, mutate bool) (NodeCascadeR
 		delete(s.state.NodeOfflineAlerts, nodeID)
 		delete(s.state.Cutoff.Nodes, nodeID)
 		delete(s.state.AcceptedAgentLevels, nodeID)
+		delete(s.state.ReportedAgain, nodeID)
 	}
 
 	// Step 17d2: the note that its SSH gate was given up. Left behind, a node

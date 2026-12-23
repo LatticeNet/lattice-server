@@ -659,9 +659,7 @@ func (s *Server) singBoxInventoryHasNode(nodeID, name string) bool {
 }
 
 func (s *Server) singBoxInventoryNode(nodeID, name string) (model.SingBoxNode, bool) {
-	s.singboxInvMu.RLock()
-	defer s.singboxInvMu.RUnlock()
-	inv, ok := s.singboxInv[nodeID]
+	inv, ok := s.singBoxInventory(nodeID)
 	if !ok {
 		return model.SingBoxNode{}, false
 	}

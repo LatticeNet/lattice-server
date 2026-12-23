@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -10,17 +11,24 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 )
 
-// SetNodeAgentLevel stores a node's cleaned level report and forgets what the
-// node withholds now. It writes only on a change.
-func (s *Store) SetNodeAgentLevel(nodeID string, report model.AgentLevelReport) error {
+// SetNodeAgentLevel stores a node's cleaned level report, received at at, and
+// forgets what the node withholds now. It writes only on a change.
+func (s *Store) SetNodeAgentLevel(nodeID string, report model.AgentLevelReport, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, ok := s.state.Nodes[nodeID]
 	if !ok || !agentlevel.Changed(n, report) {
 		return nil
 	}
+	prior := n
 	n = agentlevel.Apply(n, report)
 	s.state.Nodes[nodeID] = n
+	if again := agentlevel.Began(prior, n, s.state.ReportedAgain[nodeID], at); len(again) > 0 {
+		if s.state.ReportedAgain == nil {
+			s.state.ReportedAgain = map[string]agentlevel.Again{}
+		}
+		s.state.ReportedAgain[nodeID] = again
+	}
 	if agentlevel.Withholds(n, model.AgentWithheldAddresses) && s.state.Beacon != nil {
 		delete(s.state.Beacon.Egress, nodeID)
 	}
@@ -55,34 +63,37 @@ func (s *Store) AcceptAgentLevel(nodeID string, accepted agentlevel.Accepted) er
 	return err
 }
 
-// boltKeyAcceptedAgentLevels holds State.AcceptedAgentLevels in the meta
-// bucket for the offline migrate round trip.
-var boltKeyAcceptedAgentLevels = []byte("accepted_agent_levels")
+// The meta bucket holds State.AcceptedAgentLevels and State.ReportedAgain for
+// the offline migrate round trip.
+var (
+	boltKeyAcceptedAgentLevels = []byte("accepted_agent_levels")
+	boltKeyReportedAgain       = []byte("reported_again")
+)
 
-func putBoltAcceptedAgentLevels(tx *bolt.Tx, accepted map[string]agentlevel.Accepted) error {
+func putBoltNodeMap[T any](tx *bolt.Tx, key []byte, byNode map[string]T) error {
 	meta := tx.Bucket(boltBucketMeta)
-	if len(accepted) == 0 {
-		return meta.Delete(boltKeyAcceptedAgentLevels)
+	if len(byNode) == 0 {
+		return meta.Delete(key)
 	}
-	raw, err := json.Marshal(accepted)
+	raw, err := json.Marshal(byNode)
 	if err != nil {
 		return err
 	}
-	return meta.Put(boltKeyAcceptedAgentLevels, raw)
+	return meta.Put(key, raw)
 }
 
-func readBoltAcceptedAgentLevels(tx *bolt.Tx) (map[string]agentlevel.Accepted, error) {
+func readBoltNodeMap[T any](tx *bolt.Tx, key []byte) (map[string]T, error) {
 	meta := tx.Bucket(boltBucketMeta)
 	if meta == nil {
 		return nil, nil
 	}
-	raw := meta.Get(boltKeyAcceptedAgentLevels)
+	raw := meta.Get(key)
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	var accepted map[string]agentlevel.Accepted
-	if err := json.Unmarshal(raw, &accepted); err != nil {
-		return nil, fmt.Errorf("decode accepted agent levels: %w", err)
+	var byNode map[string]T
+	if err := json.Unmarshal(raw, &byNode); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", key, err)
 	}
-	return accepted, nil
+	return byNode, nil
 }

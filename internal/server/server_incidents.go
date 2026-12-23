@@ -279,7 +279,11 @@ func (s *Server) nodeNames() map[string]string {
 // UpdatedAt (zero when the next probe decides).
 func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	var out []store.Incident
+	byID := map[string]model.Node{}
 	pending := func(inc store.Incident, opensAt time.Time) {
+		if item, ok := incidentEvidence[inc.Kind]; ok && agentlevel.Withholds(byID[inc.NodeID], item) {
+			return
+		}
 		if _, ok := s.store.ActiveIncident(inc.Key); ok {
 			return
 		}
@@ -290,9 +294,10 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		out = append(out, inc)
 	}
 	nodes := s.store.Nodes()
-	byID := make(map[string]model.Node, len(nodes))
 	for _, n := range nodes {
 		byID[n.ID] = n
+	}
+	for _, n := range nodes {
 		if n.Disabled || n.LastSeen.IsZero() {
 			continue
 		}
@@ -327,7 +332,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	}
 	for nodeID, rec := range s.store.SingBoxLivenessAll() {
 		n, ok := byID[nodeID]
-		if !ok || n.Disabled || agentlevel.Withholds(n, model.AgentWithheldInventory) || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
+		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
 			continue
 		}
 		if rec.State != serviceStateDown && rec.State != serviceStateRestarting {

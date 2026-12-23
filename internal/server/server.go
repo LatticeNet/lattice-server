@@ -2886,12 +2886,12 @@ func (s *Server) taskExecContext(taskID, nodeID string) *store.TaskExecContext {
 
 func (s *Server) agentRuntimeSnapshot(nodeID string) *agentRuntimeConfig {
 	s.agentRuntimeMu.RLock()
-	defer s.agentRuntimeMu.RUnlock()
-	if runtime, ok := s.agentRuntime[nodeID]; ok {
-		cp := runtime
-		return &cp
+	runtime, ok := s.agentRuntime[nodeID]
+	s.agentRuntimeMu.RUnlock()
+	if !ok || !s.store.EvidenceCounts(nodeID, model.AgentWithheldConfig, runtime.ReportedAt) {
+		return nil
 	}
-	return nil
+	return &runtime
 }
 
 func (s *Server) replaceAgentCapabilities(nodeID string, capabilities []string) {
@@ -9587,7 +9587,9 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 	if cameOnline {
 		s.recordNodeOnline(req.NodeID)
 	}
-	if !agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+	if agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+		s.selfmon.pauseBeats(req.NodeID)
+	} else {
 		s.selfmon.observeBeat(req.NodeID, req.Metrics, s.now())
 	}
 	s.replaceAgentCapabilities(req.NodeID, req.Capabilities)

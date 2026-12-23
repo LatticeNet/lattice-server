@@ -7,6 +7,7 @@
 package agentlevel
 
 import (
+	"maps"
 	"slices"
 	"time"
 
@@ -95,6 +96,31 @@ func Beyond(n model.Node, accepted Accepted) []string {
 	for _, item := range n.AgentWithheld {
 		if !slices.Contains(accepted.Withheld, item) {
 			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// Again is when a node last began to report an item again, by item.
+type Again map[string]time.Time
+
+// Counts is the one rule about a withheld item: what was received at the given
+// time says something about now only while the node reports the item, and only
+// when it came after the node last began to report it again. The report from
+// before stays stored, but nothing may be answered or decided from it.
+func Counts(n model.Node, again Again, item string, received time.Time) bool {
+	return !Withholds(n, item) && !received.Before(again[item])
+}
+
+// Began returns again with the items that next reports and prior withheld.
+func Began(prior, next model.Node, again Again, at time.Time) Again {
+	out := maps.Clone(again)
+	for _, item := range prior.AgentWithheld {
+		if !Withholds(next, item) {
+			if out == nil {
+				out = Again{}
+			}
+			out[item] = at.UTC()
 		}
 	}
 	return out

@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 type levelFixture struct {
 	srv     *Server
+	clock   *testClock
 	st      *store.Store
 	handler http.Handler
 	cookies []*http.Cookie
@@ -29,12 +31,17 @@ const levelNodeAddress = "93.184.216.34"
 
 func newLevelFixture(t *testing.T) *levelFixture {
 	t.Helper()
+	return newLevelFixtureWith(t, newWallClock(), nil)
+}
+
+func newLevelFixtureWith(t *testing.T, clock *testClock, gs *graph.Store) *levelFixture {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &levelFixture{st: st}
-	if f.srv, err = newClockedServer(t, Options{Store: st, AdminPassword: testAdminPass, DisableRenewalScheduler: true, Logger: log.New(io.Discard, "", 0)}); err != nil {
+	f := &levelFixture{st: st, clock: clock}
+	if f.srv, err = newClockedServer(t, Options{Store: st, GraphStore: gs, AdminPassword: testAdminPass, DisableRenewalScheduler: true, Now: clock.now, Logger: log.New(io.Discard, "", 0)}); err != nil {
 		t.Fatal(err)
 	}
 	f.handler = f.srv.Handler()
@@ -151,7 +158,7 @@ func TestPrivateNodeLeavesNoAddressBehind(t *testing.T) {
 func TestPrivateNodeIsOfflineOnlyAfterMissedHeartbeats(t *testing.T) {
 	f := newLevelFixture(t)
 	f.report(t, "/api/agent/metrics", map[string]any{"level": "private", "version": "0.4.0"})
-	clock := serverClock(t, f.srv)
+	clock := f.clock
 	at := func(age time.Duration) string {
 		n, _ := f.st.Node("node-a")
 		clock.set(n.LastSeen.Add(age))

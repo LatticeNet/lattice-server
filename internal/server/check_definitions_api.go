@@ -76,18 +76,12 @@ func checkDefinitionManageable(p principal, def model.CheckDefinition) bool {
 // source, from the latest records the hot store keeps per pair. A failed
 // read is logged and counts nothing, so a confirmation never stalls on it.
 func (s *Server) checkMonitorRuns() map[string]int {
-	latest, err := s.store.LatestMonitorResults()
+	held, err := s.store.MonitorResultsHeld()
 	if err != nil {
 		s.logger.Printf("check definitions: run counts unread: %v", err)
 		return map[string]int{}
 	}
-	out := make(map[string]int, len(latest))
-	for monitorID, pairs := range latest {
-		for _, pair := range pairs {
-			out[monitorID] += pair.Held
-		}
-	}
-	return out
+	return held
 }
 
 // checkMonitorReadable is whether p may read everything a definition's

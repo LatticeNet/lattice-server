@@ -74,7 +74,7 @@ func (s *Server) evaluateAttention(now time.Time) {
 		ctx, cancel := context.WithTimeout(context.Background(), attentionReadTimeout)
 		defer cancel()
 		var err error
-		if snap, err = s.graphStore.NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
+		if snap, err = s.serviceHost().NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
 			s.logger.Printf("attention: %v", err)
 			return
 		}
@@ -165,7 +165,7 @@ func (s *Server) attentionControls(nodes []model.Node, now time.Time) []attentio
 		report, reported := s.store.GuardRealitySnapshot(n.ID)
 		state := func(present bool) attention.ControlState {
 			switch {
-			case !reported || agentlevel.Withholds(n, model.AgentWithheldGuardReality) || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
+			case !reported || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
 				return attention.ControlUnknown
 			case present:
 				return attention.ControlPresent

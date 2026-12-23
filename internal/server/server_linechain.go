@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/proxycore"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -278,7 +279,8 @@ func (s *Server) captureLineChainCompileSnapshotFromStateLocked(persistent store
 		if inventory.At.After(snapshot.EvidenceAt) {
 			snapshot.EvidenceAt = inventory.At
 		}
-		if _, ok := persistent.Nodes[inventory.NodeID]; !ok || inventory.Status != "ok" || (!inventory.At.IsZero() && now.Sub(inventory.At) > nodeOfflineThreshold) {
+		if _, ok := persistent.Nodes[inventory.NodeID]; !ok || inventory.Status != "ok" ||
+			!agentlevel.Counts(persistent.Nodes[inventory.NodeID], persistent.ReportedAgain[inventory.NodeID], model.AgentWithheldInventory, inventory.At) || (!inventory.At.IsZero() && now.Sub(inventory.At) > nodeOfflineThreshold) {
 			continue
 		}
 		for _, discovered := range inventory.Nodes {

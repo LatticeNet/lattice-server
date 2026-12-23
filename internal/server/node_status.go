@@ -136,12 +136,12 @@ func deriveNodeStatus(n model.Node, now time.Time, slack time.Duration, problems
 // degraded is what made one page disagree with another.
 func (s *Server) nodeDegradations(n model.Node, now time.Time) []degradation {
 	var out []degradation
-	if rec, ok := s.store.SingBoxLivenessRecord(n.ID); ok && !agentlevel.Withholds(n, model.AgentWithheldInventory) {
+	if rec, ok := s.store.SingBoxLivenessRecord(n.ID); ok {
 		if d, ok := singBoxDegradation(rec, n); ok {
 			out = append(out, d)
 		}
 	}
-	if snap, ok := s.store.GuardRealitySnapshot(n.ID); ok && !agentlevel.Withholds(n, model.AgentWithheldGuardReality) {
+	if snap, ok := s.store.GuardRealitySnapshot(n.ID); ok {
 		if d, ok := guardRealityDegradation(snap, now); ok {
 			out = append(out, d)
 		}

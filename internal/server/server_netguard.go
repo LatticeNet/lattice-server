@@ -284,12 +284,9 @@ func (s *Server) handleNetGuardReview(w http.ResponseWriter, r *http.Request, p 
 		Node:        view,
 		Reality:     reality,
 		Suggestions: suggestions,
-		DriftState:  netGuardDriftState(input.Binding, reality.Reality),
+		DriftState:  netGuardDriftOf(snapshot.Node, input.Binding, reality.Reality),
 		ReplanInput: netGuardReplanInput{NodeID: nodeID},
 		Findings:    make([]netguard.Finding, 0),
-	}
-	if agentlevel.Withholds(snapshot.Node, model.AgentWithheldGuardReality) {
-		review.DriftState = netGuardDriftWithheld
 	}
 	if !snapshot.HasBinding {
 		review.Node.Source = netGuardSourceUnbound
@@ -378,6 +375,14 @@ func (s *Server) netGuardPreview(input netguard.CompileInput, reality *model.Gua
 		findings = make([]netguard.Finding, 0)
 	}
 	return ruleset, findings, nil
+}
+
+// netGuardDriftOf is the drift every answer about node gives.
+func netGuardDriftOf(node model.Node, binding model.NodeGuardBinding, reality *model.GuardNodeReality) string {
+	if agentlevel.Withholds(node, model.AgentWithheldGuardReality) {
+		return netGuardDriftWithheld
+	}
+	return netGuardDriftState(binding, reality)
 }
 
 func netGuardDriftState(binding model.NodeGuardBinding, reality *model.GuardNodeReality) string {

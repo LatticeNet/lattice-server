@@ -94,9 +94,12 @@ func (s *Server) forgetTraceCollector(nodeID string) {
 func (s *Server) traceCollectorRecord(nodeID string) (traceCollectorRecord, bool) {
 	b := &s.traceCollectors
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	rec, ok := b.records[nodeID]
-	return rec, ok
+	b.mu.RUnlock()
+	if !ok || !s.store.EvidenceCounts(nodeID, model.AgentWithheldTrace, rec.receivedAt) {
+		return traceCollectorRecord{}, false
+	}
+	return rec, true
 }
 
 // boundTraceCollector makes an agent's status safe to keep and to show. It

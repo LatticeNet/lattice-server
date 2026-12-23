@@ -1374,6 +1374,7 @@ func toProxyUserView(user model.ProxyUser) proxyUserView {
 }
 
 func (s *Server) toProxyNodeProfileView(profile model.ProxyNodeProfile) proxyNodeProfileView {
+	profile = s.withReportedCollector(profile)
 	nodeName := ""
 	if node, ok := s.store.Node(profile.NodeID); ok {
 		nodeName = node.Name
@@ -1414,6 +1415,7 @@ func (s *Server) toProxyNodeProfileView(profile model.ProxyNodeProfile) proxyNod
 }
 
 func (s *Server) toProxyUsageSnapshotView(snapshot model.ProxyUsageSnapshot) proxyUsageSnapshotView {
+	snapshot = s.withReportedSnapshotCollector(snapshot)
 	nodeName := ""
 	if node, ok := s.store.Node(snapshot.NodeID); ok {
 		nodeName = node.Name

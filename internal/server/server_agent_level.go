@@ -49,13 +49,20 @@ func (s *Server) agentLevelViewOf(n model.Node) agentLevelView {
 // store that. An agent older than levels carries none.
 func (s *Server) takeAgentLevel(n model.Node, req *agentAuthRequest) (model.Node, error) {
 	req.AgentLevelReport = agentlevel.Clean(req.AgentLevelReport)
+	changed := agentlevel.Changed(n, req.AgentLevelReport)
 	n = agentlevel.Apply(n, req.AgentLevelReport)
 	if agentlevel.Withholds(n, model.AgentWithheldAddresses) {
 		req.PublicIP, req.PublicIPv6, req.InternalIP, req.InternalIPv6 = "", "", "", ""
 		req.WireGuardIP, req.WGEndpoint = "", ""
 	}
 	req.HostFacts = agentlevel.Facts(n, req.HostFacts)
-	return n, s.store.SetNodeAgentLevel(n.ID, req.AgentLevelReport)
+	if err := s.store.SetNodeAgentLevel(n.ID, req.AgentLevelReport, s.now()); err != nil {
+		return n, err
+	}
+	if changed {
+		s.invalidateLineReadModel()
+	}
+	return n, nil
 }
 
 // agentPublicIPs is resolvePublicIPs for a node that lets its address be known.
@@ -167,15 +174,16 @@ var incidentEvidence = map[string]string{
 }
 
 // withheldIncidentClosing says whether an open incident must close because its
-// node withholds the evidence: neither a recovery nor a worsening will come.
-func withheldIncidentClosing(inc store.Incident, n model.Node) (incidentMessage, bool) {
+// node withholds the evidence, or withheld it since the incident opened: neither
+// a recovery nor a worsening of what was seen then will come.
+func (s *Server) withheldIncidentClosing(inc store.Incident, n model.Node) (incidentMessage, bool) {
 	item, ok := incidentEvidence[inc.Kind]
-	if !ok || !agentlevel.Withholds(n, item) {
+	if !ok || n.ID == "" || s.store.EvidenceCounts(n.ID, item, inc.OpenedAt) {
 		return incidentMessage{}, false
 	}
 	return incidentMessage{
 		title:  "No longer reported: " + inc.Subject,
-		detail: fmt.Sprintf("%s withholds %s by its own setting, so this is closed without a recovery.", nodeLabel(n), item),
+		detail: fmt.Sprintf("%s withheld %s by its own setting, so this is closed without a recovery.", nodeLabel(n), item),
 		line:   inc.Subject + ": no longer reported",
 	}, true
 }

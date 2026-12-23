@@ -25,8 +25,10 @@ import (
 // as it runs or one report later; a unit can take four.
 
 const (
-	simNodes = 44
 	simSetup = 5 // minutes of quiet before everything is signed
+	// simFull is the variable that asks for 44 nodes and 24 hours. Without it a
+	// few nodes have a short day in which everything happens more often.
+	simFull = "LATTICE_SIM_FULL"
 )
 
 type simService struct {
@@ -73,19 +75,25 @@ type simulation struct {
 	minuteN int
 	sent    []string
 	noise   map[string]int
+	hours   int
+	rate    float64 // how much more often than usual everything happens
 }
 
 func newSimulation(t *testing.T, seed uint64) *simulation {
-	ids := make([]string, simNodes)
+	nodes, hours, rate := 12, 3, 8.0
+	if os.Getenv(simFull) != "" {
+		nodes, hours, rate = 44, 24, 1
+	}
+	ids := make([]string, nodes)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("node-%02d", i)
 	}
-	sim := &simulation{attentionFixture: newAttentionFixture(t), rng: rand.New(rand.NewPCG(seed, 35)), noise: map[string]int{}}
+	sim := &simulation{attentionFixture: newAttentionFixture(t), rng: rand.New(rand.NewPCG(seed, 35)), noise: map[string]int{}, hours: hours, rate: rate}
 	for i, id := range ids {
 		if err := sim.store.UpsertNode(model.Node{ID: id, Name: id}); err != nil {
 			t.Fatal(err)
 		}
-		n := &simNode{id: id, updateAt: 6*60 + sim.rng.IntN(4), lastHash: map[string]string{}, skew: time.Duration(sim.rng.IntN(240)-120) * time.Second}
+		n := &simNode{id: id, updateAt: hours*15 + sim.rng.IntN(4), lastHash: map[string]string{}, skew: time.Duration(sim.rng.IntN(240)-120) * time.Second}
 		add := func(name, exe, origin, enabled string, ports ...string) *simService {
 			s := &simService{name: name, exe: exe, enabled: enabled, ports: ports, labels: map[string]string{"origin": origin}}
 			n.units = append(n.units, s)
@@ -220,7 +228,7 @@ func (sim *simulation) deliver(b model.FactBatch) {
 }
 
 func (sim *simulation) chance(oncePer time.Duration) bool {
-	return sim.rng.Float64() < float64(time.Minute)/float64(oncePer)
+	return sim.rng.Float64() < sim.rate*float64(time.Minute)/float64(oncePer)
 }
 
 // report lets the agent of one node take and send its reports of this minute.
@@ -339,7 +347,7 @@ func (sim *simulation) disturb(n *simNode) {
 		guest(looseProcess("python3", "tcp/0.0.0.0:8000"))
 	}
 	if did("agent restarts", 12*time.Hour) || sim.minuteN == n.updateAt {
-		agentRestarts() // at six hours an update reaches the whole fleet
+		agentRestarts() // after a quarter of the day an update reaches the whole fleet
 	}
 	if did("machine restarts", 48*time.Hour) {
 		agentRestarts()
@@ -380,7 +388,7 @@ func (sim *simulation) disturb(n *simNode) {
 		n.cut = 1 + sim.rng.IntN(3)
 	}
 	if did("node is silent", 24*time.Hour) {
-		n.silent = 2 + sim.rng.IntN(180)
+		n.silent = 2 + sim.rng.IntN(min(180, sim.hours*8))
 	}
 	if did("clock jumps", 48*time.Hour) {
 		n.skew += time.Duration(sim.rng.IntN(120)-60) * time.Minute
@@ -422,7 +430,7 @@ func (sim *simulation) signAll() {
 			sim.t.Fatalf("baseline of %s: %s %v, left out %v", b.NodeID, refused, err, b.LeftOut)
 		}
 	}
-	if totals := list().Totals; totals.Undeclared != 0 || totals.Declared < 6*simNodes {
+	if totals := list().Totals; totals.Undeclared != 0 || totals.Declared < 6*len(sim.nodes) {
 		sim.t.Fatalf("totals = %+v", totals)
 	}
 }
@@ -430,13 +438,7 @@ func (sim *simulation) signAll() {
 // run simulates a day. changes are what really happens, by minute.
 func (sim *simulation) run(changes map[int]func()) {
 	sim.t.Helper()
-	hours := 24
-	if raceDetector {
-		hours = 4 // the same paths, at a tenth of the speed
-	}
-	if raw := os.Getenv("LATTICE_SIM_HOURS"); raw != "" {
-		hours, _ = strconv.Atoi(raw)
-	}
+	hours := sim.hours
 	pools := map[*simService]bool{}
 	for _, n := range sim.nodes { // everything is signed while no data port is open
 		for _, s := range n.units {
@@ -465,7 +467,7 @@ func (sim *simulation) run(changes map[int]func()) {
 		}
 		sim.pass(false)
 	}
-	sim.t.Logf("%d hours of %d nodes: %v", hours, simNodes, sim.noise)
+	sim.t.Logf("%d hours of %d nodes: %v", hours, len(sim.nodes), sim.noise)
 	for _, what := range []string{"agent restarts", "service restarts", "docker restarts", "late", "repeated", "list is cut", "clock jumps", "node is silent"} {
 		if sim.noise[what] == 0 {
 			sim.t.Errorf("the day had no %q", what)
@@ -503,28 +505,28 @@ func TestADayWithFiveChangesSendsFiveMessages(t *testing.T) {
 	for _, seed := range simSeeds(t) {
 		sim := newSimulation(t, seed)
 		old := &simService{name: "old.service", exe: "oldd", enabled: "enabled", labels: map[string]string{"origin": "local"}}
-		sim.nodes[31].units = append(sim.nodes[31].units, old)
+		sim.nodes[7].units = append(sim.nodes[7].units, old)
 		sim.run(map[int]func(){
 			simSetup: func() { // signed as gone on the first day, and removed
 				yes := func(string) bool { return true }
-				if _, err := services.Retire(sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-31/systemd/old.service", "replaced"); err != nil {
+				if _, err := services.Retire(sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-07/systemd/old.service", "replaced"); err != nil {
 					t.Fatal(err)
 				}
 				old.hidden = true
 			},
 			3 * 60:  func() { sim.nodes[3].unit("app.service").ports = []string{"tcp/127.0.0.1:7002"} },
 			8 * 60:  func() { sim.nodes[10].units = append(sim.nodes[10].units, intruderService()) },
-			11 * 60: func() { sim.nodes[17].unit("helper.service").hidden = true },
-			15 * 60: func() { sim.nodes[24].containers[0].image = "example/web:1.5" },
+			11 * 60: func() { sim.nodes[5].unit("helper.service").hidden = true },
+			15 * 60: func() { sim.nodes[8].containers[0].image = "example/web:1.5" },
 			20 * 60: func() { old.hidden = false },
 		})
 		slices.Sort(sim.sent)
 		want := []string{
 			"exposure.unexpected: miner.service on node-10 listens on an undeclared port",
 			"ledger.drift: app.service on node-03 differs from its declaration",
-			"ledger.drift: helper.service on node-17 is gone",
-			"ledger.drift: old.service on node-31 runs although it is retired",
-			"ledger.drift: shop/web on node-24 differs from its declaration",
+			"ledger.drift: helper.service on node-05 is gone",
+			"ledger.drift: old.service on node-07 runs although it is retired",
+			"ledger.drift: shop/web on node-08 differs from its declaration",
 		}
 		if !slices.Equal(sim.sent, want) {
 			t.Fatalf("seed %d: sent %q, want %q", seed, sim.sent, want)

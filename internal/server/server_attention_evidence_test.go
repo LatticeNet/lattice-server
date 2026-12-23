@@ -921,3 +921,42 @@ func TestAHardeningOnlyArmPromisesNoGate(t *testing.T) {
 		t.Fatalf("incidents = %v", got)
 	}
 }
+
+// A newer server can leave incidents of a kind this one does not know. Whether
+// their text names something on a node is not known either, so without node:read
+// they say no more than that something is wrong there.
+func TestAnIncidentOfAnUnknownKindIsHiddenWithoutNodeRead(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	now := f.clock.now()
+	if err := f.store.PutIncidents(
+		store.Incident{ID: "inc-new", Key: "future.kind/node-a/process/0/secretd", Kind: "future.kind", Severity: "warning", NodeID: "node-a",
+			Subject: "secretd on name-node-a", State: store.IncidentStateOpen, Title: "secretd listens", Detail: "secretd listens on tcp 4444", Line: "secretd: tcp 4444",
+			SubjectKind: "service", SubjectID: "service:node-a/process/0/secretd", Advice: "secretd", Result: "4444", OpenedAt: now, FirstOpenedAt: now, UpdatedAt: now},
+		store.Incident{ID: "inc-over", Key: "future.kind/node-a/process/0/secretd2", Kind: "future.kind", Severity: "warning", NodeID: "node-a",
+			Subject: "secretd2 on name-node-a", State: store.IncidentStateResolved, Title: "secretd2 listens", RecoveryTitle: "secretd2 is gone", RecoveryDetail: "secretd2", RecoveryLine: "secretd2",
+			OpenedAt: now, FirstOpenedAt: now, ResolvedAt: now, UpdatedAt: now},
+		store.Incident{ID: "inc-offline", Key: "node.offline/node-a", Kind: EventNodeOffline, Severity: "critical", NodeID: "node-a",
+			Subject: "name-node-a", State: store.IncidentStateOpen, Title: "Lattice node offline: name-node-a", OpenedAt: now, FirstOpenedAt: now, UpdatedAt: now},
+	); err != nil {
+		t.Fatal(err)
+	}
+	see := func(scopes ...string) string {
+		res := doBearerJSON(t, f.handler, http.MethodGet, "/api/incidents", "", createPAT(t, f.handler, f.cookies, f.csrf, scopes, nil))
+		var out incidentListResponse
+		decodeOK(t, res, "incidents", &out)
+		if len(out.Incidents) != 3 {
+			t.Fatalf("%v sees %d incidents", scopes, len(out.Incidents))
+		}
+		return string(mustJSON(t, out.Incidents))
+	}
+	hidden := see("monitor:read")
+	if strings.Contains(hidden, "secretd") || strings.Contains(hidden, "4444") {
+		t.Errorf("without node:read: %s", hidden)
+	}
+	if !strings.Contains(hidden, "Lattice node offline: name-node-a") {
+		t.Errorf("a known kind that names only its node lost its text: %s", hidden)
+	}
+	if shown := see("monitor:read", "node:read"); !strings.Contains(shown, "secretd listens on tcp 4444") {
+		t.Errorf("with node:read: %s", shown)
+	}
+}

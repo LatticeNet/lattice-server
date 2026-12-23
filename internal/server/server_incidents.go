@@ -98,7 +98,8 @@ func (s *Server) incidentVisibleTo(p principal, inc store.Incident) bool {
 // it comes from: units and certificates need node:read (GET /api/services and
 // /api/cleanup), the SSH gate the scopes of /api/sshguard/status, and the inbound
 // firewall netguard:read. What is left says that something is wrong on the node,
-// and how badly.
+// and how badly. An incident of a kind that only a newer server knows, which is
+// there after a rollback, is taken for one about a unit.
 func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store.Incident {
 	scopes := []string{"node:read"}
 	switch inc.Kind {
@@ -109,7 +110,11 @@ func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store
 			scopes = []string{"netguard:read"}
 		}
 	default:
-		return inc
+		// The kinds above name something on a node, the other known ones do not. A
+		// kind that is not known was written by a newer server.
+		if _, known := incidentKinds[inc.Kind]; known {
+			return inc
+		}
 	}
 	if !slices.ContainsFunc(scopes, func(scope string) bool { return !rbac.Allows(p.Principal, scope, inc.NodeID) }) {
 		return inc
@@ -121,10 +126,14 @@ func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store
 	}
 	inc.Key = incidentKey(inc.Kind, inc.NodeID, "", "")
 	inc.Subject = nodeName
-	inc.Title = notifyCatalogueLookup(inc.Kind, false).Description + ": " + nodeName
+	open, over := "Incident", "Incident resolved"
+	if kind, known := incidentKinds[inc.Kind]; known {
+		open, over = notifyCatalogueLookup(inc.Kind, false).Description, notifyCatalogueLookup(kind.recovery, false).Description
+	}
+	inc.Title = open + ": " + nodeName
 	inc.Detail, inc.Line = "", ""
 	if inc.RecoveryTitle != "" {
-		inc.RecoveryTitle = notifyCatalogueLookup(incidentKinds[inc.Kind].recovery, false).Description + ": " + nodeName
+		inc.RecoveryTitle = over + ": " + nodeName
 	}
 	inc.RecoveryDetail, inc.RecoveryLine = "", ""
 	return inc

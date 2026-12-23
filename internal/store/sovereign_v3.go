@@ -482,6 +482,7 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		}
 		_ = s.runtimeBoltHot.RekeyNodeHotRecords(oldID, newID, moved)
 	}
+	_ = s.rekeyIncidentsLocked(oldID, newID)
 	if ts, ok := s.metricsPersistedAt[oldID]; ok {
 		delete(s.metricsPersistedAt, oldID)
 		s.metricsPersistedAt[newID] = ts

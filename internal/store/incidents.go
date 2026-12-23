@@ -456,6 +456,50 @@ func (s *Store) PutIncidents(rows ...Incident) error {
 	return err
 }
 
+// rekeyIncidentsLocked moves the incidents of a node to its new id, the resolved
+// ones too: a problem that is back within the flap window is found by its key.
+// What the phone was told, who acknowledged it and what is owed stay as they
+// are, so the new id is no news. As in PutIncidents, memory has the change also
+// when the disk write fails.
+func (s *Store) rekeyIncidentsLocked(oldID, newID string) error {
+	b := s.incidentBookLocked()
+	var w incidentWrite
+	for _, inc := range b.incidents {
+		if inc.NodeID == oldID {
+			w.putIncidents = append(w.putIncidents, rekeyedIncident(cloneIncident(inc), oldID, newID))
+		}
+	}
+	err := s.commitIncidentsLocked(w)
+	b.applyLocked(w)
+	return err
+}
+
+func rekeyedIncident(inc Incident, oldID, newID string) Incident {
+	// A key is "<kind>/<node>" or "<kind>/<monitor>/<node>", with "/<subject>"
+	// after it where there is one, and an entity id "<kind>:<node>/<rest>".
+	head := inc.Kind + "/"
+	if inc.MonitorID != "" {
+		head += inc.MonitorID + "/"
+	}
+	if rest, ok := strings.CutPrefix(inc.Key, head+oldID); ok && (rest == "" || rest[0] == '/') {
+		inc.Key = head + newID + rest
+	}
+	entity := func(id string) string {
+		kind, rest, _ := strings.Cut(id, ":")
+		if local, ok := strings.CutPrefix(rest, oldID+"/"); ok {
+			return kind + ":" + newID + "/" + local
+		}
+		return id
+	}
+	inc.NodeID, inc.SubjectID = newID, entity(inc.SubjectID)
+	if inc.Affects != nil {
+		for i := range inc.Affects.Items {
+			inc.Affects.Items[i].ID = entity(inc.Affects.Items[i].ID)
+		}
+	}
+	return inc
+}
+
 // IncidentsWhere returns the incidents match selects, oldest opened first.
 func (s *Store) IncidentsWhere(match func(Incident) bool) []Incident {
 	s.mu.Lock()

@@ -620,6 +620,10 @@ func (s *Server) handleNodesRekey(w http.ResponseWriter, r *http.Request, p prin
 
 	remapped := map[string]string{}
 	var err error
+	// An evaluation that read the incidents before the rekey would write them
+	// back under the old id.
+	s.attention.mu.Lock()
+	s.incidentMu.Lock()
 	if strings.TrimSpace(req.OldID) != "" {
 		newID := strings.TrimSpace(req.NewID)
 		if newID == "" {
@@ -637,6 +641,8 @@ func (s *Server) handleNodesRekey(w http.ResponseWriter, r *http.Request, p prin
 			remapped[res.OldID] = res.NewID
 		}
 	}
+	s.incidentMu.Unlock()
+	s.attention.mu.Unlock()
 
 	if len(remapped) > 0 {
 		if s.graphStore != nil {

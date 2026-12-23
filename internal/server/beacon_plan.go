@@ -539,7 +539,7 @@ func (s *Server) beaconApprove(ctx context.Context, p principal, approval model.
 		return approval, &approvalDecisionError{status: http.StatusBadRequest, err: apiError(model.APIErrorBadRequest,
 			"a node.beacon plan with NetGuard rules must queue its apply task: approve with queue_apply")}
 	}
-	if companion && s.taskExecutionDisabled {
+	if s.workCutOff(approval.NodeID) {
 		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(apiErrorTaskExecutionDisabled, errTaskExecutionDisabled.Error()), taskExecutionDisabled: true}
 	}
 	if companion && !s.agentHasCapability(approval.NodeID, netGuardManagedSHACapability) {

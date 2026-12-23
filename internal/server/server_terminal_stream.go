@@ -92,10 +92,15 @@ func terminalForwardedHost(r *http.Request) string {
 type terminalHub struct {
 	mu      sync.Mutex
 	pending map[string]*pendingBridge
+	// live holds the two legs of each running bridge, so a session can be
+	// ended from outside it.
+	live map[string]liveBridge
 }
 
+type liveBridge struct{ browser, agent *websocketx.Conn }
+
 func newTerminalHub() *terminalHub {
-	return &terminalHub{pending: map[string]*pendingBridge{}}
+	return &terminalHub{pending: map[string]*pendingBridge{}, live: map[string]liveBridge{}}
 }
 
 // pendingBridge tracks a browser attach awaiting its agent dial-in. agentCh is
@@ -123,7 +128,10 @@ func (p *pendingBridge) close() {
 // node as unreachable, and returns false. The bridged return value lets the
 // caller distinguish "the user's viewer left a live session" (start the detach
 // window) from "no agent ever connected" (leave lifecycle to the TTL reaper).
-func (h *terminalHub) attachBrowser(sessionID string, c *websocketx.Conn, onBridge func()) bool {
+//
+// onBridge reports whether the session is still open; a bridge of a session
+// that ended while the agent dialled is torn down at once.
+func (h *terminalHub) attachBrowser(sessionID string, c *websocketx.Conn, onBridge func() bool) bool {
 	bridge := &pendingBridge{
 		sessionID: sessionID,
 		browser:   c,
@@ -151,8 +159,23 @@ func (h *terminalHub) attachBrowser(sessionID string, c *websocketx.Conn, onBrid
 	defer timer.Stop()
 	select {
 	case agent := <-bridge.agentCh:
-		if onBridge != nil {
-			onBridge()
+		// Registered before the check: closeSessions runs after the session
+		// is marked closed, so one of the two always sees the other.
+		legs := liveBridge{browser: c, agent: agent}
+		h.mu.Lock()
+		h.live[sessionID] = legs
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			if h.live[sessionID] == legs {
+				delete(h.live, sessionID)
+			}
+			h.mu.Unlock()
+		}()
+		if onBridge != nil && !onBridge() {
+			_ = c.Close()
+			_ = agent.Close()
+			return true
 		}
 		h.bridge(c, agent)
 		return true
@@ -173,6 +196,37 @@ func (h *terminalHub) attachBrowser(sessionID string, c *websocketx.Conn, onBrid
 		_ = c.Close()
 		return false
 	}
+}
+
+// closeSessions ends the bridges of sessions that were marked closed. The
+// browser gets a normal close, so it does not reconnect; the agent dials again,
+// is told that the session is gone, and ends the shell.
+func (h *terminalHub) closeSessions(sessionIDs []string, reason string) {
+	h.mu.Lock()
+	var legs []liveBridge
+	for _, sessionID := range sessionIDs {
+		if pending, ok := h.pending[sessionID]; ok {
+			pending.close()
+		}
+		if live, ok := h.live[sessionID]; ok {
+			legs = append(legs, live)
+		}
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, live := range legs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Before the agent's leg goes, because the bridge then drops the
+			// browser without a word. A stalled browser holds this up briefly.
+			_ = live.browser.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason), time.Now().Add(250*time.Millisecond))
+			_ = live.agent.Close()
+			_ = live.browser.Close()
+		}()
+	}
+	wg.Wait()
 }
 
 // bridgeAgent delivers the agent connection to the browser attach waiting on
@@ -278,7 +332,7 @@ func (s *Server) handleAgentTerminalStream(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, errors.New("terminal session not found"))
 		return
 	}
-	if terminalClosedStatus(sess.Status) {
+	if terminalClosedStatus(sess.Status) || s.workCutOff(nodeID) {
 		writeError(w, http.StatusNotFound, errors.New("terminal session is closed"))
 		return
 	}

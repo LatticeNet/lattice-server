@@ -38,6 +38,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/cftunnel"
+	"github.com/LatticeNet/lattice-server/internal/cutoff"
 	"github.com/LatticeNet/lattice-server/internal/ddns"
 	"github.com/LatticeNet/lattice-server/internal/geoip"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -157,10 +158,11 @@ type Options struct {
 	// AuditHeadShipping periodically POSTs the verified, locally anchored audit
 	// WAL head to an operator-controlled HTTPS endpoint. Empty URL disables it.
 	AuditHeadShipping AuditHeadShippingOptions
-	// TaskExecutionDisabled is a server-side fleet kill switch. When true, new
-	// tasks are not queued and agents receive no task leases. Already leased
-	// task results are still accepted so in-flight work can report terminal state.
+	// TaskExecutionDisabled starts the server with the fleet cut-off on
+	// (server_cutoff.go), until it is lifted or the next start without it.
 	TaskExecutionDisabled bool
+	// CutoffFile holds the fleet cut-off on while it exists. Empty for none.
+	CutoffFile string
 	// ApprovalAutoRules is the operator's JSON-encoded auto-approve policy list
 	// (LATTICE_APPROVAL_AUTO_RULES). Empty keeps approvals fully manual — the
 	// default. Malformed input is logged and ignored, never fatal.
@@ -553,10 +555,9 @@ type Server struct {
 	// auditHeadShipper owns optional automated off-box custody for the verified
 	// audit WAL head. Nil means disabled.
 	auditHeadShipper *auditHeadShipper
-	// taskExecutionDisabled is the server-side fleet kill switch. It is process
-	// config, not persisted policy; restart with the flag/env cleared to re-enable
-	// queueing and leasing.
-	taskExecutionDisabled bool
+	// cutoff says for which nodes no work is queued or handed out; see
+	// server_cutoff.go.
+	cutoff *cutoff.Guard
 	// approvalAutoRules is the parsed auto-approve policy list. Nil (the
 	// default) keeps every approval manual.
 	approvalAutoRules []approvalAutoRule
@@ -696,7 +697,7 @@ var allowedTaskInterpreters = map[string]bool{
 	"node":    true,
 }
 
-var errTaskExecutionDisabled = errors.New("task execution is disabled by server fleet kill switch")
+var errTaskExecutionDisabled = errors.New("task execution is disabled: a cut-off is on for the fleet or a target node")
 
 type principal struct {
 	rbac.Principal
@@ -743,7 +744,6 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	build := normalizeBuildInfo(opts.Build)
-	build.TaskExecutionDisabled = opts.TaskExecutionDisabled
 	approvalAutoRules, err := parseApprovalAutoRules(opts.ApprovalAutoRules)
 	if err != nil {
 		// Auto-approve is an operator opt-in; malformed policy must never block
@@ -805,34 +805,34 @@ func New(opts Options) (*Server, error) {
 		ddnsProvider: func(p model.DDNSProfile) (ddns.Provider, error) {
 			return ddns.NewProvider(p, nil)
 		},
-		ddnsLookupHost:        net.DefaultResolver.LookupHost,
-		ddnsLookupTimeout:     ddnsSaveLookupTimeout,
-		oidc:                  oidc.NewManager(),
-		publicURL:             strings.TrimRight(opts.PublicURL, "/"),
-		metricsToken:          strings.TrimSpace(opts.MetricsToken),
-		coreDNSBinary:         coreDNSBinary,
-		geoResolver:           opts.GeoResolver,
-		agentReleaseRepo:      agentReleaseRepo,
-		probe:                 newProbeClient(opts.ProbeSocket),
-		auditHeadShipper:      auditHeadShipper,
-		taskExecutionDisabled: opts.TaskExecutionDisabled,
-		approvalAutoRules:     approvalAutoRules,
-		terminalBroker:        newTerminalBroker(),
-		terminalHub:           newTerminalHub(),
-		agentControlHub:       newAgentControlHub(),
-		build:                 build,
-		pluginTrust:           opts.PluginTrust,
-		reminderInterval:      opts.RenewalReminderInterval,
-		subscriptionCache:     newSubscriptionByteCache(subscriptionBodyCacheBytes, subscriptionCacheTTL),
-		identityLinkCache:     newSubscriptionByteCache(identityLinkBodyCacheBytes, identityLinkCacheTTL),
-		shareFetchStats:       newShareFetchStats(),
-		shareFlushStop:        make(chan struct{}),
-		latencySyncStop:       make(chan struct{}),
-		subscriptionDecoy:     opts.SubscriptionDecoy,
-		now:                   func() time.Time { return time.Now().UTC() },
-		tlsMonitorTargets:     defaultTLSMonitorTargets,
-		userLoginFail:         make(map[string]*loginFailBucket),
-		proxyDrift:            make(map[string]proxyDriftState),
+		ddnsLookupHost:    net.DefaultResolver.LookupHost,
+		ddnsLookupTimeout: ddnsSaveLookupTimeout,
+		oidc:              oidc.NewManager(),
+		publicURL:         strings.TrimRight(opts.PublicURL, "/"),
+		metricsToken:      strings.TrimSpace(opts.MetricsToken),
+		coreDNSBinary:     coreDNSBinary,
+		geoResolver:       opts.GeoResolver,
+		agentReleaseRepo:  agentReleaseRepo,
+		probe:             newProbeClient(opts.ProbeSocket),
+		auditHeadShipper:  auditHeadShipper,
+		cutoff:            cutoff.New(opts.Store, opts.CutoffFile),
+		approvalAutoRules: approvalAutoRules,
+		terminalBroker:    newTerminalBroker(),
+		terminalHub:       newTerminalHub(),
+		agentControlHub:   newAgentControlHub(),
+		build:             build,
+		pluginTrust:       opts.PluginTrust,
+		reminderInterval:  opts.RenewalReminderInterval,
+		subscriptionCache: newSubscriptionByteCache(subscriptionBodyCacheBytes, subscriptionCacheTTL),
+		identityLinkCache: newSubscriptionByteCache(identityLinkBodyCacheBytes, identityLinkCacheTTL),
+		shareFetchStats:   newShareFetchStats(),
+		shareFlushStop:    make(chan struct{}),
+		latencySyncStop:   make(chan struct{}),
+		subscriptionDecoy: opts.SubscriptionDecoy,
+		now:               func() time.Time { return time.Now().UTC() },
+		tlsMonitorTargets: defaultTLSMonitorTargets,
+		userLoginFail:     make(map[string]*loginFailBucket),
+		proxyDrift:        make(map[string]proxyDriftState),
 	}
 	if opts.Now != nil {
 		s.now = opts.Now
@@ -841,9 +841,6 @@ func New(opts Options) (*Server, error) {
 		s.reminderInterval = time.Hour
 	}
 	s.shareRenderBudget = newShareRenderBudget(func() time.Time { return s.now() })
-	if s.taskExecutionDisabled {
-		s.logger.Printf("WARNING: task execution fleet kill switch is enabled; new tasks will not queue and agents will receive no task leases")
-	}
 	if len(s.approvalAutoRules) > 0 {
 		s.logger.Printf("approval auto-approve: %d rule(s) active", len(s.approvalAutoRules))
 	}
@@ -973,6 +970,7 @@ func New(opts Options) (*Server, error) {
 		newAuditWALVerifier(opts.Store, opts.Logger, auditWALVerifyInterval).start()
 	}
 	s.startTerminalReaper()
+	s.startCutoff(opts.TaskExecutionDisabled)
 	return s, nil
 }
 
@@ -1306,6 +1304,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/2fa/totp/activate", s.withAuth("", s.handle2FAActivate))
 	mux.HandleFunc("/api/2fa/totp/disable", s.withAuth("", s.handle2FADisable))
 	mux.HandleFunc("/api/security/step-up", s.withAuth("", s.handleSecurityStepUp))
+	mux.HandleFunc("/api/security/cutoff", s.withAuth("", s.handleCutoff))
 	mux.HandleFunc("/api/security/step-up/webauthn/begin", s.withAuth("", s.handleWebAuthnStepUpBegin))
 	mux.HandleFunc("/api/security/step-up/webauthn/finish", s.withAuth("", s.handleWebAuthnStepUpFinish))
 	mux.HandleFunc("/api/security/webauthn/register/begin", s.withAuth("", s.handleWebAuthnRegisterBegin))
@@ -1644,6 +1643,7 @@ func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	s.cutoff.Close()
 	s.sendOwedAlerts(s.now())
 	// The link audit flushers stop first, so none of them writes after the
 	// final flush below or after the store closes. Then the open hour's
@@ -1765,7 +1765,9 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	writeJSON(w, http.StatusOK, s.build)
+	build := s.build
+	_, build.TaskExecutionDisabled = s.cutoff.Fleet()
+	writeJSON(w, http.StatusOK, build)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -1952,6 +1954,9 @@ func (s *Server) withAuth(scope string, next func(http.ResponseWriter, *http.Req
 		p, err := s.principalFromRequest(r)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, err)
+			return
+		}
+		if s.refuseTokenUnderCutoff(w, r, p) {
 			return
 		}
 		if s.mfaRequiredForPrincipal(p) && !mfaSetupAllowedPath(r.URL.Path) {
@@ -4278,7 +4283,7 @@ func (s *Server) queueTask(task model.Task) error {
 // behaved before this existed, so an un-migrated caller keeps working rather
 // than silently losing its gate.
 func (s *Server) queueTaskFor(capability string, task model.Task) error {
-	if s.taskExecutionDisabled {
+	if s.workCutOff("") || slices.ContainsFunc(task.Targets, s.workCutOff) {
 		return errTaskExecutionDisabled
 	}
 	if capability == "" {
@@ -8967,7 +8972,7 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 	if isBeaconApproval(approval) {
 		return s.beaconApprove(ctx, p, approval, queueApply)
 	}
-	if queueApply && s.taskExecutionDisabled {
+	if queueApply && s.workCutOff(approval.NodeID) {
 		s.recordPrincipalAudit(p, model.AuditEvent{
 			ID:       id.New("audit"),
 			NodeID:   approval.NodeID,
@@ -9676,7 +9681,7 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID = n.ID
-	if s.taskExecutionDisabled {
+	if s.workCutOff(nodeID) {
 		w.Header().Set("X-Lattice-Task-Execution-Disabled", "1")
 		writeJSON(w, http.StatusOK, []agentTaskView{})
 		return

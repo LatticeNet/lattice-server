@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LatticeNet/lattice-server/internal/cutoff"
 	"github.com/LatticeNet/lattice-server/internal/geoip"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/logstore"
@@ -113,7 +114,7 @@ func main() {
 	flag.StringVar(&auditHeadWebhookURL, "audit-head-webhook-url", env("LATTICE_AUDIT_HEAD_WEBHOOK_URL", ""), "HTTPS webhook URL for off-box audit WAL head shipping (empty disables)")
 	flag.StringVar(&auditHeadWebhookToken, "audit-head-webhook-token", env("LATTICE_AUDIT_HEAD_WEBHOOK_TOKEN", ""), "bearer token for -audit-head-webhook-url")
 	flag.DurationVar(&auditHeadInterval, "audit-head-interval", envDuration("LATTICE_AUDIT_HEAD_INTERVAL", 15*time.Minute), "audit head webhook shipping interval")
-	flag.BoolVar(&taskExecDisabled, "task-exec-disabled", env("LATTICE_TASK_EXEC_DISABLED", "") == "1", "server-side fleet kill switch: block new task queueing and agent task leases")
+	flag.BoolVar(&taskExecDisabled, "task-exec-disabled", env("LATTICE_TASK_EXEC_DISABLED", "") == "1", "start with the fleet cut-off on: no task, terminal or pushed config reaches a node until it is lifted")
 	flag.StringVar(&approvalAutoRules, "approval-auto-rules", env("LATTICE_APPROVAL_AUTO_RULES", ""), "JSON array of approval auto-approve rules (empty keeps approvals fully manual)")
 	flag.BoolVar(&printVersion, "version", false, "print lattice-server version and exit")
 	flag.StringVar(&printPluginContract, "print-plugin-contract", "", "print registered core-backed RPC contracts as JSON (\"all\" or a plugin ID) and exit")
@@ -186,9 +187,10 @@ func main() {
 			strings.Join(names, ", "))
 	}
 
-	dataDir := ""
+	dataDir, cutoffFile := "", ""
 	if dataPath != "" {
 		dataDir = filepath.Dir(dataPath)
+		cutoffFile = filepath.Join(dataDir, cutoff.FileName)
 	}
 	keyRes, err := secret.Resolve(dataDir, masterKeyFile)
 	if err != nil {
@@ -351,6 +353,7 @@ func main() {
 			Interval:    auditHeadInterval,
 		},
 		TaskExecutionDisabled: taskExecDisabled,
+		CutoffFile:            cutoffFile,
 		ApprovalAutoRules:     approvalAutoRules,
 		Logger:                log.Default(),
 	})

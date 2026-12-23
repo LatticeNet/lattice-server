@@ -19,6 +19,7 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
+	"github.com/LatticeNet/lattice-server/internal/cutoff"
 	"github.com/LatticeNet/lattice-server/internal/groups"
 	"github.com/LatticeNet/lattice-server/internal/secret"
 	"github.com/LatticeNet/lattice-server/internal/selfdns"
@@ -155,6 +156,9 @@ type State struct {
 	// TokenAccess is where API tokens may be used and were last used
 	// (token_access.go), keyed by token id.
 	TokenAccess map[string]TokenAccess `json:"token_access,omitempty"`
+	// Cutoff holds the switches that stop work for the fleet or for a node
+	// (cutoff.go).
+	Cutoff cutoff.Record `json:"cutoff,omitzero"`
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.
@@ -1759,6 +1763,29 @@ func (s *Store) RevokeTokensByActor(actorID string) (int, error) {
 		return n, s.Save()
 	}
 	return 0, nil
+}
+
+// DeleteSessionsExcept drops every live cookie session but keepID and returns
+// how many it dropped.
+func (s *Store) DeleteSessionsExcept(keepID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	var errs []error
+	for id := range s.state.Sessions {
+		if id == keepID {
+			continue
+		}
+		delete(s.state.Sessions, id)
+		n++
+		if s.runtimeBoltHot != nil {
+			errs = append(errs, s.runtimeBoltHot.DeleteSession(id))
+		}
+	}
+	if n > 0 && s.runtimeBoltHot == nil {
+		errs = append(errs, s.Save())
+	}
+	return n, errors.Join(errs...)
 }
 
 // DeleteSessionsByActor drops all live cookie sessions for actorID. Used on user

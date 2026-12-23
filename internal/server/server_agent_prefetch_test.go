@@ -238,7 +238,7 @@ func TestAgentPrefetchConfigWithholdsWhatTheTaskWouldNotUse(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, false, true},
-		{"task execution is disabled", func(t *testing.T, f *prefetchFixture) { f.srv.taskExecutionDisabled = true }, false, true},
+		{"task execution is disabled", func(t *testing.T, f *prefetchFixture) { f.srv.cutoff.EngageAtStart(f.srv.now()) }, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

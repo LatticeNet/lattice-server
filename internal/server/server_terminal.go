@@ -385,16 +385,18 @@ func (b *terminalBroker) markClosed(sessionID, status, errMsg string, now time.T
 // formed. It cancels any pending detach grace and refreshes LastSeen. Called
 // (under no other lock) by the attach handler the instant the agent leg arrives,
 // so a reattach within the grace window seamlessly resumes the kept-alive PTY.
-func (b *terminalBroker) clearDetached(sessionID string, now time.Time) {
+// It reports whether the session is open; one that ended is left as it is.
+func (b *terminalBroker) clearDetached(sessionID string, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	state, ok := b.sessions[sessionID]
-	if !ok {
-		return
+	if !ok || !terminalActiveStatus(state.session.Status) {
+		return false
 	}
 	state.bridged = true
 	state.detachedAt = time.Time{}
 	state.session.LastSeen = now.UTC()
+	return true
 }
 
 // markDetached records that a live bridge ended with the session still open (the
@@ -535,6 +537,28 @@ func (b *terminalBroker) closeForNode(nodeID string, now time.Time) int {
 	return len(ids)
 }
 
+// closeActive ends every active session of nodeID, or of every node when it is
+// empty, and returns their ids. A polling agent learns of it from the close
+// input, a streaming one when it dials again.
+func (b *terminalBroker) closeActive(nodeID, reason string, now time.Time) []string {
+	now = now.UTC()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for sessionID, state := range b.sessions {
+		if (nodeID != "" && state.session.NodeID != nodeID) || !terminalActiveStatus(state.session.Status) {
+			continue
+		}
+		state.inputs = append(state.inputs, model.TerminalInput{Seq: state.nextInputSeq, Kind: "close", CreatedAt: now})
+		state.nextInputSeq++
+		state.session.Status, state.session.Error = model.TerminalClosed, reason
+		state.session.ClosedAt, state.session.LastSeen = now, now
+		state.bridged, state.detachedAt = false, time.Time{}
+		ids = append(ids, sessionID)
+	}
+	return ids
+}
+
 func terminalClosedStatus(status string) bool {
 	return status == model.TerminalClosed || status == model.TerminalFailed
 }
@@ -635,6 +659,11 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open"}) {
+			return
+		}
+		if s.workCutOff(req.NodeID) {
+			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open", Decision: "deny", Reason: "a cut-off is on"})
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, "a cut-off is on for the fleet or this node: no terminal opens until it is lifted"))
 			return
 		}
 		session, err := s.terminalBroker.create(req.NodeID, p.ActorID, p.TokenID, req.Shell, req.Cols, req.Rows, s.now())
@@ -801,8 +830,8 @@ func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Reques
 		// its lifecycle is left to the pending/idle reaper.
 		browserConn := websocketx.NewConn(conn)
 		browserConn.SetReadLimit(terminalMaxInputBytes)
-		bridged := s.terminalHub.attachBrowser(session.ID, browserConn, func() {
-			s.terminalBroker.clearDetached(session.ID, s.now())
+		bridged := s.terminalHub.attachBrowser(session.ID, browserConn, func() bool {
+			return s.terminalBroker.clearDetached(session.ID, s.now()) && !s.workCutOff(session.NodeID)
 		})
 		if bridged {
 			s.terminalBroker.markDetached(session.ID, s.now())
@@ -824,7 +853,10 @@ func (s *Server) handleAgentTerminalSessions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	nodeID = node.ID
-	sessions := s.terminalBroker.pendingForAgent(nodeID, s.now())
+	var sessions []model.TerminalSession
+	if !s.workCutOff(nodeID) {
+		sessions = s.terminalBroker.pendingForAgent(nodeID, s.now())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 

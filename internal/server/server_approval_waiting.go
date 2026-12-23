@@ -276,9 +276,9 @@ func (s *Server) approvalWait(a model.Approval, ctx *approvalWaitContext) *appro
 	case s.approvalCapabilityRefused(a):
 		out.Code = ApprovalWaitCapabilityExcluded
 		out.Reason = fmt.Sprintf("%s is excluded from the %s capability, so an apply cannot be queued for it: %s", nodeLabel, a.Plugin, s.approvalCapabilityReason(a))
-	case s.taskExecutionDisabled:
+	case s.workCutOff(a.NodeID):
 		out.Code = ApprovalWaitTaskExecutionDisabled
-		out.Reason = "Task execution is switched off on this control plane, so no approved change is handed to any node until it is switched back on."
+		out.Reason = "A cut-off is on for the fleet or this node, so no approved change is handed out until it is lifted."
 	case !hasTask:
 		out.Code = ApprovalWaitNotQueued
 		out.Reason = fmt.Sprintf("Approved without queueing an apply, and nothing has queued one since. %s will not receive this change on its own.", nodeLabel)

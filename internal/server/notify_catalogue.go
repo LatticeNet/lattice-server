@@ -188,6 +188,8 @@ var notifyCatalogueTypes = []notifyCatalogueEntry{
 	notifyEntry(eventSSHLogin, notifyCategorySSH, notifySeverityNotice, false, "key-round", "SSH login"),
 	notifyEntry(EventSSHCompromiseSuspected, notifyCategorySSH, notifySeverityCritical, false, "shield-alert", "SSH login after repeated failures"),
 	notifyEntry(eventAuth2FALimit, notifyCategoryAuth, notifySeverityWarning, false, "lock-keyhole", "Two-factor attempt limit reached"),
+	notifyEntry(eventCutoffOn, notifyCategoryAuth, notifySeverityWarning, false, "power-off", "Cut-off turned on"),
+	notifyEntry(eventCutoffOff, notifyCategoryAuth, notifySeverityWarning, false, "lock-keyhole", "Cut-off lifted"),
 	notifyEntry(eventProxyQuota, notifyCategoryQuota, notifySeverityNotice, false, "gauge", "Proxy user quota"),
 	notifyEntry(eventProxyExpiry, notifyCategoryQuota, notifySeverityNotice, false, "calendar-clock", "Proxy user expiry"),
 	notifyEntry(eventInventoryRenewal, notifyCategoryInventory, notifySeverityNotice, false, "receipt", "Server renewal due"),

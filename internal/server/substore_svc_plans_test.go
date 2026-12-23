@@ -694,7 +694,7 @@ func TestPlanApplyAssignsIdentitiesAfterApplyRevisionUnderLock(t *testing.T) {
 // and queues none, so the switch does not hold it.
 func TestSubStorePlanApprovalIsNotHeldByTaskKillSwitch(t *testing.T) {
 	h := newSubStorePlanHarness(t)
-	h.srv.taskExecutionDisabled = true
+	h.srv.cutoff.EngageAtStart(h.srv.now())
 	reply := h.propose(t)
 	if res := h.approve(subStorePlanApprover, reply.ApprovalID, reply.PlanSHA256, true); res.Code != http.StatusOK || h.appliedCount() != 1 {
 		t.Fatalf("approve with the kill switch on: %d %s, %d applies", res.Code, res.Body.String(), h.appliedCount())

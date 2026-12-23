@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,10 +177,10 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 	if err := st.UpsertDeclaredFact(ctx, "listener:node-hk/udp/37443", "socket.skmem", json.RawMessage(`{"rb":16777216,"tb":16777216}`), "plan:p1"); err != nil {
 		t.Fatalf("UpsertDeclaredFact: %v", err)
 	}
-	// Missing observed triggers drift(missing_observed).
+	// Nothing observed says nothing.
 	drifts, err := st.QueryDrift(ctx, "")
-	if err != nil || len(drifts) != 1 || drifts[0].Reason != "missing_observed" {
-		t.Fatalf("expected missing_observed drift, got %+v err=%v", drifts, err)
+	if err != nil || len(drifts) != 0 {
+		t.Fatalf("nothing was observed, got %+v err=%v", drifts, err)
 	}
 
 	// Observed differs (212992 instead of 16777216) -> drift(mismatch).
@@ -220,11 +221,19 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 		t.Fatalf("expected zero drift when matched, got %+v err=%v", drifts, err)
 	}
 
-	// Observed expires -> drift(expired).
+	// A value that differed is no drift any more once it has expired.
+	if _, err := st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID: "node-hk", Collector: "sockmem", Schema: model.GraphSchemaV1, Hash: "h-small-again", TTLSec: 60,
+		Facts: []model.GraphFact{{Entity: "listener:node-hk/udp/37443", Key: "socket.skmem", Value: json.RawMessage(`{"rb":1,"tb":1}`)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if drifts, err = st.QueryDrift(ctx, ""); err != nil || len(drifts) != 1 {
+		t.Fatalf("a fresh difference: %+v err=%v", drifts, err)
+	}
 	now = now.Add(90 * time.Second)
-	drifts, err = st.QueryDrift(ctx, "listener:node-hk/udp/37443")
-	if err != nil || len(drifts) != 1 || drifts[0].Reason != "expired" {
-		t.Fatalf("expected expired drift, got %+v err=%v", drifts, err)
+	if drifts, err = st.QueryDrift(ctx, ""); err != nil || len(drifts) != 0 {
+		t.Fatalf("an expired difference: %+v err=%v", drifts, err)
 	}
 
 	// Older month + separate basis must not be summed together with 2026-12 declared.
@@ -288,8 +297,8 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 	if err != nil || len(noCostSum.CostTotals) != 0 || noCostSum.CostPeriod != "" {
 		t.Fatalf("Summary with includeCosts=false leaked costs: %+v err=%v", noCostSum, err)
 	}
-	if sum.DriftCount != 1 {
-		t.Fatalf("Summary drift count expected 1, got %d", sum.DriftCount)
+	if sum.DriftCount != 0 {
+		t.Fatalf("Summary counts %d differences, and the only observed value has expired", sum.DriftCount)
 	}
 }
 
@@ -343,5 +352,24 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 	}
 	if err := json.Unmarshal(recEnt.Body.Bytes(), &entResp); err != nil || len(entResp.Entities) != 1 {
 		t.Fatalf("unexpected entities response: %s (%v)", recEnt.Body.String(), err)
+	}
+}
+
+func TestAProjectionRefusesAFactKeyNobodyRegistered(t *testing.T) {
+	st := openTestGraph(t, nil)
+	ctx := context.Background()
+	node := []model.GraphEntity{{ID: "node:a", Kind: "node", Name: "a"}}
+	role := model.GraphFact{Entity: "node:a", Key: "node.role", Value: json.RawMessage(`"vps"`)}
+	if err := st.UpsertProjectedEntities(ctx, "projection:test", node, []model.GraphFact{role}); err != nil {
+		t.Fatal(err)
+	}
+	err := st.UpsertProjectedEntities(ctx, "projection:test", nil, []model.GraphFact{role, {Entity: "node:a", Key: "node.mood", Value: json.RawMessage(`"good"`)}})
+	if err == nil || !strings.Contains(err.Error(), "node.mood") {
+		t.Fatalf("err = %v, want one that names the key", err)
+	}
+	entities, err := st.QueryEntities(ctx, "node", "", "", 10)
+	facts, factErr := st.QueryFacts(ctx, "", "", 10)
+	if err != nil || factErr != nil || len(entities) != 1 || len(facts) != 1 {
+		t.Fatalf("the refused projection changed the rows: %+v %+v", entities, facts)
 	}
 }

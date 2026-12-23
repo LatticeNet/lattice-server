@@ -180,12 +180,12 @@ type FactRecord struct {
 	ExpiresAt  *time.Time      `json:"expires_at,omitempty"`
 }
 
-// DriftRecord flags an entity/key pair where declared intent disagrees with
-// observed reality, or where an observed fact has expired into unknown state.
+// DriftRecord is an entity/key pair whose fresh observed value differs from the
+// declared one.
 type DriftRecord struct {
 	Entity        string          `json:"entity"`
 	Key           string          `json:"key"`
-	Reason        string          `json:"reason"` // mismatch | expired | missing_observed
+	Reason        string          `json:"reason"` // mismatch
 	DeclaredValue json.RawMessage `json:"declared_value,omitempty"`
 	ObservedValue json.RawMessage `json:"observed_value,omitempty"`
 	ObservedAt    *time.Time      `json:"observed_at,omitempty"`
@@ -742,7 +742,9 @@ ON CONFLICT(entity, fact_key, origin, source) DO UPDATE SET
 
 // UpsertProjectedEntities replaces all entities and facts owned by a projection
 // source (such as "projection:state-nodes"). Because the graph is a rebuildable
-// read projection, re-running this is idempotent.
+// read projection, re-running this is idempotent. One fact that the graph would
+// refuse fails the whole projection and leaves the rows as they were: a fact
+// that is dropped in silence looks like one that nobody wrote.
 func (s *Store) UpsertProjectedEntities(ctx context.Context, source string, entities []model.GraphEntity, facts []model.GraphFact) error {
 	if strings.TrimSpace(source) == "" {
 		return errors.New("projection source is required")
@@ -781,8 +783,11 @@ ON CONFLICT(id, source) DO UPDATE SET
 		}
 	}
 	for _, f := range facts {
-		if !identRe.MatchString(f.Entity) || !AllowedFactKeys[f.Key] || !json.Valid(f.Value) {
-			continue
+		switch {
+		case !AllowedFactKeys[f.Key]:
+			return fmt.Errorf("graph projection %s: unregistered fact key %q on %s", source, f.Key, f.Entity)
+		case !identRe.MatchString(f.Entity), !json.Valid(f.Value):
+			return fmt.Errorf("graph projection %s: invalid entity or value of fact %q on %q", source, f.Key, f.Entity)
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at)
@@ -1028,24 +1033,22 @@ func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
 	return rec, nil
 }
 
-// QueryDrift computes drift by comparing declared facts against observed facts
-// on the same (entity, key). It surfaces:
-//   - "missing_observed": declared fact exists, no observed fact exists.
-//   - "expired": observed fact exists but passed its TTL (unknown).
-//   - "mismatch": fresh observed fact's normalized JSON differs from declared.
+// QueryDrift lists the declared facts whose fresh observed value differs. A fact
+// that is missing or has expired says nothing about the node, so it is not drift:
+// an offline node would otherwise differ in everything. How services compare with
+// what was signed is not here but in GET /api/services.
 func (s *Store) QueryDrift(ctx context.Context, entityFilter string) ([]DriftRecord, error) {
-	nowUnix := s.now().UTC().Unix()
 	const q = `
-SELECT d.entity, d.fact_key, d.value_json,
-       o.value_json, o.observed_at, o.expires_at
+SELECT d.entity, d.fact_key, d.value_json, o.value_json, o.observed_at, o.expires_at
 FROM fact_current d
-LEFT JOIN fact_current o
+JOIN fact_current o
   ON o.entity = d.entity AND o.fact_key = d.fact_key AND o.origin = ?
 WHERE d.origin = ?
   AND (? = '' OR d.entity = ?)
+  AND (o.expires_at = 0 OR o.expires_at >= ?)
 ORDER BY d.entity ASC, d.fact_key ASC`
 
-	rows, err := s.db.QueryContext(ctx, q, OriginObserved, OriginDeclared, entityFilter, entityFilter)
+	rows, err := s.db.QueryContext(ctx, q, OriginObserved, OriginDeclared, entityFilter, entityFilter, s.now().UTC().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -1054,53 +1057,23 @@ ORDER BY d.entity ASC, d.fact_key ASC`
 	var out []DriftRecord
 	for rows.Next() {
 		var (
-			entity  string
-			key     string
-			declVal string
-			obsVal  sql.NullString
-			obsUnix sql.NullInt64
-			expUnix sql.NullInt64
+			entity, key, declared, observed string
+			obsUnix, expUnix                int64
 		)
-		if err := rows.Scan(&entity, &key, &declVal, &obsVal, &obsUnix, &expUnix); err != nil {
+		if err := rows.Scan(&entity, &key, &declared, &observed, &obsUnix, &expUnix); err != nil {
 			return nil, err
 		}
-		if !obsVal.Valid {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "missing_observed",
-				DeclaredValue: json.RawMessage(declVal),
-			})
+		if normalizeJSON(declared) == normalizeJSON(observed) {
 			continue
 		}
-		obsTime := time.Unix(obsUnix.Int64, 0).UTC()
-		var expPtr *time.Time
-		if expUnix.Valid && expUnix.Int64 > 0 {
-			t := time.Unix(expUnix.Int64, 0).UTC()
-			expPtr = &t
+		observedAt := time.Unix(obsUnix, 0).UTC()
+		rec := DriftRecord{Entity: entity, Key: key, Reason: "mismatch", DeclaredValue: json.RawMessage(declared),
+			ObservedValue: json.RawMessage(observed), ObservedAt: &observedAt}
+		if expUnix > 0 {
+			expiresAt := time.Unix(expUnix, 0).UTC()
+			rec.ExpiresAt = &expiresAt
 		}
-		if expUnix.Valid && expUnix.Int64 > 0 && nowUnix > expUnix.Int64 {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "expired",
-				DeclaredValue: json.RawMessage(declVal),
-				ObservedAt:    &obsTime,
-				ExpiresAt:     expPtr,
-			})
-			continue
-		}
-		if normalizeJSON(declVal) != normalizeJSON(obsVal.String) {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "mismatch",
-				DeclaredValue: json.RawMessage(declVal),
-				ObservedValue: json.RawMessage(obsVal.String),
-				ObservedAt:    &obsTime,
-				ExpiresAt:     expPtr,
-			})
-		}
+		out = append(out, rec)
 	}
 	return out, rows.Err()
 }

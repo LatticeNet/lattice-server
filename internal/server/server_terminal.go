@@ -94,6 +94,7 @@ func (s *Server) startTerminalReaper() {
 		ticker := time.NewTicker(terminalReaperTick)
 		defer ticker.Stop()
 		for range ticker.C {
+			s.sendLoginSummaries(false)
 			for _, session := range s.terminalBroker.reap(s.now()) {
 				s.recordAudit(model.AuditEvent{
 					ID:       id.New("audit"),

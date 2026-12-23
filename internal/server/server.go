@@ -655,11 +655,13 @@ type Server struct {
 	pendingSingboxProbeMu      sync.Mutex
 	pendingSingboxProbeNodeIDs map[string]string // nodeID → probe task ID
 
-	// stepUpGrants are short-lived, interactive-session-bound 2FA grants used to
+	// stepUp holds the short-lived, interactive-session-bound 2FA grants used to
 	// reveal sensitive operational data or perform destructive proxy-line actions.
 	// They are intentionally in-memory: a server restart expires them.
-	stepUpMu     sync.Mutex
-	stepUpGrants map[string]stepUpGrant
+	stepUp stepUpBook
+	// loginNotices bounds the login messages of each node; see
+	// server_login_events.go.
+	loginNotices loginNotices
 
 	// webauthnRP is the passkey relying party derived once from publicURL. It is
 	// built lazily (webauthnOnce) so an invalid/absent external URL does not fail
@@ -969,6 +971,7 @@ func New(opts Options) (*Server, error) {
 		// grow a goroutine walking a WAL it never wrote.
 		newAuditWALVerifier(opts.Store, opts.Logger, auditWALVerifyInterval).start()
 	}
+	s.loginNotices.limit()
 	s.startTerminalReaper()
 	s.startCutoff(opts.TaskExecutionDisabled)
 	return s, nil
@@ -1644,6 +1647,7 @@ func (s *Server) Close(ctx context.Context) error {
 		return nil
 	}
 	s.cutoff.Close()
+	s.sendLoginSummaries(true)
 	s.sendOwedAlerts(s.now())
 	// The link audit flushers stop first, so none of them writes after the
 	// final flush below or after the store closes. Then the open hour's
@@ -6434,10 +6438,9 @@ func (s *Server) handleAgentEvent(w http.ResponseWriter, r *http.Request) {
 	case "ssh_pressure":
 		s.handleSSHPressure(req.NodeID, req.Pressure)
 	case "ssh_login":
-		s.recordRequestAudit(r, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "ssh.login", Decision: "observe", Metadata: map[string]string{"user": req.User, "address": req.Address, "method": req.Method}})
-		s.emitNotify("🔐 SSH login", fmt.Sprintf("node %s: %s logged in from %s (%s)", req.NodeID, req.User, req.Address, req.Method))
+		s.recordSSHLogin(r, req.NodeID, req.User, req.Address, req.Method)
 	default:
-		s.recordRequestAudit(r, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "agent.event", Decision: "observe", Metadata: map[string]string{"kind": req.Kind, "message": req.Message}})
+		s.recordAgentEvent(r, req.NodeID, req.Kind, req.Message)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -22,6 +23,12 @@ type stepUpGrant struct {
 	ActorID   string
 	SessionID string
 	IssuedAt  time.Time
+}
+
+// stepUpBook is the set of grants that are still good for something.
+type stepUpBook struct {
+	mu     sync.Mutex
+	grants map[string]stepUpGrant
 }
 
 func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p principal) {
@@ -166,26 +173,26 @@ func (s *Server) issueStepUpGrant(p principal) (string, time.Time, error) {
 		return "", time.Time{}, err
 	}
 	now := s.now().UTC()
-	s.stepUpMu.Lock()
-	if s.stepUpGrants == nil {
-		s.stepUpGrants = map[string]stepUpGrant{}
+	s.stepUp.mu.Lock()
+	if s.stepUp.grants == nil {
+		s.stepUp.grants = map[string]stepUpGrant{}
 	}
 	s.pruneStepUpGrantsLocked(now)
-	s.stepUpGrants[token] = stepUpGrant{
+	s.stepUp.grants[token] = stepUpGrant{
 		ID:        token,
 		ActorID:   p.ActorID,
 		SessionID: p.sessionID,
 		IssuedAt:  now,
 	}
-	s.stepUpMu.Unlock()
+	s.stepUp.mu.Unlock()
 	return token, now.Add(stepUpGrantTTL), nil
 }
 
 // pruneStepUpGrantsLocked drops grants too old for any use.
 func (s *Server) pruneStepUpGrantsLocked(now time.Time) {
-	for k, grant := range s.stepUpGrants {
+	for k, grant := range s.stepUp.grants {
 		if now.Sub(grant.IssuedAt) >= orderStepUpTTL {
-			delete(s.stepUpGrants, k)
+			delete(s.stepUp.grants, k)
 		}
 	}
 }
@@ -221,9 +228,9 @@ func (s *Server) stepUpGrantCovers(p principal, grantID string, ttl time.Duratio
 		return false
 	}
 	now := s.now().UTC()
-	s.stepUpMu.Lock()
-	defer s.stepUpMu.Unlock()
+	s.stepUp.mu.Lock()
+	defer s.stepUp.mu.Unlock()
 	s.pruneStepUpGrantsLocked(now)
-	grant, ok := s.stepUpGrants[grantID]
+	grant, ok := s.stepUp.grants[grantID]
 	return ok && grant.ActorID == p.ActorID && grant.SessionID == p.sessionID && now.Sub(grant.IssuedAt) < ttl
 }

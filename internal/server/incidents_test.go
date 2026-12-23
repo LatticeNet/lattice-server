@@ -63,14 +63,14 @@ func (h *incidentHarness) openService(nodeID string) {
 }
 
 func (h *incidentHarness) resolveService(nodeID string) {
-	h.f.srv.resolveIncident(incidentKey(EventServiceDown, nodeID, ""), h.now(), incidentMessage{
+	h.f.srv.resolveIncident(incidentKey(EventServiceDown, nodeID, "", ""), h.now(), incidentMessage{
 		title: "sing-box recovered on name-" + nodeID, detail: "name-" + nodeID + ": up", line: "name-" + nodeID + ": up",
 	})
 }
 
 func (h *incidentHarness) incident(kind, nodeID string) store.Incident {
 	h.t.Helper()
-	inc, ok := h.f.st.LatestIncident(incidentKey(kind, nodeID, ""))
+	inc, ok := h.f.st.LatestIncident(incidentKey(kind, nodeID, "", ""))
 	if !ok {
 		h.t.Fatalf("no %s incident for %s", kind, nodeID)
 	}
@@ -484,8 +484,8 @@ func TestOpenIncidentsKeepTheirStateAcrossARestart(t *testing.T) {
 		t.Fatalf("before the restart: %+v", *sent1)
 	}
 	cookies, csrf := loginSession(t, f1.handler)
-	incA, _ := f1.st.ActiveIncident(incidentKey(EventServiceDown, "a", ""))
-	incB, _ := f1.st.ActiveIncident(incidentKey(EventServiceDown, "b", ""))
+	incA, _ := f1.st.ActiveIncident(incidentKey(EventServiceDown, "a", "", ""))
+	incB, _ := f1.st.ActiveIncident(incidentKey(EventServiceDown, "b", "", ""))
 	res := doJSON(t, f1.handler, http.MethodPost, "/api/incidents/ack", fmt.Sprintf(`{"id":%q}`, incA.ID), cookies, csrf)
 	res.Body.Close()
 	res = doJSON(t, f1.handler, http.MethodPost, "/api/incidents/snooze", fmt.Sprintf(`{"id":%q,"minutes":120}`, incB.ID), cookies, csrf)
@@ -519,7 +519,7 @@ func TestOpenIncidentsKeepTheirStateAcrossARestart(t *testing.T) {
 		t.Fatalf("after the restart: durable=%v states=%v", list.Durable, states)
 	}
 	clock.advance(time.Minute)
-	f2.srv.resolveIncident(incidentKey(EventServiceDown, "a", ""), clock.now(), incidentMessage{title: "sing-box recovered on name-a", detail: "d", line: "l"})
+	f2.srv.resolveIncident(incidentKey(EventServiceDown, "a", "", ""), clock.now(), incidentMessage{title: "sing-box recovered on name-a", detail: "d", line: "l"})
 	f2.srv.evaluateIncidents(clock.now())
 	if len(*sent2) != 1 || (*sent2)[0].eventType != EventServiceRecovered {
 		t.Fatalf("the owed recovery after the restart: %+v", *sent2)
@@ -559,10 +559,10 @@ func TestNodeConfinedTokenActsOnlyOnItsNodes(t *testing.T) {
 		return res.StatusCode
 	}
 	ackBody := func(nodeID string) string {
-		inc, _ := h.f.st.ActiveIncident(incidentKey(EventServiceDown, nodeID, ""))
+		inc, _ := h.f.st.ActiveIncident(incidentKey(EventServiceDown, nodeID, "", ""))
 		return fmt.Sprintf(`{"id":%q}`, inc.ID)
 	}
-	tlsInc, _ := h.f.st.ActiveIncident(incidentKey(EventMonitorDown, "", "mon-tls"))
+	tlsInc, _ := h.f.st.ActiveIncident(incidentKey(EventMonitorDown, "", "mon-tls", ""))
 	window := func(nodes, groups string) string {
 		return fmt.Sprintf(`{"name":"w","node_ids":%s,"group_ids":%s,"ends_at":%q}`, nodes, groups, h.now().Add(time.Hour).Format(time.RFC3339))
 	}
@@ -583,7 +583,7 @@ func TestNodeConfinedTokenActsOnlyOnItsNodes(t *testing.T) {
 			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
 		}
 	}
-	if inc, _ := h.f.st.ActiveIncident(incidentKey(EventServiceDown, "node-b", "")); inc.State != store.IncidentStateOpen {
+	if inc, _ := h.f.st.ActiveIncident(incidentKey(EventServiceDown, "node-b", "", "")); inc.State != store.IncidentStateOpen {
 		t.Fatalf("another node's incident changed: %+v", inc)
 	}
 	// The session (unrestricted) sees the fleet-wide incident and the window.
@@ -770,7 +770,7 @@ func TestLegacyOfflinePageIsAdoptedAndAnswered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inc, ok := st.ActiveIncident(incidentKey(EventNodeOffline, "n-old", ""))
+	inc, ok := st.ActiveIncident(incidentKey(EventNodeOffline, "n-old", "", ""))
 	if !ok || !inc.NoEscalate || inc.Notified != store.IncidentNotifiedOpen || !inc.Since.Equal(lastSeen) {
 		t.Fatalf("adopted = %+v %v", inc, ok)
 	}
@@ -898,7 +898,7 @@ func TestQuietHoursReleaseIncidentMessagesInOrderAndWithdrawTheSettled(t *testin
 			msg: incidentMessage{title: "Lattice node offline: name-" + nodeID, detail: "d", line: "l"}}, h.now())
 	}
 	online := func(nodeID string) {
-		h.f.srv.resolveIncident(incidentKey(EventAgentStalled, nodeID, ""), h.now(),
+		h.f.srv.resolveIncident(incidentKey(EventAgentStalled, nodeID, "", ""), h.now(),
 			incidentMessage{title: "Lattice node online: name-" + nodeID, detail: "d", line: "l"})
 	}
 	step := func(do func()) {

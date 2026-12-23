@@ -30,6 +30,16 @@
     "tone": "notice"
   },
   {
+    "file": "calendar-clock-recovered.png",
+    "icon": "calendar-clock",
+    "tone": "recovered"
+  },
+  {
+    "file": "calendar-clock-warning.png",
+    "icon": "calendar-clock",
+    "tone": "warning"
+  },
+  {
     "file": "cloud-download-notice.png",
     "icon": "cloud-download",
     "tone": "notice"
@@ -60,6 +70,11 @@
     "tone": "notice"
   },
   {
+    "file": "lock-keyhole-recovered.png",
+    "icon": "lock-keyhole",
+    "tone": "recovered"
+  },
+  {
     "file": "lock-keyhole-warning.png",
     "icon": "lock-keyhole",
     "tone": "warning"
@@ -68,6 +83,11 @@
     "file": "power-off-critical.png",
     "icon": "power-off",
     "tone": "critical"
+  },
+  {
+    "file": "power-off-warning.png",
+    "icon": "power-off",
+    "tone": "warning"
   },
   {
     "file": "power-recovered.png",

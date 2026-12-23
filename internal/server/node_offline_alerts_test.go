@@ -400,7 +400,7 @@ func TestNodeOnlineFollowsAPageAcrossARestart(t *testing.T) {
 
 	f2 := openIngestFixture(t, dir)
 	t.Cleanup(func() { _ = f2.st.Close() })
-	key := incidentKey(EventNodeOffline, "n-restart", "")
+	key := incidentKey(EventNodeOffline, "n-restart", "", "")
 	if inc, ok := f2.st.ActiveIncident(key); !ok || !inc.Since.Equal(ls) || inc.Notified != store.IncidentNotifiedOpen {
 		t.Fatalf("the paged spell was not kept as an open incident: %+v %v (want Since %s)", inc, ok, ls)
 	}
@@ -461,7 +461,7 @@ func TestOfflinePageIsSentOnceWhileTheStateFileRefusesWrites(t *testing.T) {
 	if got := st.NodeOfflineAlerts(); len(got) != 0 {
 		t.Fatalf("the old alert map is written again: %v", got)
 	}
-	if _, ok := st.ActiveIncident(incidentKey(EventNodeOffline, "n-disk", "")); !ok {
+	if _, ok := st.ActiveIncident(incidentKey(EventNodeOffline, "n-disk", "", "")); !ok {
 		t.Fatal("the page left no open incident")
 	}
 }
@@ -476,7 +476,7 @@ func TestDeletedPagedNodeLeavesNoAlertBehind(t *testing.T) {
 	ls := lastSeenOf(t, st, "n-gone")
 	srv.sweepNodeLiveness(ls.Add(11*time.Minute), sweepCause)
 	expectOneNotice(t, l, EventNodeOffline, "Lattice node offline: gone")
-	key := incidentKey(EventNodeOffline, "n-gone", "")
+	key := incidentKey(EventNodeOffline, "n-gone", "", "")
 	if _, ok := st.ActiveIncident(key); !ok {
 		t.Fatal("the page was not recorded")
 	}

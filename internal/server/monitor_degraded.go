@@ -644,7 +644,7 @@ func pathDegradedEligible(e pathEntry) bool {
 }
 
 func pathDegradedKey(pair store.MonitorPair) string {
-	return incidentKey(EventPathDegraded, pair.NodeID, pair.MonitorID)
+	return incidentKey(EventPathDegraded, pair.NodeID, pair.MonitorID, "")
 }
 
 // pathDegradedSubject is how a path reads in a message: "source to target"

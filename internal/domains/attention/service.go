@@ -1,0 +1,282 @@
+package attention
+
+import (
+	"cmp"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/LatticeNet/lattice-server/internal/domains/services"
+	"github.com/LatticeNet/lattice-server/internal/store"
+)
+
+const (
+	// confirmScans is how many scans in a row have to agree. One scan can fall
+	// into a restart that an operator just ordered.
+	confirmScans = 2
+	// Restarting restartsToLoop times within loopWindow is a crash loop, also
+	// when every scan finds the service up. It has to stay up for as long before
+	// the loop counts as over.
+	restartsToLoop = 3
+	loopWindow     = 15 * time.Minute
+
+	systemdSupervisor = "systemd"
+	originRuntime     = "runtime"
+	originPackage     = "package"
+	activeActivating  = "activating"
+	activeInactive    = "inactive"
+
+	kindSingBox = "sing-box"
+	coreUnit    = "sing-box.service"
+	kindCertbot = "certbot"
+)
+
+// track is what the last scans said about one service.
+type track struct {
+	scan                           time.Time
+	failed, looping, good, stopped int // scans in a row
+	badSince                       time.Time
+	steadySince                    time.Time // up since then without a restart
+	restarts                       []restartCount
+	restartCount                   int
+	activeSince                    string
+}
+
+type restartCount struct {
+	count int
+	seen  time.Time // last scan that reported it
+}
+
+func (w *Watch) observe(l *ledger) {
+	next := make(map[string]*track, len(l.services))
+	for i := range l.services {
+		s := &l.services[i]
+		t := w.services[s.ID]
+		if t == nil {
+			t = &track{}
+		}
+		if s.Health != services.HealthUnknown && s.ObservedAt.After(t.scan) {
+			t.observe(s)
+		}
+		next[s.ID] = t
+		if s.Health == services.HealthFailed && s.Oneshot && s.Origin == originPackage {
+			if w.jobs == nil {
+				w.jobs = map[string]bool{}
+			}
+			w.jobs[s.ID] = true
+		}
+	}
+	w.services = next
+}
+
+func (t *track) observe(s *services.Service) {
+	t.scan = s.ObservedAt
+	count := func(n *int, holds bool) {
+		if holds {
+			*n++
+		} else {
+			*n = 0
+		}
+	}
+	up, stopped := isUp(s), s.Active == activeInactive
+	count(&t.failed, s.Health == services.HealthFailed)
+	count(&t.looping, s.Health == services.HealthFlapping)
+	count(&t.good, up || stopped)
+	count(&t.stopped, stopped)
+	switch {
+	case up || stopped:
+		t.badSince = time.Time{}
+	case t.badSince.IsZero():
+		t.badSince = t.scan
+	}
+	switch {
+	case !up:
+		t.steadySince = time.Time{}
+	case t.steadySince.IsZero(), s.Restarts != t.restartCount, s.Since != t.activeSince:
+		t.steadySince = t.scan
+	}
+	t.restartCount, t.activeSince = s.Restarts, s.Since
+
+	if n := len(t.restarts); n > 0 && s.Restarts < t.restarts[n-1].count {
+		t.restarts = nil // systemd starts to count again when a unit is reset
+	}
+	if n := len(t.restarts); n > 0 && t.restarts[n-1].count == s.Restarts {
+		t.restarts[n-1].seen = t.scan
+	} else {
+		t.restarts = append(t.restarts, restartCount{s.Restarts, t.scan})
+	}
+	for t.scan.Sub(t.restarts[0].seen) > loopWindow {
+		t.restarts = t.restarts[1:]
+	}
+}
+
+// isUp leaves out a unit that is still starting. A job that fails on every run
+// would otherwise look fixed each time it is tried again.
+func isUp(s *services.Service) bool {
+	return s.Health == services.HealthRunning && s.Active != activeActivating
+}
+
+// proven is how many restarts the window holds at least. Agents cut a count to
+// two digits, so 110 after 100 can be a single restart.
+func (t *track) proven() int {
+	if len(t.restarts) == 0 {
+		return 0
+	}
+	first, last := t.restarts[0].count, t.restarts[len(t.restarts)-1].count
+	unit := 1
+	for first/unit >= 100 {
+		unit *= 10
+	}
+	return last - first - (unit - 1)
+}
+
+// switchedOff reports a unit that somebody disabled and that does not run.
+func switchedOff(s *services.Service) bool {
+	return (s.Enabled == "disabled" || strings.HasPrefix(s.Enabled, "masked")) &&
+		(s.Active == activeInactive || s.Health == services.HealthFailed)
+}
+
+func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*Problem, *Ending) {
+	if s.Health == services.HealthUnknown {
+		return nil, nil
+	}
+	t := w.services[s.ID]
+	looping := t.looping >= confirmScans || t.proven() >= restartsToLoop
+	if open == nil {
+		switch {
+		case s.System, isCore(s):
+			return nil, nil
+		case t.failed >= confirmScans && !switchedOff(s) && s.Origin != originRuntime:
+			return l.serviceProblem(KindServiceFailed, AdviceUnitFailed, s, t), nil
+		case looping:
+			return l.serviceProblem(KindServiceCrashLoop, AdviceCrashLoop, s, t), nil
+		}
+		return nil, nil
+	}
+
+	wasLooping := open.Kind == KindServiceCrashLoop || open.Advice == AdviceCrashLoop
+	switch {
+	case switchedOff(s):
+		return nil, retired(open, "It is disabled and does not run.")
+	case s.Health == services.HealthFailed:
+		return l.serviceProblem(open.Kind, AdviceUnitFailed, s, t), nil
+	case looping, s.Health == services.HealthFlapping:
+		return l.serviceProblem(open.Kind, AdviceCrashLoop, s, t), nil
+	case t.stopped >= confirmScans:
+		return nil, recovered(open, "is stopped and no longer failing", "It was stopped.")
+	case wasLooping && isUp(s) && t.scan.Sub(t.steadySince) >= loopWindow:
+		return nil, recovered(open, "stopped restarting", fmt.Sprintf("It has been up for %d minutes without a restart.", int(loopWindow/time.Minute)))
+	case !wasLooping && isUp(s) && t.good >= confirmScans:
+		return nil, recovered(open, "is running again", "Two scans in a row found it running.")
+	}
+	return nil, nil
+}
+
+func recovered(inc *store.Incident, state, detail string) *Ending {
+	return &Ending{Key: inc.Key, Text: Text{
+		Title:  inc.Subject + " " + state,
+		Detail: inc.Subject + " " + state + ". " + detail,
+		Line:   inc.Subject + ": " + state,
+	}}
+}
+
+func (l *ledger) serviceProblem(kind, advice string, s *services.Service, t *track) *Problem {
+	p := &Problem{
+		Kind: kind, NodeID: s.NodeID, SubjectKind: SubjectService, SubjectID: s.ID,
+		SubjectName: s.LocalName + " on " + s.NodeName,
+		Since:       t.badSince, Affects: l.affectedByService(s), Advice: advice, Result: s.Result, Restarts: s.Restarts,
+	}
+	if p.Since.IsZero() {
+		p.Since = t.restarts[0].seen
+	}
+	if p.Result == "" && s.ExitCode != 0 {
+		p.Result = fmt.Sprintf("exit status %d", s.ExitCode)
+	}
+	state, extra := "failed", p.Result
+	if advice == AdviceCrashLoop {
+		state = "keeps restarting"
+		if s.Restarts > 0 {
+			extra = strings.TrimPrefix(extra+fmt.Sprintf(", %d restarts so far", s.Restarts), ", ")
+		}
+	}
+	if extra != "" {
+		extra = " (" + extra + ")"
+	}
+	p.Text = Text{
+		Title:  p.SubjectName + " " + state,
+		Detail: p.SubjectName + " " + state + extra + ". " + affectsSentence(p.Affects),
+		Line:   p.SubjectName + ": " + state + extra,
+	}
+	return p
+}
+
+// isCore reports the unit the agent's sing-box probe watches. That probe has its
+// own incident, service.down.
+func isCore(s *services.Service) bool {
+	return s.Supervisor == systemdSupervisor && s.Unit == coreUnit
+}
+
+// coreRetired looks at everything on a node that runs sing-box, because the
+// probe follows the process and not only the usual unit.
+func coreRetired(l *ledger) map[string]bool {
+	out := map[string]bool{}
+	for nodeID := range l.nodeNames {
+		if l.whole[[2]string{nodeID, services.SourceUnits}] {
+			out[nodeID] = true
+		}
+	}
+	unknown := map[string]bool{}
+	for i := range l.services {
+		s := &l.services[i]
+		if s.Kind != kindSingBox {
+			continue
+		}
+		if s.Health == services.HealthUnknown {
+			unknown[s.NodeID] = true
+		} else if _, ok := out[s.NodeID]; ok && !switchedOff(s) {
+			out[s.NodeID] = false
+		}
+	}
+	for nodeID := range unknown {
+		if out[nodeID] {
+			delete(out, nodeID)
+		}
+	}
+	return out
+}
+
+// affectedByService names what is known to depend on a service: the hostnames of
+// the fronts that link to it, or its own when it is a front, the names on the
+// certificates it serves, and what the catalogue says it provides. That a
+// service has no dependant cannot be proven, so the answer is never "none",
+// except for certbot, whose dependants are the certificates it renews.
+func (l *ledger) affectedByService(s *services.Service) store.IncidentAffects {
+	if s.Kind == kindCertbot {
+		return l.affectedByCertbot(s.NodeID)
+	}
+	var found dependants
+	for _, i := range l.linksOf[s.ID] {
+		e := l.links[i]
+		if e.Rel == services.RelSecuredBy {
+			if c := l.certByID[e.To]; c != nil {
+				found.hostnames(c.names(), c.id)
+			}
+			continue
+		}
+		if name := e.Attrs["server_name"]; name != "" {
+			found.add(store.AffectedHostname, name, e.From)
+			continue
+		}
+		other := l.byID[e.From]
+		if e.From == s.ID {
+			other = l.byID[e.To]
+		}
+		if other != nil && other.ID != s.ID {
+			found.add(store.AffectedService, other.LocalName, other.ID)
+		}
+	}
+	if s.Provides != "" {
+		found.add(store.AffectedCapability, s.Provides, cmp.Or(s.Kind, s.ID))
+	}
+	return found.affects(false)
+}

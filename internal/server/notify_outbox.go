@@ -255,6 +255,9 @@ type notifyEnqueue struct {
 	barkLevel string
 	// incidentIDs names the incidents an incident message reports.
 	incidentIDs []string
+	// critical makes an event critical whose type is not, for quiet hours and
+	// the channel fallback.
+	critical bool
 }
 
 // notifyPlan is an event resolved to its deliveries but not yet stored.
@@ -286,7 +289,7 @@ func (s *Server) planNotifyEvent(eventType, title, body string, how notifyEnqueu
 	}
 	targets := s.planNotifyTargets(eventType, title, body, channels, rules, how.exclude, how.fanOut)
 	at := s.now()
-	critical := how.barkLevel != "" || notifyEventSeverity(eventType) == incidentSeverityCritical
+	critical := how.critical || how.barkLevel != "" || notifyEventSeverity(eventType) == incidentSeverityCritical
 	var opts map[string]store.NotifyRuleOptions
 	for i := range targets {
 		m := &targets[i].message
@@ -351,7 +354,7 @@ func (s *Server) commitNotifyPlan(plan notifyPlan) {
 			ChannelID: t.channel.ID, ChannelName: t.channel.Name, ChannelKind: t.channel.Kind,
 			Role: store.NotifyRolePrimary, Outcome: store.NotifyOutcomePlanned,
 			NextAttemptAt: plan.at, Title: t.message.Title, Body: t.message.Body, Truncated: t.truncated,
-			CreatedAt: plan.at,
+			CreatedAt: plan.at, Critical: how.critical,
 		}
 		if t.channel.Kind == "bark" {
 			rows[i].BarkLevel = how.barkLevel

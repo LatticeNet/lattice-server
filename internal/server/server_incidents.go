@@ -102,6 +102,9 @@ func (s *Server) toIncidentView(inc store.Incident, now time.Time, cover mainten
 		}
 	}
 	v.Snoozed = inc.Active() && inc.SnoozedUntil.After(now)
+	if v.Affects == nil {
+		v.Affects = &store.IncidentAffects{Status: store.AffectsUnknown, Items: []store.IncidentAffected{}}
+	}
 	return v
 }
 
@@ -264,7 +267,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 				continue
 			}
 			pending(store.Incident{
-				Key: incidentKey(EventNodeOffline, n.ID, ""), Kind: EventNodeOffline, NodeID: n.ID,
+				Key: incidentKey(EventNodeOffline, n.ID, "", ""), Kind: EventNodeOffline, NodeID: n.ID,
 				Subject: name, Since: n.LastSeen, Title: "Lattice node offline: " + name,
 				Detail: fmt.Sprintf("%s (%s) has not reported since %s.", name, n.ID, stamp(n.LastSeen)),
 			}, n.LastSeen.Add(delay))
@@ -276,7 +279,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 					continue
 				}
 				pending(store.Incident{
-					Key: incidentKey(EventAgentStalled, n.ID, ""), Kind: EventAgentStalled, NodeID: n.ID,
+					Key: incidentKey(EventAgentStalled, n.ID, "", ""), Kind: EventAgentStalled, NodeID: n.ID,
 					Subject: name, Since: p.since, Title: "Lattice agent stalled on " + name,
 					Detail: fmt.Sprintf("%s (%s) is reporting, but %s.", name, n.ID, p.reason),
 				}, p.opensAt)
@@ -286,7 +289,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	}
 	for nodeID, rec := range s.store.SingBoxLivenessAll() {
 		n, ok := byID[nodeID]
-		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() {
+		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
 			continue
 		}
 		if rec.State != serviceStateDown && rec.State != serviceStateRestarting {
@@ -297,7 +300,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		}
 		name := nodeLabel(n)
 		pending(store.Incident{
-			Key: incidentKey(EventServiceDown, nodeID, ""), Kind: EventServiceDown, NodeID: nodeID,
+			Key: incidentKey(EventServiceDown, nodeID, "", ""), Kind: EventServiceDown, NodeID: nodeID,
 			Subject: name, Since: rec.ProblemSince, Title: fmt.Sprintf("sing-box %s on %s", rec.State, name),
 			Detail: fmt.Sprintf("%s (%s): sing-box has been %s since %s.", name, nodeID, rec.State, stamp(rec.ProblemSince)),
 		}, rec.ProblemSince.Add(serviceDownHold))
@@ -322,7 +325,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 				name, where := s.monitorNames(mon, pair.NodeID)
 				msg := monitorDownMessage(name, where, pair.Error, after)
 				pending(store.Incident{
-					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID), Kind: EventMonitorDown,
+					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID, ""), Kind: EventMonitorDown,
 					NodeID: pair.NodeID, MonitorID: monitorID, Subject: name + " on " + where,
 					Since: pair.ReceivedAt, Title: msg.title,
 					Detail: monitorPendingDetail(name, where, pair.Error, pair.FailStreak, after),

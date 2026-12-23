@@ -877,6 +877,7 @@ func (s *Server) sweepNodeLiveness(now time.Time, cause string) {
 	}
 	s.notifyNodeLiveness(now)
 	s.evaluateAgentHealthIncidents(now)
+	s.evaluateAttention(now)
 	s.sendOwedAlerts(now)
 }
 

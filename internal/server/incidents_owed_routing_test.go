@@ -24,7 +24,7 @@ func (d *dayNight) raise(nodeID string) string {
 
 // resolve resolves nodeID's stalled agent.
 func (d *dayNight) resolve(nodeID string) {
-	d.h.f.srv.resolveIncident(incidentKey(EventAgentStalled, nodeID, ""), d.h.now(), incidentMessage{
+	d.h.f.srv.resolveIncident(incidentKey(EventAgentStalled, nodeID, "", ""), d.h.now(), incidentMessage{
 		title: "Agent loop recovered: name-" + nodeID, detail: "d", line: "name-" + nodeID + ": recovered",
 	})
 }

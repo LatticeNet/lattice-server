@@ -405,7 +405,7 @@ func (s *Server) evaluateAgentHealthIncidents(now time.Time) {
 				evidence = append(evidence, p)
 			}
 		}
-		key := incidentKey(EventAgentStalled, n.ID, "")
+		key := incidentKey(EventAgentStalled, n.ID, "", "")
 		name := nodeLabel(n)
 		if len(paging) == 0 {
 			s.resolveIncident(key, now, incidentMessage{

@@ -16,7 +16,7 @@ import (
 //
 // Update these ceilings ONLY downward when refactoring removes lines or fields.
 const (
-	maxServerGoLines    = 11092
+	maxServerGoLines    = 11080
 	maxServerStructSize = 170
 )
 
@@ -74,6 +74,7 @@ func TestServerMonolithRatchet(t *testing.T) {
 // domain handlers from creeping back into core server files.
 func TestDomainImportBoundary(t *testing.T) {
 	allowedImporters := map[string]bool{
+		"server_attention.go":       true,
 		"server_network_plugins.go": true,
 		"server_services.go":        true,
 		"server_sovereign_v3.go":    true,

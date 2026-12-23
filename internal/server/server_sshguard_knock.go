@@ -78,9 +78,14 @@ type sshGuardKnockState struct {
 	// undone by its own revert timer, which the control plane does not
 	// observe, so the page must not claim the sequence is in force.
 	Confirmed bool
-	SSHPort   int
-	Address   string
-	Sequence  sshguard.KnockSequence
+	// Settled is Confirmed, or that a confirm was dispatched whose record was
+	// later dismissed as superseded. The gate of a settled arm is meant to be on
+	// the node. ArmedAt is when that arm was authored.
+	Settled  bool
+	ArmedAt  time.Time
+	SSHPort  int
+	Address  string
+	Sequence sshguard.KnockSequence
 	// GatedPorts are the tcp ports the governing arm's knock table covers.
 	GatedPorts []int
 	// Rejected is set when this node has SSH Guard arm plans but none that
@@ -165,6 +170,7 @@ func (s *Server) sshGuardKnockStateIn(nodeID string, approvals []model.Approval)
 		out := sshGuardKnockState{
 			ApprovalID: a.ID,
 			AppliedAt:  a.UpdatedAt,
+			ArmedAt:    a.CreatedAt,
 			SSHPort:    art.SSHPort,
 			Address:    node.PublicIP,
 			GatedPorts: art.GatedPorts,
@@ -228,6 +234,7 @@ func (s *Server) sshGuardKnockStateIn(nodeID string, approvals []model.Approval)
 		if !applied && !dispatched {
 			continue
 		}
+		state.Settled = dispatched
 		if state.Knowledge == knockNoKnock {
 			// A firewall without a sequence. The table it installs has no
 			// allowed set for knockd to add to, so whatever knocked before

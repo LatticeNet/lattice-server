@@ -110,7 +110,7 @@ func TestNeverAnsweredBeaconPathIsNotAdopted(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv.adoptLegacyAlerts(now)
-		_, ok := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", monitorID))
+		_, ok := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", monitorID, ""))
 		return ok
 	}
 	for i := 7; i >= 5; i-- {

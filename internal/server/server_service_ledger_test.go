@@ -992,3 +992,46 @@ func TestLedgerIncidentsShowTheirSubjectOnlyToWhoMayReadIt(t *testing.T) {
 	f.sent("the recoveries as well", f.minutes(2),
 		"exposure.closed: 0/nc on name-node-a is gone, and its port with it", "ledger.balanced: web.service on name-node-a matches its declaration again")
 }
+
+// What is signed decides what is told, and changes nothing on a machine. So it is
+// no order: it asks for no second factor, and it goes on while the fleet is cut
+// off.
+func TestSigningIsNoOrder(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", running("web.service"), running("api.service"))
+	f.containers("node-a")
+	f.minutes(2)
+	const id = "service:node-a/systemd/web.service"
+	cookies, csrf := loginSession(t, f.handler)
+	token := createPAT(t, f.handler, cookies, csrf, []string{"node:read", "workload:admin"}, nil)
+	enableAdminTOTP(t, f.store)
+	if res := doJSON(t, f.handler, http.MethodPost, "/api/security/cutoff", `{"scope":"fleet","reason":"drill"}`, cookies, csrf); res.StatusCode != http.StatusOK || !f.srv.workCutOff("node-a") {
+		t.Fatalf("cut-off = %d", res.StatusCode)
+	}
+	for who, call := range map[string]func(method, path string, body any) *http.Response{
+		"a session": func(method, path string, body any) *http.Response {
+			return doJSON(t, f.handler, method, path, string(mustJSON(t, body)), cookies, csrf)
+		},
+		"a token": func(method, path string, body any) *http.Response {
+			return doBearerJSON(t, f.handler, method, path, string(mustJSON(t, body)), token)
+		},
+	} {
+		list := func() (out services.Report) {
+			decodeOK(t, call(http.MethodGet, "/api/services", nil), who, &out)
+			return out
+		}
+		do := func(method, path string, body any) {
+			t.Helper()
+			if res := call(method, path, body); res.StatusCode != http.StatusOK {
+				t.Errorf("%s: %s %s = %d", who, method, path, res.StatusCode)
+			}
+		}
+		hash := serviceNamed(t, list(), "web.service").ObservedHash
+		do(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": id, "observed_hash": hash}}})
+		do(http.MethodPost, "/api/services/retire", map[string]string{"id": id})
+		do(http.MethodPost, "/api/services/undeclare", map[string]string{"id": id})
+		do(http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a", "hash": list().Baselines[0].Hash})
+		do(http.MethodDelete, "/api/services/baseline?node_id=node-a", nil)
+		do(http.MethodPost, "/api/services/undeclare", map[string]string{"id": id})
+	}
+}

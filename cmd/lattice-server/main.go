@@ -53,6 +53,14 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "second-factor" {
+		if err := runSecondFactorCLI(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "second-factor: %v\n", err)
+			os.Exit(2)
+		}
+		return
+	}
+
 	var listen string
 	var dataPath string
 	var webRoot string
@@ -215,6 +223,14 @@ func main() {
 	st, err := store.OpenWithCipher(dataPath, keyRes.Cipher)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if dataPath != "" {
+		if lock, err := lockState(dataPath, false); err != nil {
+			log.Printf("WARNING: %v; commands that change the state offline cannot tell that this server runs", err)
+		} else {
+			defer lock.Close()
+		}
 	}
 
 	// Task queue deadline. Empty or 0 keeps store-and-forward exactly as it has

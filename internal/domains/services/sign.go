@@ -317,20 +317,29 @@ func offerOf(nodeID string, all []*Service, lists Lists, ledger store.ServiceLed
 		return BaselineOffer{}, ReasonStarting // the first report, or the first after a silence
 	}
 	offer := BaselineOffer{Services: []BaselineItem{}, SystemListen: map[string][]string{}, LeftOut: []LeftOut{}}
+	signed := ledger.Baselines[nodeID].SystemListen
+	leaveOut := func(s *Service, reason string) {
+		offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, reason})
+		// What the baseline says about it now stays.
+		if open := signed[s.localKey()]; len(open) > 0 {
+			offer.SystemListen[s.localKey()] = open
+		}
+	}
 	for _, s := range all {
 		switch {
 		case s.gap != "":
-			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, s.gap})
-		case !s.isJob() && s.starting(declaredPorts(ledger, s)):
-			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, ReasonStarting})
+			leaveOut(s, s.gap)
+		case !s.isJob() && s.starting(slices.Concat(declaredPorts(ledger, s), signed[s.localKey()])):
+			leaveOut(s, ReasonStarting)
 		case !s.isJob() && !s.Up() && (!s.System || s.Enabled == unitEnabled):
 			// Its ports are news when it starts, unless a declaration names them. A part
 			// of the system that is not enabled is not expected to start.
 			if _, declared := ledger.Declarations[LedgerKey(s.ID)]; !declared {
-				offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, ReasonNotRunning})
+				leaveOut(s, ReasonNotRunning)
 			}
 		case s.System || s.isJob():
-			if open := beyondLoopback(s.stays); len(open) > 0 {
+			listen, _ := s.signs(signed[s.localKey()])
+			if open := beyondLoopback(listen); len(open) > 0 {
 				offer.SystemListen[s.localKey()] = open
 			}
 		case s.Up():

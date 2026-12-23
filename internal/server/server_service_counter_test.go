@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -130,5 +131,40 @@ func TestADoubtedCaptureSignsNothing(t *testing.T) {
 				t.Errorf("two good reports: %s", s.SignableReason)
 			}
 		})
+	}
+}
+
+// A port that is signed stays signed while it is missing from one report only.
+func TestARenewalKeepsWhatOneReportMissed(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	pool := func(ports ...string) { f.units("node-a", listening("pool.service", ports...)) }
+	f.containers("node-a")
+	pool("tcp/*:20000-20999")
+	f.minutes(2)
+	f.signBaseline("node-a")
+	f.minute()
+	for _, hole := range []int{20011, 20500} {
+		pool(fmt.Sprintf("tcp/*:20000-%d", hole-1), fmt.Sprintf("tcp/*:%d-20999", hole+1))
+		f.sent("one is missing", f.minute())
+		f.signBaseline("node-a")
+		f.sign("node-a/systemd/pool.service")
+		pool("tcp/*:20000-20999")
+		f.sent("it is back", f.minute())
+		if p := f.row("node-a/systemd/pool.service").Proposed; p == nil || len(p.SeenOnce) != 0 || !slices.Equal(p.Listen, []string{"tcp/*:20000-20999"}) {
+			t.Errorf("proposed = %+v", p)
+		}
+		f.signBaseline("node-a")
+		f.sign("node-a/systemd/pool.service")
+		f.sent("nothing is news", f.minutes(4))
+	}
+	// A port that is new is still seen once, and one that is gone twice is given up.
+	pool("tcp/*:20000-20998", "tcp/*:30000")
+	f.minute()
+	if p := f.row("node-a/systemd/pool.service").Proposed; p == nil || !slices.Equal(p.SeenOnce, []string{"tcp/*:30000"}) || !slices.Equal(p.Listen, []string{"tcp/*:20000-20999"}) {
+		t.Errorf("once: %+v", p)
+	}
+	f.minute()
+	if p := f.row("node-a/systemd/pool.service").Proposed; p == nil || len(p.SeenOnce) != 0 || !slices.Equal(p.Listen, []string{"tcp/*:20000-20998", "tcp/*:30000"}) {
+		t.Errorf("twice: %+v", p)
 	}
 }

@@ -17,7 +17,7 @@ var testNow = time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 // running is an enabled local unit that listens on ports, and did before.
 func running(ports ...string) Service {
 	return Service{ID: "service:n1/systemd/web.service", NodeID: "n1", Name: "web.service", LocalName: "web.service", Unit: "web.service",
-		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports, Since: "2026-12-01T00:00:00Z", twice: true, wasUp: true, stays: ports}
+		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports, Since: "2026-12-01T00:00:00Z", twice: true, wasUp: true, hadPorts: ports}
 }
 
 func container(image string) Service {
@@ -267,9 +267,9 @@ func TestMatchRecords(t *testing.T) {
 }
 
 func TestStarting(t *testing.T) {
-	up := func(twice, wasUp bool, since time.Duration, stays, once []string) Service {
+	up := func(twice, wasUp bool, since time.Duration, had, has []string) Service {
 		s := running()
-		s.Scan.Captured, s.twice, s.wasUp, s.stays, s.seenOnce, s.Since = testNow, twice, wasUp, stays, once, ""
+		s.Scan.Captured, s.twice, s.wasUp, s.hadPorts, s.Ports, s.Since = testNow, twice, wasUp, had, has, ""
 		if since != 0 {
 			s.Since = testNow.Add(-since).Format(time.RFC3339)
 		}
@@ -289,16 +289,18 @@ func TestStarting(t *testing.T) {
 		declared []string
 		want     bool
 	}{
-		{"runs for long", up(true, true, time.Hour, web, nil), nil, false},
+		{"runs for long", up(true, true, time.Hour, web, web), nil, false},
 		{"runs for long without a port", up(true, true, time.Hour, nil, nil), nil, false},
-		{"runs for long and lost a port", up(true, true, time.Hour, web, nil), more, false},
-		{"a data port beside its own", up(true, true, time.Hour, web, []string{"tcp/*:4000"}), nil, false},
+		{"runs for long and lost a port", up(true, true, time.Hour, web, web), more, false},
+		{"a data port beside its own", up(true, true, time.Hour, web, more), nil, false},
 		{"its first port, late", up(true, true, time.Hour, nil, web), nil, true},
+		{"its only port is back, and declared", up(true, true, time.Hour, nil, web), web, false},
 		{"one report only", up(false, false, time.Hour, nil, web), nil, true},
 		{"started, no port", up(true, true, time.Minute, nil, nil), nil, true},
-		{"started, all ports there", up(true, true, time.Minute, web, nil), nil, false},
-		{"started, one more port", up(true, true, time.Minute, web, []string{"tcp/*:443"}), nil, true},
-		{"started, a declared port is missing", up(true, true, time.Minute, web, nil), more, true},
+		{"started, all ports there", up(true, true, time.Minute, web, web), nil, false},
+		{"started, one more port", up(true, true, time.Minute, web, more), nil, true},
+		{"started, one more port, and declared", up(true, true, time.Minute, web, more), more, false},
+		{"started, a declared port is missing", up(true, true, time.Minute, web, web), more, true},
 		{"a container that was down before", up(true, false, 0, nil, nil), nil, true},
 		{"a container that ran before", up(true, true, 0, nil, nil), nil, false},
 		{"on its way up", down(HealthRunning, "activating", false), nil, true},
@@ -310,6 +312,30 @@ func TestStarting(t *testing.T) {
 	} {
 		if got := tc.s.starting(tc.declared); got != tc.want {
 			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
+// A port is signed when two reports have it, and given up when two do not.
+func TestWhichPortsASignatureKeeps(t *testing.T) {
+	for _, tc := range []struct{ name, had, has, declared, listen, once string }{
+		{"new in one report", "80", "80 81", "", "80", "81"},
+		{"new in both", "80 81", "80 81", "80", "80-81", ""},
+		{"declared, back", "80", "80 81", "80 81", "80-81", ""},
+		{"declared, missing once", "80 81", "80", "80 81", "80-81", ""},
+		{"declared, missing twice", "80", "80", "80 81", "80", ""},
+		{"not declared, missing once", "80 81", "80", "80", "80", ""},
+		{"declared, and another one once", "80", "80 82", "80 81", "80", "82"},
+	} {
+		list := func(ports string) (out []string) {
+			for _, p := range strings.Fields(ports) {
+				out = append(out, "tcp/*:"+p)
+			}
+			return out
+		}
+		s := Service{hadPorts: list(tc.had), Ports: list(tc.has)}
+		if listen, once := s.signs(list(tc.declared)); !slices.Equal(listen, list(tc.listen)) || !slices.Equal(once, list(tc.once)) {
+			t.Errorf("%s: %v %v", tc.name, listen, once)
 		}
 	}
 }

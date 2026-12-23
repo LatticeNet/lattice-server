@@ -134,10 +134,9 @@ type Service struct {
 	gap     string
 	listCut bool
 	// twice says that the report before this one had the service as well, and wasUp
-	// and wasStopped what it did then. stays are the ports that both had, and
-	// seenOnce those of the last one alone.
+	// and wasStopped what it did then. hadPorts are the ports it had.
 	twice, wasUp, wasStopped bool
-	stays, seenOnce          []string
+	hadPorts                 []string
 	// expects are the public ports the catalogue names.
 	expects []int
 }

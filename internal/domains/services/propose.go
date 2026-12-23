@@ -12,11 +12,12 @@ import (
 // Proposal is what a signature on a service would say. A client sends back its
 // hash, so everything the signature changes has to be in here.
 //
-// Its ports are those that two reports in a row had. A data port that happens to
-// be open would be missed a minute later.
+// Its ports are those that two reports in a row had, and those declared ones that
+// one of the two had. A data port that happens to be open would be missed a minute
+// later.
 type Proposal struct {
 	store.ServiceSnapshot
-	// SeenOnce are the ports that only the last report had. They are shown, and
+	// SeenOnce are the new ports that only the last report had. They are shown, and
 	// neither signed nor part of the hash.
 	SeenOnce []string `json:"seen_once,omitempty"`
 	// CarriedOver names the fields that could not be seen, because the service does
@@ -73,11 +74,12 @@ func declaredPorts(ledger store.ServiceLedger, s *Service) []string {
 // propose says what a signature would replace the declaration of the service
 // with. The service has no refusal.
 func (s *Service) propose(ledger store.ServiceLedger) Proposal {
+	listen, seenOnce := s.signs(declaredPorts(ledger, s))
 	p := Proposal{ServiceSnapshot: store.ServiceSnapshot{
-		Supervisor: s.Supervisor, Origin: s.Origin, Enabled: s.Enabled, Exe: s.Exe, Image: s.Image, Listen: portsOf(s.stays).list(),
+		Supervisor: s.Supervisor, Origin: s.Origin, Enabled: s.Enabled, Exe: s.Exe, Image: s.Image, Listen: listen,
 	}}
 	if s.Up() {
-		p.SeenOnce = s.seenOnce
+		p.SeenOnce = seenOnce
 	}
 	prior, ok := ledger.Declarations[LedgerKey(s.ID)]
 	if !ok {

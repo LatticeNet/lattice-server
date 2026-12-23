@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -179,8 +180,17 @@ func (s *Service) remember(listen, state json.RawMessage) {
 	_ = json.Unmarshal(state, &then)
 	s.twice, s.wasStopped = true, then.Active == "inactive"
 	s.wasUp = healthOf(then.Active, then.Sub) == HealthRunning && then.Active != "activating"
-	before, now := portsOf(was.Ports), portsOf(s.Ports)
-	s.stays, s.seenOnce = Common(was.Ports, s.Ports), now.minus(before).list()
+	s.hadPorts = was.Ports
+}
+
+// signs lists the ports that a signature would keep, and those it would not
+// because only the last report has them. Both changes take two reports: a port
+// that nobody declared has to be in both, and one that is declared has to be
+// missing from both before it is given up.
+func (s *Service) signs(declared []string) (listen, seenOnce []string) {
+	before, now := portsOf(s.hadPorts), portsOf(s.Ports)
+	kept := portsOf(slices.Concat(Common(s.hadPorts, s.Ports), Common(declared, s.hadPorts), Common(declared, s.Ports)))
+	return kept.list(), now.minus(before).minus(kept).list()
 }
 
 // JustStarted judges by the clock of the node alone. Only system units say when
@@ -194,15 +204,16 @@ func (s *Service) JustStarted() bool {
 // keep a list that is wrong a minute later. declared are the ports that a
 // signature would replace.
 func (s *Service) starting(declared []string) bool {
+	listen, seenOnce := s.signs(declared)
 	switch {
 	case !s.twice, s.Active == "deactivating", s.Active == "activating" && s.Health == HealthRunning:
 		return true // seen once, on its way down or on its way up
 	case !s.Up():
 		return s.Health == HealthStopped && !s.wasStopped // it can be half of a restart
 	case s.JustStarted() || !s.wasUp:
-		return len(s.stays) == 0 || len(s.seenOnce) > 0 || len(portsOf(declared).minus(portsOf(s.stays))) > 0
+		return len(listen) == 0 || len(seenOnce) > 0 || len(portsOf(declared).minus(portsOf(listen))) > 0
 	}
 	// It just opened its first port. Containers, units of users and loose processes
 	// do not say when they started, and a slow unit takes longer than StartGrace.
-	return len(s.stays) == 0 && len(s.seenOnce) > 0
+	return len(listen) == 0 && len(seenOnce) > 0
 }

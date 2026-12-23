@@ -34,6 +34,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/applyskel"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
@@ -1338,6 +1339,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/nodes/enroll-token", s.withAuth("node:admin", s.handleEnrollNode))
 	mux.HandleFunc("/api/nodes/reconfigure-command", s.withAuth("node:admin", s.handleNodeReconfigureCommand))
 	mux.HandleFunc("/api/nodes/rotate-token", s.withAuth("node:admin", s.handleRotateNodeToken))
+	mux.HandleFunc("/api/nodes/agent-level/accept", s.withAuth("node:admin", s.handleAcceptAgentLevel))
 	mux.HandleFunc("/api/nodes/disable", s.withAuth("node:admin", s.handleNodeDisable))
 	mux.HandleFunc("/api/nodes/update", s.withAuth("node:admin", s.handleUpdateNode))
 	mux.HandleFunc("/api/nodes/duplicates", s.withAuth("node:read", s.handleNodeDuplicates))
@@ -2698,6 +2700,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, p principal) {
 }
 
 type nodeView struct {
+	agentLevelView
 	ID                  string                  `json:"id"`
 	DisplayName         string                  `json:"display_name,omitempty"`
 	Slug                string                  `json:"slug,omitempty"`
@@ -2780,7 +2783,8 @@ func (s *Server) toNodeView(n model.Node) nodeView {
 	st := s.nodeStatusFor(n, now)
 	assess := computeNodeAssessment(n, now)
 	return nodeView{
-		Status: st.Status, StatusSince: st.Since, StatusReason: st.Reason,
+		agentLevelView: s.agentLevelViewOf(n),
+		Status:         st.Status, StatusSince: st.Since, StatusReason: st.Reason,
 		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability, SealPublicKey: n.SealPublicKey,
 		LatticeIdentityUUID: n.LatticeIdentityUUID, Name: n.Name, Comment: n.Comment, Tags: n.Tags, Role: n.Role, Inventory: n.Inventory,
 		WireGuardIP: n.WireGuardIP, WireGuardPublicKey: n.WireGuardPublicKey,
@@ -9457,7 +9461,12 @@ func (s *Server) handleAgentHello(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldV4, oldV6 := n.PublicIP, n.PublicIPv6
-	v4, v6 := s.resolvePublicIPs(r, req.PublicIP, req.PublicIPv6, n.PublicIP, n.PublicIPv6)
+	n, err := s.takeAgentLevel(n, &req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	v4, v6 := s.agentPublicIPs(r, n, req)
 	n.AgentVersion = req.Version
 	n.PublicIP = v4
 	n.PublicIPv6 = v6
@@ -9553,7 +9562,15 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	v4, v6 := s.resolvePublicIPs(r, req.PublicIP, req.PublicIPv6, old.PublicIP, old.PublicIPv6)
+	current, err := s.takeAgentLevel(old, &req.agentAuthRequest)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+		req.Metrics = model.Metrics{}
+	}
+	v4, v6 := s.agentPublicIPs(r, current, req.agentAuthRequest)
 	inV4, inV6 := "", ""
 	if ip := strings.TrimSpace(req.InternalIP); net.ParseIP(ip) != nil {
 		inV4 = ip
@@ -9570,7 +9587,9 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 	if cameOnline {
 		s.recordNodeOnline(req.NodeID)
 	}
-	s.selfmon.observeBeat(req.NodeID, req.Metrics, s.now())
+	if !agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+		s.selfmon.observeBeat(req.NodeID, req.Metrics, s.now())
+	}
 	s.replaceAgentCapabilities(req.NodeID, req.Capabilities)
 	// The facts are written only when they changed; a failed write is
 	// logged, never a failed beat, and the next beat tries again.
@@ -10097,6 +10116,8 @@ type agentAuthRequest struct {
 	// Beacon is the agent's report about its beacon responder (design 29
 	// D12); absent from agents that predate it.
 	Beacon *model.BeaconFacts `json:"beacon"`
+	// The node's own level; absent from agents that predate it.
+	model.AgentLevelReport
 }
 
 var blockedReportedPublicPrefixes = []netip.Prefix{
@@ -10437,7 +10458,7 @@ func (s *Server) recordRequestAudit(r *http.Request, ev model.AuditEvent) {
 	if ev.Metadata == nil {
 		ev.Metadata = map[string]string{}
 	}
-	if _, ok := ev.Metadata["source_ip"]; !ok {
+	if _, ok := ev.Metadata["source_ip"]; !ok && !s.withholdsSource(r, ev.NodeID) {
 		ev.Metadata["source_ip"] = s.clientIP(r)
 	}
 	s.recordAudit(ev)

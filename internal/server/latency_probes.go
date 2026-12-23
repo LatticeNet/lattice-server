@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -448,6 +449,9 @@ func (e latencyNodeEndpoints) choose(prior string) (*latencyEndpoint, string) {
 // latencyProbeGate is why a source cannot run kind now: "" when it can,
 // the refusal its agent reported, or agent_too_old.
 func latencyProbeGate(source model.Node, kind string) string {
+	if agentlevel.Withholds(source, model.AgentWithheldMonitors) {
+		return pathReasonSourceWithheld
+	}
 	if model.ProbeMethodSupported(source.ProbeMethods, kind) {
 		return ""
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/cutoff"
@@ -159,6 +160,9 @@ type State struct {
 	// Cutoff holds the switches that stop work for the fleet or for a node
 	// (cutoff.go).
 	Cutoff cutoff.Record `json:"cutoff,omitzero"`
+	// AcceptedAgentLevels is what the operator accepted that each node
+	// withholds (agent_level.go), keyed by node id.
+	AcceptedAgentLevels map[string]agentlevel.Accepted `json:"accepted_agent_levels,omitempty"`
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.
@@ -2115,7 +2119,7 @@ func (s *Store) MarkStaleNodesOffline(threshold time.Duration, now time.Time, ca
 		// the truth by NodeLastSeenDiskLag after a crash, so it is judged
 		// with that much more patience. Without it, the sweep that runs at
 		// start, before any agent can beat, marked a beating fleet offline.
-		if n.Online && !n.LastSeen.IsZero() && now.Sub(n.LastSeen) > threshold+s.lastSeenSlackLocked(n) {
+		if n.Online && !n.LastSeen.IsZero() && now.Sub(n.LastSeen) > threshold+agentlevel.Patience(n)+s.lastSeenSlackLocked(n) {
 			n.Online = false
 			s.state.Nodes[nodeID] = n
 			flipped = append(flipped, n)

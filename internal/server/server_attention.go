@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -63,8 +64,11 @@ func (s *Server) evaluateAttention(now time.Time) {
 	}
 	st.evaluatedAt = now
 
-	// A disabled node is refused at the door; its last reports prove nothing.
-	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool { return n.Disabled })
+	// A disabled node is refused at the door, and one that withholds its
+	// services reports none: their last reports prove nothing.
+	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool {
+		return n.Disabled || agentlevel.Withholds(n, model.AgentWithheldServices)
+	})
 	var snap graph.NodeSnapshot
 	if s.graphStore != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), attentionReadTimeout)
@@ -161,7 +165,7 @@ func (s *Server) attentionControls(nodes []model.Node, now time.Time) []attentio
 		report, reported := s.store.GuardRealitySnapshot(n.ID)
 		state := func(present bool) attention.ControlState {
 			switch {
-			case !reported || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
+			case !reported || agentlevel.Withholds(n, model.AgentWithheldGuardReality) || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
 				return attention.ControlUnknown
 			case present:
 				return attention.ControlPresent

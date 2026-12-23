@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -295,6 +296,10 @@ func (s *Server) guardRealitySummaryForNode(nodeID, nodeName string, now time.Ti
 			lastAppliedAt := binding.LastAppliedAt.UTC()
 			out.LastAppliedAt = &lastAppliedAt
 		}
+	}
+	if node, ok := s.store.Node(nodeID); ok && agentlevel.Withholds(node, model.AgentWithheldGuardReality) {
+		out.SnapshotStatus, out.DriftState = netGuardDriftWithheld, netGuardDriftWithheld
+		return out
 	}
 	snapshot, ok := s.store.GuardRealitySnapshot(nodeID)
 	if !ok {

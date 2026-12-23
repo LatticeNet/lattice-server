@@ -170,7 +170,7 @@ func (w *Watch) Evaluate(in Input) Outcome {
 		// Nodes leaves the disabled ones out, and a deleted node takes its
 		// incidents with it.
 		if _, watched := l.nodeNames[inc.NodeID]; !watched {
-			out.Endings = append(out.Endings, *retired(inc, "Its node is disabled."))
+			out.Endings = append(out.Endings, *retired(inc, "Its node is disabled or withholds its services."))
 			continue
 		}
 		if !l.gone(id, inc) {

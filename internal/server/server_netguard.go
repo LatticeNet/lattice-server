@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/netguard"
 	"github.com/LatticeNet/lattice-server/internal/network"
@@ -286,6 +287,9 @@ func (s *Server) handleNetGuardReview(w http.ResponseWriter, r *http.Request, p 
 		DriftState:  netGuardDriftState(input.Binding, reality.Reality),
 		ReplanInput: netGuardReplanInput{NodeID: nodeID},
 		Findings:    make([]netguard.Finding, 0),
+	}
+	if agentlevel.Withholds(snapshot.Node, model.AgentWithheldGuardReality) {
+		review.DriftState = netGuardDriftWithheld
 	}
 	if !snapshot.HasBinding {
 		review.Node.Source = netGuardSourceUnbound

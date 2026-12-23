@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 )
 
 func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
@@ -183,5 +184,12 @@ func TestBind(t *testing.T) {
 		if s.WorkloadID != want[s.ID] || (s.WorkloadID != "") != (s.Ownership == OwnershipDeclared) {
 			t.Errorf("%s: workload=%q ownership=%q, want workload %q", s.ID, s.WorkloadID, s.Ownership, want[s.ID])
 		}
+	}
+}
+
+func TestCoverageOfANodeThatWithholdsItsServices(t *testing.T) {
+	got := CoverageOf([]model.Node{{ID: "n", AgentWithheld: []string{model.AgentWithheldServices}}}, graph.NodeSnapshot{})
+	if len(got) != 1 || got[0].Status != CoverageWithheld {
+		t.Fatalf("coverage %+v", got)
 	}
 }

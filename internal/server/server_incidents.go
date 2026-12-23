@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -298,7 +299,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		name := nodeLabel(n)
 		// With the slack the sweep uses, so a fleet restarted after a crash
 		// does not list a pending node.offline for every node until it beats.
-		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+s.store.NodeLastSeenSlack(n.ID) {
+		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+agentlevel.Patience(n)+s.store.NodeLastSeenSlack(n.ID) {
 			delay, pages := nodeOfflineDelay(n)
 			if !pages || !now.Before(n.LastSeen.Add(delay)) {
 				continue
@@ -326,7 +327,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	}
 	for nodeID, rec := range s.store.SingBoxLivenessAll() {
 		n, ok := byID[nodeID]
-		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
+		if !ok || n.Disabled || agentlevel.Withholds(n, model.AgentWithheldInventory) || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
 			continue
 		}
 		if rec.State != serviceStateDown && rec.State != serviceStateRestarting {

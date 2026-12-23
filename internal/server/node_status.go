@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -93,11 +94,11 @@ func deriveNodeStatus(n model.Node, now time.Time, slack time.Duration, problems
 			reason = fmt.Sprintf("No report has arrived since enrollment at %s.", stamp(n.CreatedAt))
 		}
 		return nodeStatus{Status: NodeStatusNeverReported, Since: n.CreatedAt, Reason: reason}
-	case !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+slack:
+	case !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+agentlevel.Patience(n)+slack:
 		return nodeStatus{
 			Status: NodeStatusOffline,
 			Since:  n.LastSeen,
-			Reason: fmt.Sprintf("No report since %s; the control plane stops trusting a node after %s of silence.", stamp(n.LastSeen), nodeOfflineThreshold),
+			Reason: fmt.Sprintf("No report since %s; the control plane stops trusting a node after %s of silence.", stamp(n.LastSeen), nodeOfflineThreshold+agentlevel.Patience(n)),
 		}
 	}
 	if len(problems) > 0 {
@@ -135,12 +136,12 @@ func deriveNodeStatus(n model.Node, now time.Time, slack time.Duration, problems
 // degraded is what made one page disagree with another.
 func (s *Server) nodeDegradations(n model.Node, now time.Time) []degradation {
 	var out []degradation
-	if rec, ok := s.store.SingBoxLivenessRecord(n.ID); ok {
+	if rec, ok := s.store.SingBoxLivenessRecord(n.ID); ok && !agentlevel.Withholds(n, model.AgentWithheldInventory) {
 		if d, ok := singBoxDegradation(rec, n); ok {
 			out = append(out, d)
 		}
 	}
-	if snap, ok := s.store.GuardRealitySnapshot(n.ID); ok {
+	if snap, ok := s.store.GuardRealitySnapshot(n.ID); ok && !agentlevel.Withholds(n, model.AgentWithheldGuardReality) {
 		if d, ok := guardRealityDegradation(snap, now); ok {
 			out = append(out, d)
 		}

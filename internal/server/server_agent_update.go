@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -450,7 +451,7 @@ func (s *Server) evaluateAgentUpdatePolicies(now time.Time) {
 		// is cut on the first pass after the node is heard from again. An
 		// operator asking for a plan explicitly still gets one either way; only
 		// the automatic path defers.
-		if node, ok := s.store.Node(policy.NodeID); ok && nodeReachability(node) != ReachabilityOnline {
+		if node, ok := s.store.Node(policy.NodeID); ok && (nodeReachability(node) != ReachabilityOnline || agentlevel.Withholds(node, model.AgentWithheldTasks)) {
 			continue
 		}
 		if _, err := s.createAgentUpdateApproval(context.Background(), policy.NodeID, systemActorID, false, "auto", now); err != nil && !errors.Is(err, errAgentUpdateNoop) {

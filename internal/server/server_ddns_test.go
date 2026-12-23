@@ -151,7 +151,7 @@ func TestDDNSDelete(t *testing.T) {
 func TestDDNSRequiresScope(t *testing.T) {
 	_, handler, _ := newDDNSServer(t)
 	cookies, csrf := loginSession(t, handler)
-	mk := doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"ro","scopes":["node:read"]}`, cookies, csrf)
+	mk := doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"ro","scopes":["node:read"],"ttl_hours":24}`, cookies, csrf)
 	var tok struct {
 		Token string `json:"token"`
 	}

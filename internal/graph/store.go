@@ -527,6 +527,52 @@ func ValidateFactBatch(batch model.FactBatch) error {
 	return nil
 }
 
+// knownCollectors are the collectors an agent has or had. A batch from another
+// one is acknowledged and not stored, so an agent newer than this server keeps
+// quiet about it; once the server knows the name, the hash the agent sends next
+// asks for the full snapshot.
+var knownCollectors = map[string]bool{
+	"certs": true, "containers": true, "docker": true, "kernelnet": true,
+	"services": true, "sockmem": true, "units": true,
+}
+
+// expiredRetention is how long the rows of a collector stay after they
+// expired. Until then they answer "last seen then"; a collector that is quiet
+// for longer is gone from its node.
+const expiredRetention = 7 * 24 * time.Hour
+
+// dropGoneCollectors deletes the rows of the node's other collectors that are
+// past expiredRetention, and of those that are not known. It reads the few
+// collector_state rows of this node by index and deletes by source, never
+// scanning a table. A node that reports nothing keeps its rows.
+func dropGoneCollectors(ctx context.Context, tx *sql.Tx, nodeID, reporting string, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT source, collector, expires_at FROM collector_state WHERE node_id = ?`, nodeID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var gone []string
+	for rows.Next() {
+		var source, collector string
+		var expires int64
+		if err := rows.Scan(&source, &collector, &expires); err != nil {
+			return err
+		}
+		if collector != reporting && (!knownCollectors[collector] || expires < now.Add(-expiredRetention).Unix()) {
+			gone = append(gone, source)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, source := range gone {
+		if err := deleteSource(ctx, tx, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // IngestFactBatch atomically reconciles one collector's snapshot for a node.
 // When the incoming hash matches the stored hash for (node, collector), it
 // refreshes expiry timestamps without rewriting entity/edge/fact rows and sets
@@ -535,6 +581,9 @@ func ValidateFactBatch(batch model.FactBatch) error {
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
 	if err := ValidateFactBatch(batch); err != nil {
 		return model.FactBatchAck{}, err
+	}
+	if !knownCollectors[batch.Collector] {
+		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: batch.Hash}, nil
 	}
 	now := s.now().UTC()
 	observed := now
@@ -562,6 +611,9 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		}, nil
 	}
 
+	if err := dropGoneCollectors(ctx, tx, batch.NodeID, batch.Collector, now); err != nil {
+		return model.FactBatchAck{}, fmt.Errorf("graph: drop expired rows: %w", err)
+	}
 	// Before the unchanged-hash shortcut: an agent that was rolled back and
 	// upgraded again may resend the snapshot the server already holds.
 	if other, ok := replacedCollectors[batch.Collector]; ok {

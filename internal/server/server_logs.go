@@ -442,7 +442,7 @@ func (s *Server) handleAgentLogSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID = node.ID
-	if s.logStore == nil {
+	if s.logStore == nil || s.workCutOff(nodeID) {
 		writeJSON(w, http.StatusOK, map[string]any{"sources": []model.LogSource{}})
 		return
 	}

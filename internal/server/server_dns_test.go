@@ -285,7 +285,7 @@ func TestDNSDeploymentUpdatePreservesSecret(t *testing.T) {
 func TestDNSDeploymentRequiresScopeAndAllowlist(t *testing.T) {
 	_, handler, _ := newDNSServer(t)
 	cookies, csrf := loginSession(t, handler)
-	mk := doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"dns-n1","scopes":["dns:admin"],"server_allowlist":["n1"]}`, cookies, csrf)
+	mk := doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"dns-n1","scopes":["dns:admin"],"server_allowlist":["n1"],"ttl_hours":24}`, cookies, csrf)
 	var tok struct {
 		Token string `json:"token"`
 	}

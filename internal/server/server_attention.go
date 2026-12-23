@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -63,14 +64,17 @@ func (s *Server) evaluateAttention(now time.Time) {
 	}
 	st.evaluatedAt = now
 
-	// A disabled node is refused at the door; its last reports prove nothing.
-	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool { return n.Disabled })
+	// A disabled node is refused at the door, and one that withholds its
+	// services reports none: their last reports prove nothing.
+	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool {
+		return n.Disabled || agentlevel.Withholds(n, model.AgentWithheldServices)
+	})
 	var snap graph.NodeSnapshot
 	if s.graphStore != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), attentionReadTimeout)
 		defer cancel()
 		var err error
-		if snap, err = s.graphStore.NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
+		if snap, err = s.serviceHost().NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
 			s.logger.Printf("attention: %v", err)
 			return
 		}

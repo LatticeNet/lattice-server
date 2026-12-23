@@ -118,6 +118,7 @@ var incidentKinds = map[string]incidentKind{
 	// they hold monitor.down, and it never escalates.
 	EventPathDegraded: {recovery: EventPathRecovered, severity: incidentSeverityWarning, noun: "paths"},
 
+	EventPolicyChanged:      {recovery: EventPolicySettled, severity: incidentSeverityWarning, noun: "nodes"},
 	EventServiceFailed:      {recovery: EventServiceFixed, severity: incidentSeverityWarning, noun: "services"},
 	EventServiceCrashLoop:   {recovery: EventServiceStable, severity: incidentSeverityWarning, noun: "services"},
 	EventControlLost:        {recovery: EventControlRestored, severity: incidentSeverityCritical, noun: "protections"},
@@ -544,9 +545,9 @@ func (s *Server) evaluateIncidents(now time.Time) {
 	// The store's delete cascades remove a node's and a monitor's incidents;
 	// one this sweep finds anyway (written back by a sweep that read it just
 	// before the delete) is dropped here.
-	nodeExists := map[string]bool{}
+	nodes := map[string]model.Node{}
 	for _, n := range s.store.Nodes() {
-		nodeExists[n.ID] = true
+		nodes[n.ID] = n
 	}
 	monitors := map[string]model.Monitor{}
 	monitorKnown := map[string]bool{}
@@ -618,9 +619,19 @@ func (s *Server) evaluateIncidents(now time.Time) {
 		dirty := false
 		kind := incidentKinds[inc.Kind]
 
-		if inc.NodeID != "" && !nodeExists[inc.NodeID] {
+		node, nodeKnown := nodes[inc.NodeID]
+		if inc.NodeID != "" && !nodeKnown {
 			gone = append(gone, inc.ID)
 			continue
+		}
+		if inc.Active() {
+			if msg, closing := s.withheldIncidentClosing(inc, node); closing {
+				inc.State = store.IncidentStateResolved
+				inc.ResolvedAt = now
+				inc.RecoveryTitle, inc.RecoveryDetail, inc.RecoveryLine = msg.title, msg.detail, msg.line
+				resolveOwed(&inc)
+				dirty = true
+			}
 		}
 		// A monitor pair that no longer exists or is no longer assigned will
 		// never report again; its incident would stay open for good.

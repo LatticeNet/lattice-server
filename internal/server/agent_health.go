@@ -132,9 +132,12 @@ func (s *Server) forgetAgentHealth(nodeID string) {
 func (s *Server) agentHealthRecord(nodeID string) (agentHealthRecord, bool) {
 	b := &s.agentHealth
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	rec, ok := b.records[nodeID]
-	return rec, ok
+	b.mu.RUnlock()
+	if !ok || !s.store.EvidenceCounts(nodeID, model.AgentWithheldConfig, rec.receivedAt) {
+		return agentHealthRecord{}, false
+	}
+	return rec, true
 }
 
 func boundAgentHealth(h model.AgentHealth) model.AgentHealth {

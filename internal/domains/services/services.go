@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 )
 
@@ -32,6 +33,8 @@ const (
 	CoveragePartial = "partial"
 	CoverageStale   = "stale"
 	CoverageNever   = "never"
+	// CoverageWithheld: the node says that it does not report its services.
+	CoverageWithheld = "withheld"
 
 	// MaxReported is where an agent cuts one collector's list, because the
 	// graph refuses a batch of more than 512 entities. A list this long may be
@@ -188,7 +191,10 @@ func visibleNodes(host Host, visible func(nodeID string) bool) []model.Node {
 func read(ctx context.Context, host Host, nodes []model.Node) ([]Service, graph.NodeSnapshot, error) {
 	ids := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		ids = append(ids, n.ID)
+		// Rows from before the node began to withhold them say nothing now.
+		if !agentlevel.Withholds(n, model.AgentWithheldServices) {
+			ids = append(ids, n.ID)
+		}
 	}
 	snap, err := host.NodeSnapshot(ctx, ids, EntityKind)
 	if err != nil {
@@ -405,6 +411,10 @@ func CoverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 	}
 	out := make([]Coverage, 0, 2*len(nodes))
 	for _, n := range nodes {
+		if agentlevel.Withholds(n, model.AgentWithheldServices) {
+			out = append(out, Coverage{NodeID: n.ID, NodeName: n.EffectiveDisplayName(), Source: SourceUnits, Status: CoverageWithheld})
+			continue
+		}
 		for _, collector := range []string{SourceUnits, SourceContainers} {
 			rec, reported := sources[sourceKey{n.ID, collector}]
 			if !reported && collector == SourceContainers {

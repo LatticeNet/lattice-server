@@ -129,7 +129,7 @@ func TestNodeIPConfigHTTP(t *testing.T) {
 	}
 }
 
-func TestNodeIPConfigScriptObeysTaskExecutionKillSwitch(t *testing.T) {
+func TestNodeIPConfigStaysAsItIsWhileOrdersAreStopped(t *testing.T) {
 	handler, st := newTaskExecutionDisabledTestServer(t)
 	cookies, csrf := loginSession(t, handler)
 	enrollNamedNodeToken(t, handler, cookies, csrf, "node-a", "Node A")
@@ -141,7 +141,7 @@ func TestNodeIPConfigScriptObeysTaskExecutionKillSwitch(t *testing.T) {
 	if script.StatusCode != http.StatusConflict {
 		t.Fatalf("script ip-config under kill switch status = %d, want 409", script.StatusCode)
 	}
-	if code := errorCodeFromHTTPResponse(t, script); code != apiErrorTaskExecutionDisabled {
+	if code := errorCodeFromHTTPResponse(t, script); code != apiErrorCutoffActive {
 		t.Fatalf("script ip-config under kill switch code = %q", code)
 	}
 	if n, _ := st.Node("node-a"); n.IPConfig != nil {
@@ -155,11 +155,11 @@ func TestNodeIPConfigScriptObeysTaskExecutionKillSwitch(t *testing.T) {
 		`{"node_id":"node-a","mode":"static","static_ipv4":"203.0.113.7"}`,
 		cookies, csrf)
 	defer static.Body.Close()
-	if static.StatusCode != http.StatusOK {
-		t.Fatalf("static ip-config should remain allowed under kill switch: %d", static.StatusCode)
+	if static.StatusCode != http.StatusConflict {
+		t.Fatalf("static ip-config while orders are stopped = %d, want 409", static.StatusCode)
 	}
-	if n, _ := st.Node("node-a"); n.IPConfig == nil || n.IPConfig.Mode != model.NodeIPModeStatic {
-		t.Fatalf("static ip-config not stored under kill switch: %+v", n.IPConfig)
+	if n, _ := st.Node("node-a"); n.IPConfig != nil {
+		t.Fatalf("the setting changed: %+v", n.IPConfig)
 	}
 }
 

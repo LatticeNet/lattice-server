@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/boltmmap"
 	"github.com/LatticeNet/lattice-server/internal/secret"
@@ -757,6 +758,21 @@ func (bs *BoltStateStore) importState(st State, subscriptionAuthorityInitialized
 		if err := putBoltProbeTargets(tx, persist.ProbeTargets); err != nil {
 			return err
 		}
+		if err := putBoltTokenAccess(tx, persist.TokenAccess); err != nil {
+			return err
+		}
+		if err := putBoltNewerState(tx, persist.newerState); err != nil {
+			return err
+		}
+		if err := putBoltCutoff(tx, persist.Cutoff); err != nil {
+			return err
+		}
+		if err := putBoltNodeMap(tx, boltKeyAcceptedAgentLevels, persist.AcceptedAgentLevels); err != nil {
+			return err
+		}
+		if err := putBoltNodeMap(tx, boltKeyReportedAgain, persist.ReportedAgain); err != nil {
+			return err
+		}
 		if err := putMap(tx, boltBucketKV, persist.KV); err != nil {
 			return err
 		}
@@ -1087,6 +1103,19 @@ func (bs *BoltStateStore) exportState(migrate, includeAudit bool) (State, error)
 		}
 		st.EvidenceSettings = evidence
 		if err := readBoltProbeTargets(tx, st.ProbeTargets); err != nil {
+			return err
+		}
+		if st.TokenAccess, err = readBoltTokenAccess(tx); err != nil {
+			return err
+		}
+		st.newerState = readBoltNewerState(tx)
+		if st.Cutoff, err = readBoltCutoff(tx); err != nil {
+			return err
+		}
+		if st.AcceptedAgentLevels, err = readBoltNodeMap[agentlevel.Accepted](tx, boltKeyAcceptedAgentLevels); err != nil {
+			return err
+		}
+		if st.ReportedAgain, err = readBoltNodeMap[agentlevel.Again](tx, boltKeyReportedAgain); err != nil {
 			return err
 		}
 		if err := readMap(tx, boltBucketKV, st.KV); err != nil {

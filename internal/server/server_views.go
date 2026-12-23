@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/sshguard"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -96,19 +97,37 @@ func toApprovalView(a model.Approval) approvalView {
 		action = agentUpdateApprovalDisplayAction(a.Action)
 	}
 	stale, staleCode := approvalStaleMetadata(a)
+	plan := approvalShownPlan(a)
 	return approvalView{
 		ID: a.ID, NodeID: a.NodeID, Plugin: a.Plugin, Action: action,
 		// Reason is derived at read time (never migrated into stored rows) so
 		// pre-reason approvals also answer a human-readable sentence.
-		Plan: a.Plan, PlanSHA256: approvalPlanSHA256(a.Plan), Status: a.Status, Reason: approvalDisplayReason(a), Stale: stale, StaleCode: staleCode, ActorID: approvalActorView(a.ActorID),
+		Plan: plan, PlanSHA256: approvalPlanSHA256(plan), Status: a.Status, Reason: approvalDisplayReason(a), Stale: stale, StaleCode: staleCode, ActorID: approvalActorView(a.ActorID),
 		ApprovedBy: a.ApprovedBy, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		PluginVersion: a.PluginVersion, ArtifactDigest: a.ArtifactDigest,
 		Service: a.Service, Method: a.Method, Targets: a.Targets,
 	}
 }
 
-// approvalPlanSHA256 is the hex sha256 of the plan text, the same value the
-// approve endpoint checks plan_sha256 against.
+// approvalShownPlan is the plan as every reader gets it: the stored text,
+// without the ports of a knock sequence. The knock reveal endpoint is the one
+// place that shows those.
+func approvalShownPlan(a model.Approval) string {
+	if a.Plugin != sshGuardPlugin {
+		return a.Plan
+	}
+	return sshguard.MaskKnockSequence(a.Plan)
+}
+
+// approvalPlanMatches reports whether digest is the plan's: of the text the
+// reviewer was shown or of the stored text. The plan of an approval is never
+// rewritten, so both name the same bytes to apply.
+func approvalPlanMatches(a model.Approval, digest string) bool {
+	return strings.EqualFold(digest, approvalPlanSHA256(approvalShownPlan(a))) || strings.EqualFold(digest, approvalPlanSHA256(a.Plan))
+}
+
+// approvalPlanSHA256 is the hex sha256 of a plan text. A view carries the hash
+// of the text it shows, which the approve endpoint accepts as plan_sha256.
 func approvalPlanSHA256(plan string) string {
 	sum := sha256.Sum256([]byte(plan))
 	return hex.EncodeToString(sum[:])

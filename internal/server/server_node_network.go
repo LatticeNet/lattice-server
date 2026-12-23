@@ -400,7 +400,7 @@ func (s *Server) nodeNetworkInbound(p principal, node model.Node, binding model.
 			}
 			in.SecurityGroups = append(in.SecurityGroups, sg)
 		}
-		in.DriftState = netGuardDriftState(binding, reality)
+		in.DriftState = netGuardDriftOf(node, binding, reality)
 	}
 	// The node group is named, and given at all, only to a reader of node
 	// groups; without it the derived group still shows, with its state.
@@ -801,7 +801,7 @@ func (s *Server) nodeNetworkGuardTable(p principal, node model.Node, binding mod
 			{Kind: ownerSelfDNS, State: ownerRefused},
 			{Kind: ownerLegacyFirewall, State: ownerRefused},
 		}
-		table.DriftState = netGuardDriftState(binding, reality)
+		table.DriftState = netGuardDriftOf(node, binding, reality)
 	} else {
 		netguardState := ownerIdle
 		if hasBinding {

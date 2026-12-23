@@ -265,6 +265,26 @@ func (s *Server) beaconSourceAllow(n model.Node) []string {
 	return slices.Compact(out)
 }
 
+// beaconLintPortTaken is the one answer for every port the beacon cannot have.
+// Who may plan a beacon need not be who may see what holds the port.
+const beaconLintPortTaken = "port_taken"
+
+// beaconPortTaken reports whether sing-box, sshd, SSH Guard or WireGuard needs
+// the port on the node.
+func (s *Server) beaconPortTaken(node model.Node, port int, now time.Time) bool {
+	for _, inv := range s.liveSingBoxInventories(now) {
+		if inv.NodeID == node.ID && slices.ContainsFunc(inv.Nodes, func(line model.SingBoxNode) bool { return strings.TrimSpace(line.Port) == strconv.Itoa(port) }) {
+			return true
+		}
+	}
+	if reality := s.guardRealityForLint(node.ID); reality != nil && reality.SSHD != nil && slices.Contains(reality.SSHD.Ports, port) {
+		return true
+	}
+	knock := s.sshGuardKnockStateIn(node.ID, s.store.Approvals())
+	return port == 22 || port == knock.SSHPort || port == node.WireGuardPort ||
+		slices.Contains(knock.Sequence.Ports, port) || slices.Contains(knock.Sequence.PreviousPorts, port) || slices.Contains(knock.GatedPorts, port)
+}
+
 // beaconLint judges a plan's settings against what the node is known to
 // listen on. Port conflicts block; the rest warn.
 func (s *Server) beaconLint(node model.Node, plan model.BeaconPlan, now time.Time) []model.BeaconFinding {
@@ -279,31 +299,8 @@ func (s *Server) beaconLint(node model.Node, plan model.BeaconPlan, now time.Tim
 	warn := func(code, msg string) {
 		findings = append(findings, model.BeaconFinding{Code: code, Severity: model.BeaconFindingWarn, Message: msg})
 	}
-	for _, inv := range s.liveSingBoxInventories(now) {
-		if inv.NodeID != node.ID {
-			continue
-		}
-		for _, line := range inv.Nodes {
-			if p, err := strconv.Atoi(strings.TrimSpace(line.Port)); err == nil && p == port {
-				block(model.BeaconLintPortSingBox, fmt.Sprintf("sing-box inbound %q listens on port %d", line.Name, port))
-			}
-		}
-	}
-	if reality := s.guardRealityForLint(node.ID); reality != nil && reality.SSHD != nil && slices.Contains(reality.SSHD.Ports, port) {
-		block(model.BeaconLintPortSSH, fmt.Sprintf("sshd listens on port %d", port))
-	}
-	if port == 22 {
-		block(model.BeaconLintPortSSH, "port 22 is SSH")
-	}
-	knock := s.sshGuardKnockStateIn(node.ID, s.store.Approvals())
-	if knock.SSHPort == port {
-		block(model.BeaconLintPortSSH, fmt.Sprintf("SSH Guard moved sshd to port %d", port))
-	}
-	if slices.Contains(knock.Sequence.Ports, port) || slices.Contains(knock.Sequence.PreviousPorts, port) || slices.Contains(knock.GatedPorts, port) {
-		block(model.BeaconLintPortKnock, fmt.Sprintf("port %d is in the node's knock sequence or behind its knock", port))
-	}
-	if node.WireGuardPort == port {
-		block(model.BeaconLintPortWireGuard, fmt.Sprintf("WireGuard listens on port %d", port))
+	if s.beaconPortTaken(node, port, now) {
+		block(beaconLintPortTaken, fmt.Sprintf("the beacon cannot use port %d on this node; choose another one", port))
 	}
 	if wg := strings.TrimSpace(node.WireGuardIP); wg != "" {
 		if host := strings.SplitN(wg, "/", 2)[0]; host == plan.Beacon.Bind {
@@ -539,8 +536,8 @@ func (s *Server) beaconApprove(ctx context.Context, p principal, approval model.
 		return approval, &approvalDecisionError{status: http.StatusBadRequest, err: apiError(model.APIErrorBadRequest,
 			"a node.beacon plan with NetGuard rules must queue its apply task: approve with queue_apply")}
 	}
-	if companion && s.taskExecutionDisabled {
-		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(apiErrorTaskExecutionDisabled, errTaskExecutionDisabled.Error()), taskExecutionDisabled: true}
+	if s.workCutOff(approval.NodeID) {
+		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(apiErrorCutoffActive, "orders are stopped: nodes keep the settings they have until orders are allowed again")}
 	}
 	if companion && !s.agentHasCapability(approval.NodeID, netGuardManagedSHACapability) {
 		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorBadRequest,
@@ -718,6 +715,9 @@ func (s *Server) handleBeaconRotate(w http.ResponseWriter, r *http.Request, p pr
 		return
 	}
 	if !s.requireNodeScope(w, p, "monitor:admin", req.NodeID) || !s.requireNodeScope(w, p, "node:admin", req.NodeID) {
+		return
+	}
+	if s.refuseFrozenSetting(w, p, s.store.ResolveNodeID(req.NodeID), "beacon.rotate", nil) {
 		return
 	}
 	t, err := s.beaconRotate(req.NodeID, s.now())

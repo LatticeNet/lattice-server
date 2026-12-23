@@ -1374,6 +1374,7 @@ func toProxyUserView(user model.ProxyUser) proxyUserView {
 }
 
 func (s *Server) toProxyNodeProfileView(profile model.ProxyNodeProfile) proxyNodeProfileView {
+	profile = s.withReportedCollector(profile)
 	nodeName := ""
 	if node, ok := s.store.Node(profile.NodeID); ok {
 		nodeName = node.Name
@@ -1414,6 +1415,7 @@ func (s *Server) toProxyNodeProfileView(profile model.ProxyNodeProfile) proxyNod
 }
 
 func (s *Server) toProxyUsageSnapshotView(snapshot model.ProxyUsageSnapshot) proxyUsageSnapshotView {
+	snapshot = s.withReportedSnapshotCollector(snapshot)
 	nodeName := ""
 	if node, ok := s.store.Node(snapshot.NodeID); ok {
 		nodeName = node.Name
@@ -2339,15 +2341,12 @@ func (s *Server) requireGlobalProxyScope(w http.ResponseWriter, p principal, sco
 	if !principalHasNodeRestriction(p) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.scope",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "global proxy objects require an unrestricted server allowlist",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.scope",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "global proxy objects require an unrestricted server allowlist",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false

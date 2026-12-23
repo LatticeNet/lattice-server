@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/netguard"
 	"github.com/LatticeNet/lattice-server/internal/network"
@@ -283,7 +284,7 @@ func (s *Server) handleNetGuardReview(w http.ResponseWriter, r *http.Request, p 
 		Node:        view,
 		Reality:     reality,
 		Suggestions: suggestions,
-		DriftState:  netGuardDriftState(input.Binding, reality.Reality),
+		DriftState:  netGuardDriftOf(snapshot.Node, input.Binding, reality.Reality),
 		ReplanInput: netGuardReplanInput{NodeID: nodeID},
 		Findings:    make([]netguard.Finding, 0),
 	}
@@ -376,6 +377,14 @@ func (s *Server) netGuardPreview(input netguard.CompileInput, reality *model.Gua
 	return ruleset, findings, nil
 }
 
+// netGuardDriftOf is the drift every answer about node gives.
+func netGuardDriftOf(node model.Node, binding model.NodeGuardBinding, reality *model.GuardNodeReality) string {
+	if agentlevel.Withholds(node, model.AgentWithheldGuardReality) {
+		return netGuardDriftWithheld
+	}
+	return netGuardDriftState(binding, reality)
+}
+
 func netGuardDriftState(binding model.NodeGuardBinding, reality *model.GuardNodeReality) string {
 	if reality == nil || strings.TrimSpace(binding.AppliedTableSHA) == "" || strings.TrimSpace(reality.ManagedSHA) == "" {
 		return netGuardDriftUnknown
@@ -424,15 +433,12 @@ func (s *Server) requireGlobalNetGuardScope(w http.ResponseWriter, p principal, 
 	if !principalHasNodeRestriction(p) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.scope",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "global netguard objects require an unrestricted server allowlist",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.scope",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "global netguard objects require an unrestricted server allowlist",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false

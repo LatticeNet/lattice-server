@@ -100,6 +100,11 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		node.LatticeIdentityUUID = identity
 	}
+	if s.workCutOff(node.ID) {
+		s.noteBeaconEgress(node.ID, s.clientIP(r))
+		writeJSON(w, http.StatusOK, s.cutOffAgentConfig(node, s.now()))
+		return
+	}
 	collect := node.AgentDebug.Enabled && node.AgentDebug.Collect && s.logStore != nil
 	// The beacon companion admits a source's egress address when it is not
 	// one of the node's pinned ones (design 29 D12), as seen here.
@@ -116,7 +121,7 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request) {
 			MaxBatchLines: defaultAgentDebugMaxBatchLines,
 		},
 		TerminalTransport: normalizeNodeTerminalTransport(node.TerminalTransport),
-		IPConfig:          s.agentIPConfig(node.IPConfig),
+		IPConfig:          s.agentIPConfig(node.ID, node.IPConfig),
 		Beacon:            s.agentBeaconConfig(node, s.now()),
 		// The agent update prefetch (design 31, S4), always present so the
 		// agent can tell this server from one that predates it.
@@ -124,8 +129,8 @@ func (s *Server) handleAgentConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) agentIPConfig(cfg *model.NodeIPConfig) *model.NodeIPConfig {
-	if s.taskExecutionDisabled && cfg != nil && cfg.Mode == model.NodeIPModeScript {
+func (s *Server) agentIPConfig(nodeID string, cfg *model.NodeIPConfig) *model.NodeIPConfig {
+	if cfg != nil && cfg.Mode == model.NodeIPModeScript && s.workCutOff(nodeID) {
 		return nil
 	}
 	return cfg
@@ -214,6 +219,8 @@ func (s *Server) handleNodeIPConfig(w http.ResponseWriter, r *http.Request, p pr
 		StaticIPv6 string   `json:"static_ipv6"`
 		Resolvers  []string `json:"resolvers"`
 		Script     string   `json:"script"`
+		// StepUpGrant is asked for in script mode only.
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -236,23 +243,14 @@ func (s *Server) handleNodeIPConfig(w http.ResponseWriter, r *http.Request, p pr
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if s.refuseFrozenSetting(w, p, node.ID, "node.ip.config", nodeIPConfigAuditMetadata(cfg)) {
+		return
+	}
 	if cfg != nil && cfg.Mode == model.NodeIPModeScript {
-		if !s.requireNodeScope(w, p, "network:plan", req.NodeID) {
+		if !s.requireNodeScope(w, p, "network:plan", req.NodeID) ||
+			!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "node.ip.config", Scope: "node:admin", Metadata: nodeIPConfigAuditMetadata(cfg)}) {
 			return
 		}
-	}
-	if s.taskExecutionDisabled && cfg != nil && cfg.Mode == model.NodeIPModeScript {
-		s.recordPrincipalAudit(p, model.AuditEvent{
-			ID:       id.New("audit"),
-			NodeID:   node.ID,
-			Action:   "node.ip.config",
-			Scope:    "node:admin",
-			Decision: "deny",
-			Reason:   errTaskExecutionDisabled.Error(),
-			Metadata: nodeIPConfigAuditMetadata(cfg),
-		})
-		writeTaskExecutionDisabled(w)
-		return
 	}
 	if cfg != nil {
 		cfg.UpdatedAt = s.now().UTC()

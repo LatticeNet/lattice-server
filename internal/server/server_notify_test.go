@@ -163,6 +163,7 @@ func TestNotifyChannelRejectsBadConfig(t *testing.T) {
 type captureNotify struct {
 	mu     sync.Mutex
 	titles []string
+	bodies []string
 }
 
 func (c *captureNotify) hook() func(string, string) {
@@ -170,6 +171,7 @@ func (c *captureNotify) hook() func(string, string) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.titles = append(c.titles, title)
+		c.bodies = append(c.bodies, body)
 	}
 }
 

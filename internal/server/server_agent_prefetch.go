@@ -123,7 +123,7 @@ func (s *Server) agentPrefetchPlanFor(node model.Node, fresh bool) agentPrefetch
 		}
 		open = append(open, candidate{approval: approval, payload: payload})
 	}
-	if len(open) == 0 || s.taskExecutionDisabled {
+	if len(open) == 0 || s.workCutOff(node.ID) {
 		return plan
 	}
 	// Only an approved plan can have a task. Any leased one means an update

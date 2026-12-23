@@ -118,6 +118,34 @@ func (l *Limiter) AllowN(key string, n float64) bool {
 	return false
 }
 
+// Refund returns one token to key, for a caller that charges an attempt before
+// it knows the outcome and charges only failures. Charging first keeps
+// concurrent attempts inside the budget.
+func (l *Limiter) Refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.buckets[key]; ok {
+		b.tokens = min(b.tokens+1, l.burst)
+	}
+}
+
+// RetryAfter reports how long until Allow(key) would succeed, without
+// consuming anything. Zero means now.
+func (l *Limiter) RetryAfter(key string) time.Duration {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[key]
+	if !ok {
+		return 0
+	}
+	tokens := b.tokens + max(now.Sub(b.lastFill).Seconds(), 0)*l.rate
+	if tokens >= 1 {
+		return 0
+	}
+	return time.Duration((1 - tokens) / l.rate * float64(time.Second))
+}
+
 // Len returns the number of currently tracked buckets. Primarily for tests.
 func (l *Limiter) Len() int {
 	l.mu.Lock()

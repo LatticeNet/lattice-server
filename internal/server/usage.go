@@ -99,7 +99,7 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 	// by-node + per-(node,user) rows from the latest snapshot per node.
 	profilesByNode := map[string]model.ProxyNodeProfile{}
 	for _, prof := range s.store.ProxyNodeProfiles() {
-		profilesByNode[prof.NodeID] = prof
+		profilesByNode[prof.NodeID] = s.withReportedCollector(prof)
 	}
 	collectorSeen := map[string]bool{}
 	for _, snap := range s.store.ProxyUsageSnapshots() {
@@ -155,6 +155,7 @@ func (s *Server) buildUsage() (byUser []UsageByUser, byNode []UsageByNode, rows 
 		// later turned singbox_discover off with no explicit usage source is
 		// silent rather than "ok".
 		prof, hasProf := profilesByNode[snap.NodeID]
+		snap = s.withReportedSnapshotCollector(snap)
 		rt := s.agentRuntimeSnapshot(snap.NodeID)
 		collectorDisabled := rt != nil && !rt.SingBoxDiscover &&
 			strings.TrimSpace(rt.ProxyUsageFile) == "" &&

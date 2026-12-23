@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
+	"github.com/LatticeNet/lattice-server/internal/cutoff"
 	"github.com/LatticeNet/lattice-server/internal/groups"
 	"github.com/LatticeNet/lattice-server/internal/secret"
 	"github.com/LatticeNet/lattice-server/internal/selfdns"
@@ -152,6 +154,20 @@ type State struct {
 	// ProbeTargets are the operator's saved outbound probe targets
 	// (probe_targets.go), keyed by id. Written only on an edit.
 	ProbeTargets map[string]ProbeTarget `json:"probe_targets,omitempty"`
+	// TokenAccess is where API tokens may be used and were last used
+	// (token_access.go), keyed by token id.
+	TokenAccess map[string]TokenAccess `json:"token_access,omitempty"`
+	// Cutoff holds the switches that stop work for the fleet or for a node
+	// (cutoff.go).
+	Cutoff cutoff.Record `json:"cutoff,omitzero"`
+	// AcceptedAgentLevels is what the operator accepted that each node
+	// withholds (agent_level.go), keyed by node id.
+	AcceptedAgentLevels map[string]agentlevel.Accepted `json:"accepted_agent_levels,omitempty"`
+	// ReportedAgain is when each node last began to report an item it had
+	// withheld (evidence.go), keyed by node id.
+	ReportedAgain map[string]agentlevel.Again `json:"reported_again,omitempty"`
+	// newerState is carried and not read (newer_state.go).
+	newerState
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.
@@ -366,6 +382,11 @@ type Store struct {
 	// changed nothing moved a clock in memory without a write, cleared by the
 	// next committed write, and written by Close. Guarded by mu.
 	clocksUnflushed bool
+	// leaseHold is set by SetLeaseHold.
+	leaseHold func() bool
+	// tokenUseWrittenAt is when a token's use last wrote the state
+	// (token_access.go).
+	tokenUseWrittenAt map[string]time.Time
 	// loadedLastSeen is each node's LastSeen as Open read it from the state
 	// file. While a node's LastSeen still equals it, the node has not beaten
 	// in this process and the value is a lower bound (NodeLastSeenDiskLag).
@@ -1684,6 +1705,7 @@ func (s *Store) DeleteToken(id string) (model.Token, bool, error) {
 		return model.Token{}, false, nil
 	}
 	delete(s.state.Tokens, id)
+	delete(s.state.TokenAccess, id)
 	return t, true, s.Save()
 }
 
@@ -1736,7 +1758,7 @@ func (s *Store) CountWildcardAdmins(excludeID string) int {
 // revoked. Used when deleting a user: bearer tokens are validated by hash +
 // RevokedAt and ignore the user's SecurityEpoch, so they must be revoked
 // explicitly or they outlive the account. Returns the count revoked.
-func (s *Store) RevokeTokensByActor(actorID string) int {
+func (s *Store) RevokeTokensByActor(actorID string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -1749,9 +1771,32 @@ func (s *Store) RevokeTokensByActor(actorID string) int {
 		}
 	}
 	if n > 0 {
-		_ = s.Save()
+		return n, s.Save()
 	}
-	return n
+	return 0, nil
+}
+
+// DeleteSessionsExcept drops every live cookie session but keepID and returns
+// how many it dropped.
+func (s *Store) DeleteSessionsExcept(keepID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	var errs []error
+	for id := range s.state.Sessions {
+		if id == keepID {
+			continue
+		}
+		delete(s.state.Sessions, id)
+		n++
+		if s.runtimeBoltHot != nil {
+			errs = append(errs, s.runtimeBoltHot.DeleteSession(id))
+		}
+	}
+	if n > 0 && s.runtimeBoltHot == nil {
+		errs = append(errs, s.Save())
+	}
+	return n, errors.Join(errs...)
 }
 
 // DeleteSessionsByActor drops all live cookie sessions for actorID. Used on user
@@ -2081,7 +2126,7 @@ func (s *Store) MarkStaleNodesOffline(threshold time.Duration, now time.Time, ca
 		// the truth by NodeLastSeenDiskLag after a crash, so it is judged
 		// with that much more patience. Without it, the sweep that runs at
 		// start, before any agent can beat, marked a beating fleet offline.
-		if n.Online && !n.LastSeen.IsZero() && now.Sub(n.LastSeen) > threshold+s.lastSeenSlackLocked(n) {
+		if n.Online && !n.LastSeen.IsZero() && now.Sub(n.LastSeen) > threshold+agentlevel.Patience(n)+s.lastSeenSlackLocked(n) {
 			n.Online = false
 			s.state.Nodes[nodeID] = n
 			flipped = append(flipped, n)
@@ -2383,6 +2428,9 @@ func (s *Store) leaseTaskDeliveries(nodeID string, limit int, plugin, action str
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	out := []TaskDelivery{}
+	if s.leasesStoppedLocked(nodeID) {
+		return out, nil
+	}
 	stateChanged := false
 	staged := s.state
 	staged.Tasks = make(map[string]model.Task, len(s.state.Tasks))
@@ -2701,7 +2749,12 @@ func (s *Store) leaseTaskDeliveries(nodeID string, limit int, plugin, action str
 }
 
 func lineChainFirstLeaseFailureAudit(approval model.Approval, task model.Task, at time.Time, reason string) model.AuditEvent {
-	code := "line_chain_inputs_changed"
+	return lineChainNotStartedAudit(approval, task, at, "line_chain_inputs_changed", reason)
+}
+
+// lineChainNotStartedAudit records an approved line chain change that no node
+// was ever handed, and why.
+func lineChainNotStartedAudit(approval model.Approval, task model.Task, at time.Time, code, reason string) model.AuditEvent {
 	digest := sha256.Sum256([]byte("failed\x00" + approval.ID + "\x00" + task.ID + "\x00" + code))
 	metadata := map[string]string{"approval_id": approval.ID, "task_id": task.ID, "artifact_sha256": approval.ArtifactDigest, "error_code": code}
 	return model.AuditEvent{ID: "audit_linechain_" + fmt.Sprintf("%x", digest[:16]), At: at, ActorID: task.ActorID, TokenID: task.TokenID,

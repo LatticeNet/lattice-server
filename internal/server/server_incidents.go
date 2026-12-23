@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -98,7 +99,8 @@ func (s *Server) incidentVisibleTo(p principal, inc store.Incident) bool {
 // it comes from: units and certificates need node:read (GET /api/services and
 // /api/cleanup), the SSH gate the scopes of /api/sshguard/status, and the inbound
 // firewall netguard:read. What is left says that something is wrong on the node,
-// and how badly.
+// and how badly. An incident of a kind that only a newer server knows, which is
+// there after a rollback, is taken for one about a unit.
 func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store.Incident {
 	scopes := []string{"node:read"}
 	switch inc.Kind {
@@ -109,7 +111,11 @@ func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store
 			scopes = []string{"netguard:read"}
 		}
 	default:
-		return inc
+		// The kinds above name something on a node, the other known ones do not. A
+		// kind that is not known was written by a newer server.
+		if _, known := incidentKinds[inc.Kind]; known {
+			return inc
+		}
 	}
 	if !slices.ContainsFunc(scopes, func(scope string) bool { return !rbac.Allows(p.Principal, scope, inc.NodeID) }) {
 		return inc
@@ -121,10 +127,14 @@ func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store
 	}
 	inc.Key = incidentKey(inc.Kind, inc.NodeID, "", "")
 	inc.Subject = nodeName
-	inc.Title = notifyCatalogueLookup(inc.Kind, false).Description + ": " + nodeName
+	open, over := "Incident", "Incident resolved"
+	if kind, known := incidentKinds[inc.Kind]; known {
+		open, over = notifyCatalogueLookup(inc.Kind, false).Description, notifyCatalogueLookup(kind.recovery, false).Description
+	}
+	inc.Title = open + ": " + nodeName
 	inc.Detail, inc.Line = "", ""
 	if inc.RecoveryTitle != "" {
-		inc.RecoveryTitle = notifyCatalogueLookup(incidentKinds[inc.Kind].recovery, false).Description + ": " + nodeName
+		inc.RecoveryTitle = over + ": " + nodeName
 	}
 	inc.RecoveryDetail, inc.RecoveryLine = "", ""
 	return inc
@@ -278,7 +288,11 @@ func (s *Server) nodeNames() map[string]string {
 // UpdatedAt (zero when the next probe decides).
 func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	var out []store.Incident
+	byID := map[string]model.Node{}
 	pending := func(inc store.Incident, opensAt time.Time) {
+		if item, ok := incidentEvidence[inc.Kind]; ok && agentlevel.Withholds(byID[inc.NodeID], item) {
+			return
+		}
 		if _, ok := s.store.ActiveIncident(inc.Key); ok {
 			return
 		}
@@ -289,16 +303,17 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		out = append(out, inc)
 	}
 	nodes := s.store.Nodes()
-	byID := make(map[string]model.Node, len(nodes))
 	for _, n := range nodes {
 		byID[n.ID] = n
+	}
+	for _, n := range nodes {
 		if n.Disabled || n.LastSeen.IsZero() {
 			continue
 		}
 		name := nodeLabel(n)
 		// With the slack the sweep uses, so a fleet restarted after a crash
 		// does not list a pending node.offline for every node until it beats.
-		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+s.store.NodeLastSeenSlack(n.ID) {
+		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+agentlevel.Patience(n)+s.store.NodeLastSeenSlack(n.ID) {
 			delay, pages := nodeOfflineDelay(n)
 			if !pages || !now.Before(n.LastSeen.Add(delay)) {
 				continue

@@ -111,6 +111,9 @@ func (s *Server) handleStorageBuckets(w http.ResponseWriter, r *http.Request, p 
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		if refuseReservedKVBucket(w, kind, bucket.Name) {
+			return
+		}
 		if existing, ok := s.store.StorageBucket(kind, bucket.Name); ok {
 			bucket.ID = existing.ID
 			bucket.CreatedAt = existing.CreatedAt
@@ -158,6 +161,9 @@ func (s *Server) handleStorageBindings(w http.ResponseWriter, r *http.Request, p
 		binding, err := normalizeStorageBinding(kind, req.ID, req.Bucket, req.Hostname, req.PathPrefix, req.Enabled)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if refuseReservedKVBucket(w, kind, binding.Bucket) {
 			return
 		}
 		if _, ok := s.store.StorageBucket(kind, binding.Bucket); !ok {
@@ -322,7 +328,21 @@ func (s *Server) handleRevokeStorageToken(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, toStorageTokenView(token))
 }
 
+// refuseReservedKVBucket keeps the buckets of the server's own typed state out
+// of buckets and bindings, as the KV API does.
+func refuseReservedKVBucket(w http.ResponseWriter, kind, bucket string) bool {
+	if kind != model.StorageKindKV || !reservedLineSecretKVBucket(bucket) {
+		return false
+	}
+	writeError(w, http.StatusForbidden, apiError(model.APIErrorForbidden, "bucket is reserved for typed private state"))
+	return true
+}
+
 func (s *Server) serveKVBinding(w http.ResponseWriter, r *http.Request, record publishingRecord) {
+	if reservedLineSecretKVBucket(record.Bucket) {
+		http.NotFound(w, r)
+		return
+	}
 	key, ok := record.objectPath(r.URL.Path)
 	if !ok {
 		http.NotFound(w, r)

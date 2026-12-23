@@ -523,7 +523,7 @@ func (s *Server) traceSessionNodes(sess model.TraceSession) []string {
 func (s *Server) pushTraceConfig(nodeIDs []string) {
 	for _, nodeID := range nodeIDs {
 		cfg, err := s.traceAgentConfig(nodeID)
-		if err != nil {
+		if err != nil || s.workCutOff(nodeID) {
 			continue
 		}
 		s.agentControlHub.notifyTraceConfig(nodeID, cfg)
@@ -788,7 +788,7 @@ func (s *Server) handleAgentTraceConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	nodeID = node.ID
-	if s.traceStore == nil {
+	if s.traceStore == nil || s.workCutOff(nodeID) {
 		// Tracing off means "collect nothing", expressed as a disabled policy
 		// rather than an error, so an older or newer agent behaves the same.
 		writeJSON(w, http.StatusOK, model.TraceAgentConfig{
@@ -1208,7 +1208,7 @@ func (s *Server) noteTraceCoreGeneration(nodeID string, batch model.TraceBatch) 
 		// First sighting is not a restart, it is the agent introducing itself.
 		return
 	}
-	s.recordAudit(model.AuditEvent{
+	s.recordNodeReport(model.AuditEvent{
 		ID:     id.New("audit"),
 		NodeID: nodeID,
 		Action: "trace.core.restart",

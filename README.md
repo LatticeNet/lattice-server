@@ -304,6 +304,21 @@ Use the compose file and deployment guide in the umbrella repository:
   TOTP; all other session-backed APIs return the stable `mfa_required` error
   until enrollment is complete. Bearer PAT automation is not an interactive
   session and is not gated by this policy.
+- An operator who has lost every second factor gets back in on the server's
+  machine: stop the server, run
+  `lattice-server second-factor remove -user <name> -data <state.json>` with the
+  `-runtime-bolt-hot-store` and `-master-key-file` values the server uses, and
+  start it again. The password stays, the account's sessions end, and the audit
+  log records it. The command refuses while a server uses the state.
+- `POST /api/security/cutoff` stops the orders of the control plane for one node
+  or for the fleet, and `DELETE` allows them again: services keep running and
+  reports are accepted. Tasks that waited are cancelled when orders are allowed
+  again, unless the request sets `keep_waiting`. A file named `cutoff` in the data
+  directory does the same for the fleet while it exists.
+- Orders are stopped and somebody else holds a session: create that `cutoff`
+  file as root on the server's machine. It ends every session, theirs included.
+  Sign in, change the password with `revoke_tokens`, remove the file, and allow
+  orders again with your second factor.
 - Approvals are manual by default. `LATTICE_APPROVAL_AUTO_RULES` (or
   `-approval-auto-rules`) accepts a JSON array of opt-in auto-approve rules for
   trusted writers, e.g.
@@ -345,7 +360,7 @@ Use the compose file and deployment guide in the umbrella repository:
     `POST /api/security/webauthn/credentials/{rename,delete}`. Login (pre-auth,
     usernameless): `POST /api/auth/webauthn/login/{begin,finish}`. Adding or
     deleting a login-capable credential requires a fresh 2FA step-up grant when
-    the account has TOTP enrolled (same `step_up_grant` verb used for secret
+    the account has a second factor (same `step_up_grant` verb used for secret
     reveals); rename does not.
   - **Login.** A finished login resolves the user from the authenticator's user
     handle and issues the **same** session the password+TOTP path issues: a

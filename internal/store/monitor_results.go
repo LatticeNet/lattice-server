@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 )
 
 // Monitor results: one row per probe outcome, keyed
@@ -215,7 +216,10 @@ func advanceMonitorLatest(prior MonitorLatest, hadPrior bool, rec MonitorResultR
 
 // latestFromSeries derives one pair's latest record from a monitor's JSON
 // series (arrival order). Without the hot store nothing else holds it.
-func latestFromSeries(series []MonitorResultRecord, nodeID string) (MonitorLatest, bool) {
+//
+// A run does not reach back over again, when the node last began to run checks
+// again (evidence.go); zero for a node that always did.
+func latestFromSeries(series []MonitorResultRecord, nodeID string, again time.Time) (MonitorLatest, bool) {
 	var out MonitorLatest
 	var unknown *MonitorResultRecord
 	found, runOpen, okSeen := false, true, false
@@ -242,6 +246,9 @@ func latestFromSeries(series []MonitorResultRecord, nodeID string) (MonitorLates
 				out.FailStreak = 1
 			}
 			continue
+		}
+		if runOpen && r.ReceivedAt.Before(again) && !out.ReceivedAt.Before(again) {
+			runOpen = false
 		}
 		if runOpen && r.Success == out.Success {
 			out.Since = r.At
@@ -295,6 +302,9 @@ func (s *Store) admitAgentMonitorResultLocked(nodeID string, r model.MonitorResu
 	case !mon.Enabled:
 		return MonitorResultRecord{}, MonitorResultDropDisabled
 	case !mon.AssignAll && !contains(mon.NodeIDs, nodeID):
+		return MonitorResultRecord{}, MonitorResultDropNotAssigned
+	case agentlevel.Withholds(s.state.Nodes[nodeID], model.AgentWithheldMonitors):
+		// Left over from before the node withheld its checks.
 		return MonitorResultRecord{}, MonitorResultDropNotAssigned
 	case contains(mon.PausedNodeIDs, nodeID):
 		// A paused source is not handed the monitor; a result it sends
@@ -400,7 +410,7 @@ func (s *Store) recordMonitorResultsLocked(records []MonitorResultRecord) ([]Mon
 		return nil, nil
 	}
 	if s.runtimeBoltHot != nil {
-		return s.runtimeBoltHot.RecordMonitorResults(records, monitorHistoryLimitsOf(s.state.MonitorSettings))
+		return s.runtimeBoltHot.recordMonitorResults(records, monitorHistoryLimitsOf(s.state.MonitorSettings), s.checksAgainLocked)
 	}
 	return s.recordMonitorResultsJSONLocked(records)
 }
@@ -437,7 +447,11 @@ func (s *Store) recordMonitorResultsJSONLocked(records []MonitorResultRecord) ([
 	save := false
 	for i, rec := range records {
 		series := s.state.MonResults[rec.MonitorID]
-		prior, hadPrior := latestFromSeries(series, rec.NodeID)
+		again := s.checksAgainLocked(rec.NodeID)
+		prior, hadPrior := latestFromSeries(series, rec.NodeID, again)
+		if prior.ReceivedAt.Before(again) {
+			prior.FailStreak = 0
+		}
 		outcomes[i] = MonitorResultOutcome{Result: rec, PriorFailStreak: prior.FailStreak, NeverSucceeded: prior.LastOKAt.IsZero() && !rec.Success}
 		if monitorSeriesHolds(series, rec.NodeID, rec.At) {
 			outcomes[i].Duplicate = true
@@ -501,13 +515,41 @@ func trimMonitorSeries(series []MonitorResultRecord, nodeID string, limit int) [
 	return kept
 }
 
+// checksAgainLocked is when the node last began to run checks again.
+func (s *Store) checksAgainLocked(nodeID string) time.Time {
+	return s.state.ReportedAgain[nodeID][model.AgentWithheldMonitors]
+}
+
+// currentMonitorLatest is latest as far as it still counts. A run that measured
+// nothing may be the only one that does.
+func currentMonitorLatest(latest MonitorLatest, counts func(nodeID string, received time.Time) bool) (MonitorLatest, bool) {
+	if counts(latest.NodeID, latest.ReceivedAt) {
+		return latest, true
+	}
+	if u := latest.Unknown; u != nil && counts(u.NodeID, u.ReceivedAt) {
+		latest.MonitorResultRecord, latest.Since, latest.FailStreak = *u, u.At, 0
+		return latest, true
+	}
+	return MonitorLatest{}, false
+}
+
 // MonitorLatest is one pair's latest record.
 func (s *Store) MonitorLatest(monitorID, nodeID string) (MonitorLatest, bool, error) {
+	counts := s.evidenceRule(model.AgentWithheldMonitors)
+	latest, ok, err := s.monitorLatestStored(monitorID, nodeID)
+	if err != nil || !ok {
+		return latest, ok, err
+	}
+	latest, ok = currentMonitorLatest(latest, counts)
+	return latest, ok, nil
+}
+
+func (s *Store) monitorLatestStored(monitorID, nodeID string) (MonitorLatest, bool, error) {
 	if hot := s.hotForMonitorRead(); hot != nil {
 		return hot.MonitorLatest(monitorID, nodeID)
 	}
 	defer s.mu.Unlock()
-	latest, ok := latestFromSeries(s.state.MonResults[monitorID], nodeID)
+	latest, ok := latestFromSeries(s.state.MonResults[monitorID], nodeID, s.checksAgainLocked(nodeID))
 	return latest, ok, nil
 }
 
@@ -515,6 +557,37 @@ func (s *Store) MonitorLatest(monitorID, nodeID string) (MonitorLatest, bool, er
 // sorted by node id. It answers the monitors list in one read instead of one
 // history read per monitor.
 func (s *Store) LatestMonitorResults() (map[string][]MonitorLatest, error) {
+	counts := s.evidenceRule(model.AgentWithheldMonitors)
+	stored, err := s.latestMonitorResultsStored()
+	for monitorID, pairs := range stored {
+		current := pairs[:0]
+		for _, pair := range pairs {
+			if latest, ok := currentMonitorLatest(pair, counts); ok {
+				current = append(current, latest)
+			}
+		}
+		stored[monitorID] = current
+		if len(current) == 0 {
+			delete(stored, monitorID)
+		}
+	}
+	return stored, err
+}
+
+// MonitorResultsHeld counts the results each monitor keeps over every source,
+// those of nodes that withhold their checks now included.
+func (s *Store) MonitorResultsHeld() (map[string]int, error) {
+	stored, err := s.latestMonitorResultsStored()
+	out := make(map[string]int, len(stored))
+	for monitorID, pairs := range stored {
+		for _, pair := range pairs {
+			out[monitorID] += pair.Held
+		}
+	}
+	return out, err
+}
+
+func (s *Store) latestMonitorResultsStored() (map[string][]MonitorLatest, error) {
 	if hot := s.hotForMonitorRead(); hot != nil {
 		return hot.LatestMonitorResults()
 	}
@@ -527,7 +600,7 @@ func (s *Store) LatestMonitorResults() (map[string][]MonitorLatest, error) {
 				continue
 			}
 			seen[r.NodeID] = struct{}{}
-			if latest, ok := latestFromSeries(series, r.NodeID); ok {
+			if latest, ok := latestFromSeries(series, r.NodeID, s.checksAgainLocked(r.NodeID)); ok {
 				out[monitorID] = append(out[monitorID], latest)
 			}
 		}
@@ -570,8 +643,10 @@ func (s *Store) RecentMonitorResults(monitorID string, limit int, allow func(nod
 }
 
 // NewestMonitorResult walks one pair's history newest first and returns the
-// first result match accepts.
-func (s *Store) NewestMonitorResult(monitorID, nodeID string, match func(MonitorResultRecord) bool) (MonitorResultRecord, bool, error) {
+// first result accept takes, among those that still count.
+func (s *Store) NewestMonitorResult(monitorID, nodeID string, accept func(MonitorResultRecord) bool) (MonitorResultRecord, bool, error) {
+	counts := s.evidenceRule(model.AgentWithheldMonitors)
+	match := func(r MonitorResultRecord) bool { return counts(r.NodeID, r.ReceivedAt) && accept(r) }
 	if hot := s.hotForMonitorRead(); hot != nil {
 		return hot.NewestMonitorResult(monitorID, nodeID, match)
 	}

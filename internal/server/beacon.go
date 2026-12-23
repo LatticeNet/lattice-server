@@ -13,6 +13,7 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/beacon"
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/groups"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
@@ -75,6 +76,9 @@ func (b *beaconRuntime) latestFacts(nodeID string) (model.BeaconFacts, bool) {
 // a node.beacon plan rendered again after a restart admits the same
 // addresses it was made with, before every source has pulled again.
 func (s *Server) noteBeaconEgress(nodeID, ip string) {
+	if n, ok := s.store.Node(nodeID); ok && agentlevel.Withholds(n, model.AgentWithheldAddresses) {
+		return
+	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil || !addr.Unmap().Is4() {
 		return

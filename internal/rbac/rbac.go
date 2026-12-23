@@ -42,6 +42,20 @@ func AutomationForbidden(scope string) bool {
 	return false
 }
 
+// AnyRootScope reports whether one of the scopes can end in root on a node or
+// in new access: what an automation token may never hold.
+func AnyRootScope(scopes []string) bool {
+	for _, scope := range scopes {
+		if AutomationForbidden(scope) {
+			return true
+		}
+	}
+	return false
+}
+
+// Covers reports whether scopes cover required, by name or by a wildcard.
+func Covers(scopes []string, required string) bool { return scopeAllowed(scopes, required) }
+
 func Allows(p Principal, scope string, nodeID string) bool {
 	if p.TokenTier == "automation" && automationForbiddenScopes[scope] {
 		return false

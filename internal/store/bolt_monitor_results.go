@@ -119,8 +119,9 @@ func monitorPairPrefix(monitorID, nodeID string) ([]byte, error) {
 // recordMonitorResultTx writes one result for its pair: the row, its count
 // in the rollups (with its jump from the pair's last success), the advanced
 // latest record, and the trim to the limits. A row already held at the same
-// instant is a duplicate and changes nothing.
-func recordMonitorResultTx(tx *bolt.Tx, rec MonitorResultRecord, limits MonitorHistoryLimits) (MonitorResultOutcome, error) {
+// instant is a duplicate and changes nothing. A run from before again, when the
+// node last began to run checks again (evidence.go), does not go on.
+func recordMonitorResultTx(tx *bolt.Tx, rec MonitorResultRecord, limits MonitorHistoryLimits, again time.Time) (MonitorResultOutcome, error) {
 	out := MonitorResultOutcome{Result: rec}
 	rows := tx.Bucket(boltBucketMonResultRows)
 	if rows == nil {
@@ -131,6 +132,10 @@ func recordMonitorResultTx(tx *bolt.Tx, rec MonitorResultRecord, limits MonitorH
 	hadPrior, err := getRecord(tx, boltBucketMonResultLatest, pairKey, &prior)
 	if err != nil {
 		return out, err
+	}
+	ended := hadPrior && prior.ReceivedAt.Before(again)
+	if ended {
+		prior.FailStreak = 0
 	}
 	out.PriorFailStreak = prior.FailStreak
 	rowKey, err := boltStringKey(monitorResultKey(rec.MonitorID, rec.NodeID, rec.At))
@@ -158,6 +163,9 @@ func recordMonitorResultTx(tx *bolt.Tx, rec MonitorResultRecord, limits MonitorH
 		}
 	}
 	next := advanceMonitorLatest(prior, hadPrior, rec)
+	if ended && countable(rec) {
+		next.Since = rec.At
+	}
 	out.NeverSucceeded = next.LastOKAt.IsZero()
 	prefix, err := monitorPairPrefix(rec.MonitorID, rec.NodeID)
 	if err != nil {
@@ -207,13 +215,17 @@ func trimMonitorPairTx(rows *bolt.Bucket, prefix []byte, latest *MonitorLatest, 
 
 // RecordMonitorResults writes results in order, in one transaction.
 func (bs *BoltStateStore) RecordMonitorResults(records []MonitorResultRecord, limits MonitorHistoryLimits) ([]MonitorResultOutcome, error) {
+	return bs.recordMonitorResults(records, limits, func(string) time.Time { return time.Time{} })
+}
+
+func (bs *BoltStateStore) recordMonitorResults(records []MonitorResultRecord, limits MonitorHistoryLimits, again func(nodeID string) time.Time) ([]MonitorResultOutcome, error) {
 	outcomes := make([]MonitorResultOutcome, len(records))
 	err := bs.db.Update(func(tx *bolt.Tx) error {
 		if err := checkBoltVersion(tx); err != nil {
 			return err
 		}
 		for i, rec := range records {
-			out, err := recordMonitorResultTx(tx, rec, limits)
+			out, err := recordMonitorResultTx(tx, rec, limits, again(rec.NodeID))
 			if err != nil {
 				return err
 			}
@@ -244,7 +256,7 @@ func importMonitorResultSeriesTx(tx *bolt.Tx, series map[string][]MonitorResultR
 				continue
 			}
 			rec.At = rec.At.UTC()
-			if _, err := recordMonitorResultTx(tx, rec, limits); err != nil {
+			if _, err := recordMonitorResultTx(tx, rec, limits, time.Time{}); err != nil {
 				return err
 			}
 		}

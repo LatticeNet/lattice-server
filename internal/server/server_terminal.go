@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,6 +95,7 @@ func (s *Server) startTerminalReaper() {
 		ticker := time.NewTicker(terminalReaperTick)
 		defer ticker.Stop()
 		for range ticker.C {
+			s.sendLoginSummaries(false)
 			for _, session := range s.terminalBroker.reap(s.now()) {
 				s.recordAudit(model.AuditEvent{
 					ID:       id.New("audit"),
@@ -385,16 +387,18 @@ func (b *terminalBroker) markClosed(sessionID, status, errMsg string, now time.T
 // formed. It cancels any pending detach grace and refreshes LastSeen. Called
 // (under no other lock) by the attach handler the instant the agent leg arrives,
 // so a reattach within the grace window seamlessly resumes the kept-alive PTY.
-func (b *terminalBroker) clearDetached(sessionID string, now time.Time) {
+// It reports whether the session is open; one that ended is left as it is.
+func (b *terminalBroker) clearDetached(sessionID string, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	state, ok := b.sessions[sessionID]
-	if !ok {
-		return
+	if !ok || !terminalActiveStatus(state.session.Status) {
+		return false
 	}
 	state.bridged = true
 	state.detachedAt = time.Time{}
 	state.session.LastSeen = now.UTC()
+	return true
 }
 
 // markDetached records that a live bridge ended with the session still open (the
@@ -535,6 +539,28 @@ func (b *terminalBroker) closeForNode(nodeID string, now time.Time) int {
 	return len(ids)
 }
 
+// closeActive ends every active session of nodeID, or of every node when it is
+// empty, and returns their ids. A polling agent learns of it from the close
+// input, a streaming one when it dials again.
+func (b *terminalBroker) closeActive(nodeID, reason string, now time.Time) []string {
+	now = now.UTC()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for sessionID, state := range b.sessions {
+		if (nodeID != "" && state.session.NodeID != nodeID) || !terminalActiveStatus(state.session.Status) {
+			continue
+		}
+		state.inputs = append(state.inputs, model.TerminalInput{Seq: state.nextInputSeq, Kind: "close", CreatedAt: now})
+		state.nextInputSeq++
+		state.session.Status, state.session.Error = model.TerminalClosed, reason
+		state.session.ClosedAt, state.session.LastSeen = now, now
+		state.bridged, state.detachedAt = false, time.Time{}
+		ids = append(ids, sessionID)
+	}
+	return ids
+}
+
 func terminalClosedStatus(status string) bool {
 	return status == model.TerminalClosed || status == model.TerminalFailed
 }
@@ -613,10 +639,11 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": visible})
 	case http.MethodPost:
 		var req struct {
-			NodeID string `json:"node_id"`
-			Shell  string `json:"shell,omitempty"`
-			Cols   int    `json:"cols,omitempty"`
-			Rows   int    `json:"rows,omitempty"`
+			NodeID      string `json:"node_id"`
+			Shell       string `json:"shell,omitempty"`
+			Cols        int    `json:"cols,omitempty"`
+			Rows        int    `json:"rows,omitempty"`
+			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -633,9 +660,24 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 			writeError(w, http.StatusNotFound, errors.New("node not found"))
 			return
 		}
+		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open"}) {
+			return
+		}
+		if s.workCutOff(req.NodeID) {
+			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open", Decision: "deny", Reason: "orders are stopped"})
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
+			return
+		}
 		session, err := s.terminalBroker.create(req.NodeID, p.ActorID, p.TokenID, req.Shell, req.Cols, req.Rows, s.now())
 		if err != nil {
 			writeError(w, http.StatusTooManyRequests, err)
+			return
+		}
+		// Orders may have been stopped while the session was made. The switch is
+		// on before it closes terminals, so one of the two looks finds it.
+		if s.workCutOff(req.NodeID) {
+			s.closeTerminals(req.NodeID, "closed because orders were stopped")
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
 			return
 		}
 		s.agentControlHub.notifyTerminalOpen(session)
@@ -654,6 +696,8 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 	}
 }
+
+const terminalStopped = "orders are stopped for the fleet or this node: no terminal works until they are allowed again"
 
 func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Request, p principal) {
 	sessionID, action := splitTerminalPath(strings.TrimPrefix(r.URL.Path, "/api/terminal/sessions/"))
@@ -703,6 +747,10 @@ func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Reques
 			Data string `json:"data"`
 		}
 		if !decodeClientJSON(w, r, &req) {
+			return
+		}
+		if s.workCutOff(session.NodeID) {
+			writeError(w, http.StatusConflict, apiError(apiErrorCutoffActive, terminalStopped))
 			return
 		}
 		session, err := s.terminalBroker.addInput(sessionID, "data", req.Data, 0, 0, s.now())
@@ -797,8 +845,8 @@ func (s *Server) handleTerminalSessionPath(w http.ResponseWriter, r *http.Reques
 		// its lifecycle is left to the pending/idle reaper.
 		browserConn := websocketx.NewConn(conn)
 		browserConn.SetReadLimit(terminalMaxInputBytes)
-		bridged := s.terminalHub.attachBrowser(session.ID, browserConn, func() {
-			s.terminalBroker.clearDetached(session.ID, s.now())
+		bridged := s.terminalHub.attachBrowser(session.ID, browserConn, func() bool {
+			return s.terminalBroker.clearDetached(session.ID, s.now()) && !s.workCutOff(session.NodeID)
 		})
 		if bridged {
 			s.terminalBroker.markDetached(session.ID, s.now())
@@ -820,7 +868,10 @@ func (s *Server) handleAgentTerminalSessions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	nodeID = node.ID
-	sessions := s.terminalBroker.pendingForAgent(nodeID, s.now())
+	var sessions []model.TerminalSession
+	if !s.workCutOff(nodeID) {
+		sessions = s.terminalBroker.pendingForAgent(nodeID, s.now())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
@@ -844,10 +895,17 @@ func (s *Server) handleAgentTerminalSessionPath(w http.ResponseWriter, r *http.R
 		}
 		nodeID = node.ID
 		cursor := parseInt64Query(r, "cursor")
+		stopped := s.workCutOff(nodeID)
+		if stopped {
+			s.closeTerminals(nodeID, "closed because orders were stopped")
+		}
 		session, inputs, ok := s.terminalBroker.inputsAfter(sessionID, nodeID, cursor, s.now())
 		if !ok {
 			writeError(w, http.StatusNotFound, errors.New("terminal session not found"))
 			return
+		}
+		if stopped {
+			inputs = slices.DeleteFunc(inputs, func(in model.TerminalInput) bool { return in.Kind != "close" })
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"session": session, "inputs": inputs})
 	case "events":

@@ -414,15 +414,12 @@ func (s *Server) requireFleetAgentAdmin(w http.ResponseWriter, p principal) bool
 	if len(p.Principal.ServerAllowlist) == 0 {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "agent.artifact.authorize",
-		Scope:         "node:admin",
-		Decision:      "deny",
-		Reason:        "agent releases and download mirrors are fleet-wide; a node-restricted principal may not change them",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "agent.artifact.authorize",
+		Scope:    "node:admin",
+		Decision: "deny",
+		Reason:   "agent releases and download mirrors are fleet-wide; a node-restricted principal may not change them",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied,
 		"agent releases and download mirrors are fleet-wide; this token is restricted to specific nodes"))

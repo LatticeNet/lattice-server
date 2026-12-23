@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -448,6 +449,9 @@ func (e latencyNodeEndpoints) choose(prior string) (*latencyEndpoint, string) {
 // latencyProbeGate is why a source cannot run kind now: "" when it can,
 // the refusal its agent reported, or agent_too_old.
 func latencyProbeGate(source model.Node, kind string) string {
+	if agentlevel.Withholds(source, model.AgentWithheldMonitors) {
+		return pathReasonSourceWithheld
+	}
 	if model.ProbeMethodSupported(source.ProbeMethods, kind) {
 		return ""
 	}
@@ -1035,6 +1039,10 @@ func (s *Server) syncLatencyProbes(now time.Time) (model.LatencyProbePlan, store
 	if planned.plan.Config.Migrated != nil {
 		// The definitions own the path set's monitors now (design 32 R1):
 		// the plan is kept for the node endpoints, and nothing is written.
+		return planned.plan, store.ManagedMonitorChanges{}, nil
+	}
+	if s.workCutOff("") {
+		// Nodes keep the checks they have; the next sweep after it follows.
 		return planned.plan, store.ManagedMonitorChanges{}, nil
 	}
 	changes, err := s.store.SyncManagedMonitors(model.MonitorManagedLatency, planned.desired, now)

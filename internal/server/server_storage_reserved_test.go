@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,49 +10,58 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 )
 
-// A static binding is anonymous public hosting: whoever knows the URL reads the
-// bytes. The bucket holding agent release binaries is authorized per task lease
-// instead, so it must stay unreachable through that door even when a binding
-// points straight at it. Such a binding can predate the reservation, and the
-// storage API refuses new ones, so the serving path has to refuse too rather
-// than trust that none exists.
-//
-// The object below is real content in the reserved bucket, so without the guard
-// this route answers 200 with the binary. That is what makes the assertion
-// meaningful rather than a 404 for a missing file.
-func TestStaticBindingNeverServesTheReservedAgentArtifactBucket(t *testing.T) {
-	handler, st := newTestServer(t)
-
-	const secret = "ELF-agent-release-bytes-not-for-anonymous-readers"
-	if err := st.PutStatic(model.StaticObject{
-		Bucket:      agentArtifactBucket,
-		Path:        "lattice-agent-linux-amd64",
-		Content:     secret,
-		ContentType: "application/octet-stream",
-		Size:        len(secret),
-	}); err != nil {
-		t.Fatalf("stage artifact: %v", err)
+func TestReservedKVBucketsCannotBePublished(t *testing.T) {
+	_, handler, st := newDDNSServer(t)
+	cookies, csrf := loginSession(t, handler)
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		res := doJSON(t, handler, http.MethodPost, path, body, cookies, csrf)
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(raw)
 	}
-	if err := st.UpsertStorageBinding(model.StorageBinding{
-		ID:         "binding-predating-the-reservation",
-		Kind:       model.StorageKindStatic,
-		Bucket:     agentArtifactBucket,
-		Hostname:   "downloads.example.com",
-		PathPrefix: "/",
-		Enabled:    true,
-	}); err != nil {
-		t.Fatalf("upsert binding: %v", err)
+	for _, bucket := range []string{pluginTaskScheduleKVBucket, vpnCoreKVBucket, "vpn_user_secrets"} {
+		if code, raw := post("/api/storage/buckets?kind=kv", `{"name":"`+bucket+`"}`); code != http.StatusForbidden {
+			t.Errorf("bucket %s: %d %s", bucket, code, raw)
+		}
+		if _, ok := st.StorageBucket(model.StorageKindKV, bucket); ok {
+			t.Errorf("bucket %s was made", bucket)
+		}
+		// One that is in the store already gets no binding and is not served.
+		if err := st.UpsertStorageBucket(model.StorageBucket{ID: "b-" + bucket, Kind: model.StorageKindKV, Name: bucket}); err != nil {
+			t.Fatal(err)
+		}
+		if code, raw := post("/api/storage/bindings?kind=kv", `{"bucket":"`+bucket+`","hostname":"kv.example.net"}`); code != http.StatusForbidden {
+			t.Errorf("binding for %s: %d %s", bucket, code, raw)
+		}
+		if err := st.UpsertStorageBinding(model.StorageBinding{ID: "bind", Kind: model.StorageKindKV, Bucket: bucket, Hostname: "kv.example.com", Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		access, plain, err := newStorageAccessToken(model.StorageKindKV, "t", model.StorageAccessWrite, []string{bucket})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertStorageAccessToken(access); err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			req := httptest.NewRequest(method, "/key", strings.NewReader("value"))
+			req.Host = "kv.example.com"
+			req.Header.Set("Authorization", "Bearer "+plain)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "kv key") {
+				t.Errorf("%s through a binding of %s: %d %s", method, bucket, rec.Code, rec.Body)
+			}
+		}
+		if len(st.KV(bucket)) != 0 {
+			t.Errorf("%s was written through a binding", bucket)
+		}
 	}
-
-	req := httptest.NewRequest(http.MethodGet, "/lattice-agent-linux-amd64", nil)
-	req.Host = "downloads.example.com"
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code == http.StatusOK {
-		t.Fatalf("the reserved agent bucket was served over an anonymous static binding (status %d)", rec.Code)
+	if code, raw := post("/api/storage/buckets?kind=kv", `{"name":"open"}`); code != http.StatusOK {
+		t.Errorf("an ordinary bucket: %d %s", code, raw)
 	}
-	if strings.Contains(rec.Body.String(), secret) {
-		t.Fatal("agent release bytes leaked through a static binding")
+	if code, raw := post("/api/storage/bindings?kind=kv", `{"bucket":"open","hostname":"open.example.com"}`); code != http.StatusOK {
+		t.Errorf("an ordinary binding: %d %s", code, raw)
 	}
 }

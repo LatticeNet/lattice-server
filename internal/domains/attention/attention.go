@@ -166,6 +166,7 @@ func (w *Watch) Evaluate(in Input) Outcome {
 		}
 	}
 	out := Outcome{Cores: coreStates(l)}
+	l.decided(in, signed, &out)
 	// A failing certbot is one cause, told once per node: by the certificate it
 	// does not renew, or by its unit when no certificate is due.
 	told, unitTold := map[string]bool{}, map[string]bool{}

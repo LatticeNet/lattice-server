@@ -190,6 +190,30 @@ func (t *listening) interrupt(scan services.Scan) {
 	}
 }
 
+// decided ends the incidents about something that an operator has taken back since
+// then, whether or not the node reports now, and takes them out of open. What is
+// left is a matter of evidence.
+func (l *ledger) decided(in Input, open openIncidents, out *Outcome) {
+	end := func(group map[string]*store.Incident, id, why string) {
+		out.add(nil, retired(group[id], why))
+		delete(group, id)
+	}
+	for id, inc := range open.drift {
+		d, declared := in.Ledger.Declarations[services.LedgerKey(id)]
+		switch {
+		case !declared:
+			end(open.drift, id, "It is no longer declared.")
+		case d.State == store.ServiceRetired && !d.SignedAt.Before(inc.OpenedAt):
+			end(open.drift, id, "It was declared as gone.")
+		}
+	}
+	for id, inc := range open.exposure {
+		if _, watched := in.Ledger.Baselines[inc.NodeID]; !watched {
+			end(open.exposure, id, "Its node no longer has a baseline.")
+		}
+	}
+}
+
 // weigh compares every service with the ledger. failing holds the services whose
 // failure is told or about to be.
 func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, failing map[string]bool) {
@@ -236,21 +260,9 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 		starts[s.ID] = w.starts[s.ID].observe(s)
 		each(s, false)
 	}
-	for id, inc := range open.drift {
-		if _, declared := in.Ledger.Declarations[services.LedgerKey(id)]; !declared && l.watches(inc) {
-			out.add(nil, retired(inc, "It is no longer declared."))
-		}
-	}
 	lists := sync.OnceValue(func() services.Lists { return services.ListsOf(in.Nodes, in.Snapshot) })
 	for id, inc := range open.exposure {
-		if !l.watches(inc) {
-			continue
-		}
-		if _, watched := named[inc.NodeID]; !watched {
-			out.add(nil, retired(inc, "Its node no longer has a baseline."))
-			continue
-		}
-		if l.byID[id] != nil {
+		if !l.watches(inc) || l.byID[id] != nil {
 			continue
 		}
 		t := w.ports[id]
@@ -274,11 +286,7 @@ func (w *Watch) weigh(l *ledger, in Input, out *Outcome, open openIncidents, fai
 func (w *Watch) drift(l *ledger, s *services.Service, t *standing, in Input, out *Outcome, open openIncidents, failing, exposed bool) {
 	inc := open.drift[s.ID]
 	if inc != nil && !s.Declaration.SignedAt.Before(inc.OpenedAt) {
-		if s.Declaration.State == store.ServiceRetired {
-			out.add(nil, retired(inc, "It was declared as gone."))
-		} else {
-			out.add(nil, recovered(inc, "is signed as it runs now", "Its declaration was signed again after the difference was found."))
-		}
+		out.add(nil, recovered(inc, "is signed as it runs now", "Its declaration was signed again after the difference was found."))
 		return
 	}
 	if failing {

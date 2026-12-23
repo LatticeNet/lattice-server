@@ -168,3 +168,39 @@ func TestARenewalKeepsWhatOneReportMissed(t *testing.T) {
 		t.Errorf("twice: %+v", p)
 	}
 }
+
+// What an operator decides ends an incident whether or not the node reports.
+func TestADecisionEndsAnIncidentOfANodeThatWithholds(t *testing.T) {
+	setup := func(t *testing.T) *attentionFixture {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", listening("web.service", "tcp/*:80"), running("api.service"), running("old.service"))
+		f.containers("node-a")
+		f.minutes(2)
+		f.signBaseline("node-a")
+		f.minute()
+		f.units("node-a", listening("web.service", "tcp/*:80", "tcp/*:81"), unit("api.service", "other", "active", "running"), unit("old.service", "other", "active", "running"))
+		if got := f.minutes(2); len(got) != 2 || len(f.active()) != 3 {
+			t.Fatalf("open: %q %v", got, f.active())
+		}
+		f.silence("node-a")
+		f.level("node-a", model.AgentLevelPrivate)
+		f.sent("withheld", f.minutes(3))
+		return f
+	}
+	f := setup(t)
+	do := func(method, path string, body any) {
+		t.Helper()
+		if status := f.call(method, path, body, nil); status != http.StatusOK {
+			t.Fatalf("%s %s = %d", method, path, status)
+		}
+	}
+	do(http.MethodDelete, "/api/services/baseline?node_id=node-a", nil)
+	f.sent("the baseline is removed", f.minute(), "exposure.closed: web.service on name-node-a is retired")
+	do(http.MethodPost, "/api/services/undeclare", map[string]string{"id": "service:node-a/systemd/api.service"})
+	f.sent("undeclared", f.minute(), "ledger.balanced: api.service on name-node-a is retired")
+	do(http.MethodPost, "/api/services/retire", map[string]string{"id": "service:node-a/systemd/old.service"})
+	f.sent("retired", f.minute(), "ledger.balanced: old.service on name-node-a is retired")
+	if len(f.active()) != 0 {
+		t.Errorf("incidents = %v", f.active())
+	}
+}

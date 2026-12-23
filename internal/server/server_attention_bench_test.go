@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,40 +10,65 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/sshguard"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
-// BenchmarkAttentionEvaluation is the evaluation that runs once a minute, over
-// 44 nodes with 100 services and 5 certificates each. It has to stay below
-// 200 ms.
-func BenchmarkAttentionEvaluation(b *testing.B) {
-	now := time.Now().UTC()
-	dir := b.TempDir()
+// attentionFleet is a server that watches 44 nodes with 100 services and 5
+// certificates each. Every node has an SSH gate that was armed several times,
+// because the approvals carry whole plans and are read on every evaluation.
+func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
+	tb.Helper()
+	now = time.Now().UTC()
 	st, err := store.Open("")
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
-	gs, err := graph.Open(filepath.Join(dir, "graph.db"), func() time.Time { return now })
+	gs, err := graph.Open(filepath.Join(tb.TempDir(), "graph.db"), func() time.Time { return now })
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
-	defer func() { _ = gs.Close() }()
-	srv, err := New(Options{Store: st, GraphStore: gs, AdminPassword: testAdminPass, DisableRenewalScheduler: true,
+	tb.Cleanup(func() { _ = gs.Close() })
+	srv, err = New(Options{Store: st, GraphStore: gs, AdminPassword: testAdminPass, DisableRenewalScheduler: true,
 		Now: func() time.Time { return now }, Logger: log.New(io.Discard, "", 0)})
 	if err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
-	ctx := context.Background()
 	ingest := func(batch model.FactBatch) {
-		if _, err := gs.IngestFactBatch(ctx, batch); err != nil {
-			b.Fatal(err)
+		if _, err := gs.IngestFactBatch(tb.Context(), batch); err != nil {
+			tb.Fatal(err)
 		}
+	}
+	arm, err := sshguard.RenderArmPlan(sshguard.Profile{
+		NodeID: "node", SSHPort: 58394, KeepLegacyPort: true, Hardening: sshguard.DefaultHardening(), MgmtSources: []string{"203.0.113.5"},
+		ConfirmWindowSec: 900, Knock: &sshguard.KnockPolicy{Ports: knockTestPorts, SeqTimeoutSec: 15, OpenFor: "12h"},
+	}, "node")
+	if err != nil {
+		tb.Fatal(err)
 	}
 	for n := range 44 {
 		nodeID := fmt.Sprintf("node-%02d", n)
 		if err := st.UpsertNode(model.Node{ID: nodeID, Name: nodeID}); err != nil {
-			b.Fatal(err)
+			tb.Fatal(err)
+		}
+		for i := range 5 {
+			at := now.Add(-time.Duration(10-i) * time.Hour)
+			for _, a := range []model.Approval{
+				{ID: fmt.Sprintf("arm-%s-%d", nodeID, i), Action: sshGuardArmAction, Plan: arm, CreatedAt: at},
+				{ID: fmt.Sprintf("confirm-%s-%d", nodeID, i), Action: sshGuardConfirmAction, Plan: "confirm", CreatedAt: at.Add(time.Minute)},
+			} {
+				a.NodeID, a.Plugin, a.Status = nodeID, sshGuardPlugin, model.ApprovalApplied
+				if err := st.UpsertApproval(a); err != nil {
+					tb.Fatal(err)
+				}
+			}
+		}
+		if _, _, err := st.UpsertGuardRealitySnapshot("", store.GuardRealitySnapshot{ReceivedAt: now, Reality: model.GuardNodeReality{
+			NodeID: nodeID, NFTVersion: "1.0.9", ForeignTables: []string{"inet lattice_knock"}, CollectedAt: now,
+		}}); err != nil {
+			tb.Fatal(err)
 		}
 		units := model.FactBatch{NodeID: nodeID, Collector: "units", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
 		certs := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
@@ -73,9 +97,39 @@ func BenchmarkAttentionEvaluation(b *testing.B) {
 		ingest(units)
 		ingest(certs)
 	}
-	b.ResetTimer()
+	return srv, now
+}
+
+func (s *Server) evaluateAttentionNow(now time.Time) {
+	s.attention.evaluatedAt = time.Time{}
+	s.evaluateAttention(now)
+}
+
+func BenchmarkAttentionEvaluation(b *testing.B) {
+	srv, now := attentionFleet(b)
 	for b.Loop() {
-		srv.attention.evaluatedAt = time.Time{}
-		srv.evaluateAttention(now)
+		srv.evaluateAttentionNow(now)
+	}
+}
+
+// The evaluation runs once a minute beside everything else the server does. The
+// fastest of five runs is what it costs; the others measure the machine.
+func TestAttentionEvaluationStaysBelow200ms(t *testing.T) {
+	srv, now := attentionFleet(t)
+	if states := srv.attentionControls(srv.store.Nodes(), now); len(states) != 88 || states[0].State != attention.ControlPresent {
+		t.Fatalf("the gates are not looked at: %+v", states[:1])
+	}
+	limit := 200 * time.Millisecond
+	if raceDetector {
+		limit *= 10
+	}
+	fastest := time.Hour
+	for range 5 {
+		start := time.Now()
+		srv.evaluateAttentionNow(now)
+		fastest = min(fastest, time.Since(start))
+	}
+	if fastest > limit {
+		t.Fatalf("an evaluation takes %s, the limit is %s", fastest, limit)
 	}
 }

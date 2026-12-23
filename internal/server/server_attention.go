@@ -30,12 +30,13 @@ const (
 	EventCertRenewed        = attention.KindCertRenewed
 )
 
+// attentionKnockGate names the SSH gate for the files that may not import the
+// domain.
+const attentionKnockGate = attention.ControlKnockGate
+
 const (
 	attentionEvery       = time.Minute
 	attentionReadTimeout = 10 * time.Second
-	// guardReportFresh is how old a firewall report may be to prove that a
-	// protection is or is not there. Agents send one every ten seconds.
-	guardReportFresh = 5 * time.Minute
 )
 
 // attentionState is what the sweeps that open and send incidents keep.
@@ -94,29 +95,39 @@ func (s *Server) evaluateAttention(now time.Time) {
 			},
 		}, now)
 	}
-	s.settleRetiredCores(out.CoreRetired, now)
+	s.settleRetiredCores(out.Cores, now)
 }
 
-// settleRetiredCores ends service.down for a sing-box core that was removed or
-// disabled on purpose. The probe keeps saying down, so the liveness record
+// settleRetiredCores ends service.down for a sing-box core that was disabled or
+// removed on purpose. The probe keeps saying down, so the liveness record
 // remembers the retirement. The mark comes first: without it, the next start
 // would take the record for a page it still has to answer (adoptLegacyAlerts).
-func (s *Server) settleRetiredCores(retired map[string]bool, now time.Time) {
-	for nodeID, gone := range retired {
-		if !gone {
+//
+// A core that is merely absent may have died a moment ago, and that is what the
+// probe pages for. Its absence closes an incident the operator was told about
+// and never holds one back.
+func (s *Server) settleRetiredCores(cores map[string]attention.CoreState, now time.Time) {
+	for nodeID, state := range cores {
+		key := incidentKey(EventServiceDown, nodeID, "", "")
+		switch state {
+		case attention.CorePresent:
 			if _, err := s.store.ResumeSingBoxEpisode(nodeID, now); err != nil {
 				s.logger.Printf("attention: resume the sing-box episode of %s: %v", nodeID, err)
 			}
 			continue
+		case attention.CoreAbsent:
+			if inc, ok := s.store.ActiveIncident(key); !ok || inc.Notified != store.IncidentNotifiedOpen || inc.OwedOpen {
+				continue
+			}
 		}
 		if _, err := s.store.RetireSingBoxEpisode(nodeID, now); err != nil {
 			s.logger.Printf("attention: retire the sing-box episode of %s: %v", nodeID, err)
 			continue
 		}
 		name := s.nodeDisplayName(nodeID)
-		s.retireIncident(incidentKey(EventServiceDown, nodeID, "", ""), now, incidentMessage{
+		s.retireIncident(key, now, incidentMessage{
 			title:  "sing-box on " + name + " is retired",
-			detail: name + " (" + nodeID + "): sing-box is disabled or no longer installed, so its down state is closed.",
+			detail: name + " (" + nodeID + "): sing-box is disabled or no longer on the node, so its down state is closed.",
 			line:   name + ": retired",
 		})
 	}
@@ -147,7 +158,7 @@ func (s *Server) attentionControls(nodes []model.Node, now time.Time) []attentio
 		report, reported := s.store.GuardRealitySnapshot(n.ID)
 		state := func(present bool) attention.ControlState {
 			switch {
-			case !reported || now.Sub(report.ReceivedAt) > guardReportFresh || !guardReportSawFirewall(report.Reality):
+			case !reported || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
 				return attention.ControlUnknown
 			case present:
 				return attention.ControlPresent

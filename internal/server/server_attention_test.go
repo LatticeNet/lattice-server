@@ -31,6 +31,8 @@ type attentionFixture struct {
 	certs  map[string][]testCert
 	guards map[string]*model.GuardNodeReality
 	read   map[string]bool // deliveries already returned by sweep
+	// shortCertFacts makes the facts of a certificate expire before its list.
+	shortCertFacts bool
 }
 
 func newAttentionFixture(t *testing.T, nodeIDs ...string) *attentionFixture {
@@ -107,6 +109,7 @@ type testCert struct {
 	notAfter      time.Time
 	scheduled     string // JSON, empty when the agent cannot tell
 	checked       bool
+	reason        string   // why it is not checked
 	servedBy      []string // service ids after "service:<node>/"
 }
 
@@ -124,9 +127,14 @@ func (f *attentionFixture) postCerts(nodeID string) {
 				"subject_cn": c.name, "dns_names": []string{c.name, "www." + c.name}, "not_before": c.notBefore, "not_after": c.notAfter,
 			})},
 			model.GraphFact{Entity: id, Key: "tls.renewal", Value: json.RawMessage(renewal)},
-			model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(fmt.Sprintf(`{"checked":%t}`, c.checked))})
+			model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(fmt.Sprintf(`{"checked":%t,"reason":%q}`, c.checked, c.reason))})
 		for _, from := range c.servedBy {
 			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: map[string]string{"how": "handshake", "current": "true"}})
+		}
+	}
+	if f.shortCertFacts {
+		for i := range b.Facts {
+			b.Facts[i].TTLSec = 60
 		}
 	}
 	f.post(b)
@@ -341,7 +349,7 @@ func TestARetiredServiceClosesItsIncident(t *testing.T) {
 
 	f.units("node-a", disabledUnit("off.service", "failed", "failed"), failed("kept.service"))
 	f.containers("node-a")
-	f.sent("disabled and gone", f.minute(), "service.fixed: 3 services no longer failed")
+	f.sent("disabled and gone", f.minute(), "service.fixed: 3 services retired")
 	if got := f.active(); !slices.Equal(got, []string{"service.failed/node-a/systemd/kept.service"}) {
 		t.Fatalf("incidents = %v", got)
 	}
@@ -466,8 +474,7 @@ func TestTheSingBoxCoreKeepsItsOwnIncident(t *testing.T) {
 	}
 
 	// Disabled on purpose: over, and it stays over although the probe says down.
-	core.enabled = "disabled"
-	f.units("node-a", core)
+	f.units("node-a", disabledUnit("sing-box.service", "inactive", "dead"))
 	f.sent("retired", step(1), "service.recovered: sing-box on name-node-a is retired")
 	f.sent("still down", step(5))
 	f.restart()
@@ -724,10 +731,11 @@ func TestACertificateNobodyUsesIsRetiredAndListed(t *testing.T) {
 	other := testCert{manager: "certbot", name: "deleted.example", notBefore: cert.notBefore, notAfter: expiry, checked: false}
 	f.units("node-a", failed("certbot.service"), running("nginx.service"))
 	f.certs["node-a"] = []testCert{cert, other}
-	f.sent("open", f.minutes(2), "cert.renewal_failing: 2 certificates not being renewed")
+	f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate old.example on name-node-a is not being renewed: 9 days left",
+		"cert.renewal_failing: Certificate deleted.example on name-node-a is not being renewed: 9 days left")
 	cert.servedBy = nil
 	f.certs["node-a"] = []testCert{cert}
-	f.sent("unused, and deleted", f.minutes(3), "cert.renewed: 2 certificates no longer at risk")
+	f.sent("unused, and deleted", f.minutes(3), "cert.renewed: 2 certificates retired")
 	var out struct{ Items []attention.CleanupItem }
 	f.get("/api/cleanup", &out)
 	if len(out.Items) != 1 || out.Items[0].ID != "cert:node-a/lineage/certbot/old.example" ||

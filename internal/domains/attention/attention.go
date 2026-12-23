@@ -90,9 +90,9 @@ type Input struct {
 type Outcome struct {
 	Problems []Problem
 	Endings  []Ending
-	// CoreRetired says for a node whether its sing-box core is disabled and
-	// stopped, or gone. A node without current evidence is not in it.
-	CoreRetired map[string]bool
+	// Cores says what the list of a node shows of its sing-box core. A node
+	// without current evidence is not in it.
+	Cores map[string]CoreState
 }
 
 // SubjectKey is the part of an entity id after its node, which names the
@@ -111,8 +111,14 @@ type Watch struct {
 	// only while it runs or has failed, so when it leaves the list its last run
 	// may well have worked.
 	jobs   map[string]bool
-	misses map[string]time.Time // control subject, first report without it
+	uses   map[string]unknownUse // certificate
+	misses map[string]miss       // control subject
 }
+
+// apart reports that two reports are too far from each other to count as in a
+// row. Nobody knows what happened during a silence of twice the time for which a
+// report is valid.
+func apart(earlier, later time.Time, ttl time.Duration) bool { return later.Sub(earlier) > 2*ttl }
 
 // Evaluate compares one snapshot of the fleet with the open incidents. Evidence
 // that is missing or has expired appears in neither list, so a silent node opens
@@ -120,6 +126,7 @@ type Watch struct {
 func (w *Watch) Evaluate(in Input) Outcome {
 	l := newLedger(in.Now, in.Nodes, in.Snapshot)
 	w.observe(l)
+	w.observeUses(l)
 
 	open := map[string]*store.Incident{} // by subject id
 	for i, inc := range in.Active {
@@ -128,15 +135,23 @@ func (w *Watch) Evaluate(in Input) Outcome {
 			open[subjectIDOf(inc)] = &in.Active[i]
 		}
 	}
-	out := Outcome{CoreRetired: coreRetired(l)}
-	told := map[string]bool{} // nodes where an incident already names a certbot certificate
-	for id := range open {
+	out := Outcome{Cores: coreStates(l)}
+	// A failing certbot is one cause, told once per node: by the certificate it
+	// does not renew, or by its unit when no certificate is due.
+	told, unitTold := map[string]bool{}, map[string]bool{}
+	for id, inc := range open {
 		if c := parseCertID(id); c.manager == managerCertbot {
 			told[c.nodeID] = true
+		}
+		if s := l.byID[id]; s != nil && s.Kind == kindCertbot {
+			unitTold[inc.NodeID] = true
 		}
 	}
 	for _, c := range l.certs {
 		problem, ending := w.certificate(l, c, open[c.id])
+		if problem != nil && open[c.id] == nil && c.manager == managerCertbot && unitTold[c.nodeID] && !problem.Critical {
+			continue
+		}
 		out.add(problem, ending)
 		if problem != nil && c.manager == managerCertbot {
 			told[c.nodeID] = true
@@ -144,8 +159,14 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	}
 	for i := range l.services {
 		s := &l.services[i]
-		if open[s.ID] == nil && s.Kind == kindCertbot && (told[s.NodeID] || l.onlyUnusedDue(s.NodeID)) {
-			continue
+		if s.Kind == kindCertbot {
+			unused := l.onlyUnusedDue(s.NodeID)
+			if inc := open[s.ID]; inc != nil && unused {
+				out.add(nil, retired(inc, "Nothing on the node uses the certificates it has to renew. They can be deleted."))
+				continue
+			} else if inc == nil && (told[s.NodeID] || unused || !w.certbotJudged(l, s.NodeID)) {
+				continue
+			}
 		}
 		out.add(w.service(l, s, open[s.ID]))
 	}
@@ -160,11 +181,11 @@ func (w *Watch) Evaluate(in Input) Outcome {
 		out.Endings = append(out.Endings, *ending)
 	}
 	misses := w.misses
-	w.misses = map[string]time.Time{} // forgets the nodes that are gone
+	w.misses = map[string]miss{} // forgets the nodes that are gone
 	for _, c := range in.Controls {
 		id := c.subjectID()
-		if first, ok := misses[id]; ok {
-			w.misses[id] = first
+		if m, ok := misses[id]; ok {
+			w.misses[id] = m
 		}
 		out.add(w.control(l, c, open[id]))
 	}

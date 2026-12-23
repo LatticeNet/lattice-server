@@ -378,9 +378,28 @@ func (s *Server) commitNotifyPlan(plan notifyPlan) {
 	s.wakeNotifyOutbox()
 }
 
-// enqueueNotifyEvent plans and stores an event in one step.
-func (s *Server) enqueueNotifyEvent(eventType, title, body string, how notifyEnqueue) {
-	s.commitNotifyPlan(s.planNotifyEvent(eventType, title, body, how))
+// enqueueNotifyEvent plans and stores an event in one step, and reports whether
+// a channel will get it.
+func (s *Server) enqueueNotifyEvent(eventType, title, body string, how notifyEnqueue) (routed bool) {
+	plan := s.planNotifyEvent(eventType, title, body, how)
+	s.commitNotifyPlan(plan)
+	return len(plan.targets) > 0
+}
+
+// notifyEventRouted reports whether an event of this type would reach a channel
+// now, by the rules planNotifyTargets follows.
+func (s *Server) notifyEventRouted(eventType string) bool {
+	channels := map[string]bool{}
+	for _, c := range s.store.EnabledNotifyChannels() {
+		channels[c.ID] = true
+	}
+	rules := s.store.EnabledNotifyRules()
+	if len(rules) == 0 {
+		return len(channels) > 0
+	}
+	return slices.ContainsFunc(rules, func(rule model.NotifyRule) bool {
+		return notifyRuleMatches(rule, eventType) && slices.ContainsFunc(rule.ChannelIDs, func(id string) bool { return channels[id] })
+	})
 }
 
 // sendUnrecorded is the pre-outbox path, kept for a store that refuses the

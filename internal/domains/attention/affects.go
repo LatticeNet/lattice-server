@@ -51,7 +51,7 @@ func affectsSentence(a store.IncidentAffects) string {
 	case store.AffectsNone:
 		return "Nothing on the node uses it."
 	case store.AffectsUnknown:
-		return "Affects: unknown."
+		return "It is not known what uses it."
 	}
 	names := make([]string, len(a.Items))
 	for i, item := range a.Items {

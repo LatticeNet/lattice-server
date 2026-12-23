@@ -40,6 +40,11 @@ type track struct {
 	restarts                       []restartCount
 	restartCount                   int
 	activeSince                    string
+
+	// wasOn says that some scan found the unit not switched off, and offWhileUp
+	// that it was switched off when it last ran. They tell a unit that somebody
+	// switched off from one that runs without being enabled and then fails.
+	wasOn, offWhileUp bool
 }
 
 type restartCount struct {
@@ -70,6 +75,9 @@ func (w *Watch) observe(l *ledger) {
 }
 
 func (t *track) observe(s *services.Service) {
+	if s.ExpiresAt != nil && !t.scan.IsZero() && apart(t.scan, s.ObservedAt, s.ExpiresAt.Sub(s.ObservedAt)) {
+		*t = track{wasOn: t.wasOn, offWhileUp: t.offWhileUp}
+	}
 	t.scan = s.ObservedAt
 	count := func(n *int, holds bool) {
 		if holds {
@@ -79,6 +87,10 @@ func (t *track) observe(s *services.Service) {
 		}
 	}
 	up, stopped := isUp(s), s.Active == activeInactive
+	t.wasOn = t.wasOn || !unitOff(s)
+	if up {
+		t.offWhileUp = unitOff(s)
+	}
 	count(&t.failed, s.Health == services.HealthFailed)
 	count(&t.looping, s.Health == services.HealthFlapping)
 	count(&t.good, up || stopped)
@@ -130,11 +142,14 @@ func (t *track) proven() int {
 	return last - first - (unit - 1)
 }
 
-// switchedOff reports a unit that somebody disabled and that does not run.
-func switchedOff(s *services.Service) bool {
-	return (s.Enabled == "disabled" || strings.HasPrefix(s.Enabled, "masked")) &&
-		(s.Active == activeInactive || s.Health == services.HealthFailed)
+// unitOff reports a unit that does not start with the machine because somebody
+// decided so: it is disabled or masked, or its file was deleted.
+func unitOff(s *services.Service) bool {
+	return s.Enabled == "disabled" || strings.HasPrefix(s.Enabled, "masked") || noFile(s)
 }
+
+// noFile reports a unit that systemd still remembers without a file on disk.
+func noFile(s *services.Service) bool { return s.Supervisor == systemdSupervisor && s.Origin == "" }
 
 func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*Problem, *Ending) {
 	if s.Health == services.HealthUnknown {
@@ -146,7 +161,7 @@ func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*
 		switch {
 		case s.System, isCore(s):
 			return nil, nil
-		case t.failed >= confirmScans && !switchedOff(s) && s.Origin != originRuntime:
+		case t.failed >= confirmScans && s.Origin != originRuntime && !noFile(s) && (!unitOff(s) || t.offWhileUp):
 			return l.serviceProblem(KindServiceFailed, AdviceUnitFailed, s, t), nil
 		case looping:
 			return l.serviceProblem(KindServiceCrashLoop, AdviceCrashLoop, s, t), nil
@@ -156,7 +171,11 @@ func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*
 
 	wasLooping := open.Kind == KindServiceCrashLoop || open.Advice == AdviceCrashLoop
 	switch {
-	case switchedOff(s):
+	case noFile(s) && !isUp(s):
+		return nil, retired(open, "Its unit file was deleted.")
+	// Switching a failed unit off leaves it failed. Whether that happened, or
+	// the unit was never enabled, only an earlier scan can tell.
+	case unitOff(s) && (s.Active == activeInactive || s.Health == services.HealthFailed && t.wasOn):
 		return nil, retired(open, "It is disabled and does not run.")
 	case s.Health == services.HealthFailed:
 		return l.serviceProblem(open.Kind, AdviceUnitFailed, s, t), nil
@@ -216,29 +235,46 @@ func isCore(s *services.Service) bool {
 	return s.Supervisor == systemdSupervisor && s.Unit == coreUnit
 }
 
-// coreRetired looks at everything on a node that runs sing-box, because the
-// probe follows the process and not only the usual unit.
-func coreRetired(l *ledger) map[string]bool {
-	out := map[string]bool{}
+// CoreState is what the unit list of a node shows of its sing-box core.
+type CoreState int
+
+const (
+	// CorePresent: something that runs sing-box is on the list, up or failed.
+	CorePresent CoreState = iota
+	// CoreOff: its unit is on the list, disabled and stopped. Only a person does
+	// that.
+	CoreOff
+	// CoreAbsent: a complete list has nothing that runs sing-box. The core may
+	// have been removed. It may also have been a bare process that just died.
+	CoreAbsent
+)
+
+// coreStates looks at everything on a node that runs sing-box, because the probe
+// follows the process and not only the usual unit.
+func coreStates(l *ledger) map[string]CoreState {
+	out, unknown := map[string]CoreState{}, map[string]bool{}
 	for nodeID := range l.nodeNames {
 		if l.whole[[2]string{nodeID, services.SourceUnits}] {
-			out[nodeID] = true
+			out[nodeID] = CoreAbsent
 		}
 	}
-	unknown := map[string]bool{}
 	for i := range l.services {
 		s := &l.services[i]
-		if s.Kind != kindSingBox {
+		state, listed := out[s.NodeID]
+		if s.Kind != kindSingBox || !listed || noFile(s) && !isUp(s) {
 			continue
 		}
-		if s.Health == services.HealthUnknown {
+		switch {
+		case s.Health == services.HealthUnknown:
 			unknown[s.NodeID] = true
-		} else if _, ok := out[s.NodeID]; ok && !switchedOff(s) {
-			out[s.NodeID] = false
+		case !unitOff(s) || s.Active != activeInactive:
+			out[s.NodeID] = CorePresent
+		case state == CoreAbsent:
+			out[s.NodeID] = CoreOff
 		}
 	}
 	for nodeID := range unknown {
-		if out[nodeID] {
+		if out[nodeID] != CorePresent {
 			delete(out, nodeID)
 		}
 	}

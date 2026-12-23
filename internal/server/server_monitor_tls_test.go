@@ -104,7 +104,10 @@ func newTLSMonitorServer(t *testing.T, addr *string, now time.Time) (*Server, ht
 	rec := &notifyRecorder{}
 	srv.emitNotify = rec.record
 	srv.emitNotifyTyped = func(eventType, title, body string) { rec.record("["+eventType+"] "+title, body) }
-	srv.emitIncidentNotice = func(eventType, title, body string, _ []string) { rec.record("["+eventType+"] "+title, body) }
+	srv.emitIncidentNotice = func(eventType, title, body string, _ []string) bool {
+		rec.record("["+eventType+"] "+title, body)
+		return true
+	}
 	return srv, handler, rec
 }
 

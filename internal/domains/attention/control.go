@@ -18,6 +18,13 @@ const (
 // be. Something that reloads the ruleset takes seconds.
 const controlMissingFor = 3 * time.Minute
 
+// ControlReportTTL is how old a firewall report may be to prove that a
+// protection is or is not there. Agents send one every ten seconds.
+const ControlReportTTL = 5 * time.Minute
+
+// miss is a run of reports without a protection.
+type miss struct{ first, last time.Time }
+
 type ControlState int
 
 const (
@@ -59,16 +66,17 @@ func (w *Watch) control(l *ledger, c Control, open *store.Incident) (*Problem, *
 			return nil, retired(open, c.RetiredWhy)
 		}
 	case ControlMissing:
-		first, seen := w.misses[id]
-		if !seen {
-			first = c.ReportedAt
-			w.misses[id] = first
+		m, seen := w.misses[id]
+		if !seen || apart(m.last, c.ReportedAt, ControlReportTTL) {
+			m.first = c.ReportedAt
 		}
+		m.last = c.ReportedAt
+		w.misses[id] = m
 		if open != nil {
 			return l.controlProblem(c, open.Since), nil
 		}
-		if c.ReportedAt.Sub(first) >= controlMissingFor {
-			return l.controlProblem(c, first), nil
+		if c.ReportedAt.Sub(m.first) >= controlMissingFor {
+			return l.controlProblem(c, m.first), nil
 		}
 	}
 	return nil, nil

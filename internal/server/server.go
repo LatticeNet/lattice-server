@@ -364,7 +364,7 @@ type Server struct {
 	emitNotifyTyped func(eventType, title, body string)
 	// emitIncidentNotice is the seam the incident sweep sends through: a
 	// typed event that also names the incidents it reports.
-	emitIncidentNotice func(eventType, title, body string, incidentIDs []string)
+	emitIncidentNotice func(eventType, title, body string, incidentIDs []string) (routed bool)
 	// nodeAlerts holds which offline spell each node was alerted for; see
 	// notifyNodeLiveness.
 	nodeAlerts nodeOfflineAlerts

@@ -10,7 +10,6 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
-	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 const exitedContainerAge = 7 * day
@@ -51,7 +50,7 @@ func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID 
 	l := newLedger(now, nodes, snap)
 	items := []CleanupItem{}
 	for _, c := range l.certs {
-		if !c.known || c.affects().Status != store.AffectsNone {
+		if !l.unused(c) {
 			continue
 		}
 		detail := "expires " + c.fact.NotAfter.UTC().Format(time.DateOnly)

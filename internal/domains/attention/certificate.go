@@ -20,12 +20,14 @@ const (
 	factCert      = "tls.cert"
 	factRenewal   = "tls.renewal"
 	factConsumers = "tls.consumers"
+	reasonPending = "pending"
 
 	day = 24 * time.Hour
 	// A renewer starts when a third of the lifetime is left, at most 30 days.
-	// It then has renewalGrace to get it done before that alone is a problem.
+	// It then has a third of that time, at most maxRenewalGrace, to get it done
+	// before that alone is a problem.
 	maxRenewalWindow = 30 * day
-	renewalGrace     = 3 * day
+	maxRenewalGrace  = 3 * day
 	certCritical     = 5 * day
 )
 
@@ -42,7 +44,18 @@ type certificate struct {
 	}
 	scheduled *bool // nil when the agent cannot tell
 	checked   bool  // every service that could serve it was looked at
+	pending   bool  // the agent has not finished its first look for them
 	servedBy  []*services.Service
+	// When the answer about the uses came in, and for how long it is valid.
+	askedAt  time.Time
+	validFor time.Duration
+}
+
+// unknownUse counts the batches in a row that could not tell whether a
+// certificate is used.
+type unknownUse struct {
+	batch time.Time
+	count int
 }
 
 // parseCertID reads "cert:<node>/lineage/<manager>/<name>". Agents before the
@@ -99,9 +112,17 @@ func (l *ledger) readCertificates(snap graph.NodeSnapshot) {
 			}
 		case factConsumers:
 			var consumers struct {
-				Checked bool `json:"checked"`
+				Checked bool   `json:"checked"`
+				Reason  string `json:"reason"`
 			}
-			c.checked = json.Unmarshal(f.Value, &consumers) == nil && consumers.Checked
+			if json.Unmarshal(f.Value, &consumers) != nil {
+				continue
+			}
+			c.checked, c.pending = consumers.Checked, !consumers.Checked && consumers.Reason == reasonPending
+			c.askedAt = f.ObservedAt
+			if f.ExpiresAt != nil {
+				c.validFor = f.ExpiresAt.Sub(f.ObservedAt)
+			}
 		}
 	}
 	for _, e := range l.links {
@@ -133,6 +154,8 @@ func (c certificate) window() time.Duration {
 	return min(maxRenewalWindow, c.fact.NotAfter.Sub(c.fact.NotBefore)/3)
 }
 
+func (c certificate) grace() time.Duration { return min(maxRenewalGrace, c.window()/3) }
+
 func (c certificate) due(now time.Time) bool { return c.known && c.left(now) < c.window() }
 
 // affects names the services that serve the certificate and the names on it. A
@@ -149,8 +172,47 @@ func (c certificate) affects() store.IncidentAffects {
 	return found.affects(c.checked)
 }
 
+// unused reports a certificate that is proven to serve nobody: the agent looked
+// everywhere, and its list is current and complete.
+func (l *ledger) unused(c certificate) bool {
+	return c.known && l.whole[[2]string{c.nodeID, sourceCerts}] && c.affects().Status == store.AffectsNone
+}
+
+// observeUses counts how often in a row nobody could say whether a certificate
+// is used. One such answer can come from a look that was cut short.
+func (w *Watch) observeUses(l *ledger) {
+	next := make(map[string]unknownUse, len(w.uses))
+	for _, c := range l.certs {
+		u, counted := w.uses[c.id]
+		if c.askedAt.IsZero() { // no current answer; the next one says how long that was
+			if counted {
+				next[c.id] = u
+			}
+			continue
+		}
+		if c.pending || c.affects().Status != store.AffectsUnknown {
+			continue
+		}
+		if c.askedAt.After(u.batch) {
+			if !u.batch.IsZero() && apart(u.batch, c.askedAt, c.validFor) {
+				u.count = 0
+			}
+			u.batch = c.askedAt
+			u.count++
+		}
+		next[c.id] = u
+	}
+	w.uses = next
+}
+
+// judged reports that enough is known about the uses of a certificate to open an
+// incident for it.
+func (w *Watch) judged(c certificate) bool {
+	return !c.pending && (c.affects().Status != store.AffectsUnknown || w.uses[c.id].count >= confirmScans)
+}
+
 func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Problem, *Ending) {
-	if !c.known {
+	if !c.known || c.pending {
 		return nil, nil
 	}
 	if !c.due(l.now) {
@@ -161,10 +223,13 @@ func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Pr
 	}
 	affects := c.affects()
 	if affects.Status == store.AffectsNone {
-		if open == nil {
+		if open == nil || !l.unused(c) {
 			return nil, nil
 		}
 		return nil, retired(open, "Nothing on the node serves this certificate any more. It can be deleted.")
+	}
+	if open == nil && !w.judged(c) {
+		return nil, nil
 	}
 	left := c.left(l.now)
 	advice, why := "", ""
@@ -173,7 +238,7 @@ func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Pr
 		advice, why = AdviceRenewalFailed, "The last run of certbot failed."
 	case c.scheduled != nil && !*c.scheduled:
 		advice, why = AdviceRenewalNotScheduled, "Nothing on the node schedules a renewal."
-	case left < c.window()-renewalGrace:
+	case left < c.window()-c.grace():
 		advice, why = AdviceRenewalOverdue, "It should have been renewed by now."
 	default:
 		// Due, and nothing is known to be in the way. An open incident stays:
@@ -237,12 +302,24 @@ func (l *ledger) onlyUnusedDue(nodeID string) bool {
 		}
 		if c.due(l.now) {
 			due = true
-			if c.affects().Status != store.AffectsNone {
+			if !l.unused(c) {
 				return false
 			}
 		}
 	}
-	return due && l.whole[[2]string{nodeID, sourceCerts}]
+	return due
+}
+
+// certbotJudged reports that a failure of certbot can be told apart from the
+// failure to renew one certificate: the list of its certificates is current and
+// complete, and what is due on it has been judged.
+func (w *Watch) certbotJudged(l *ledger, nodeID string) bool {
+	for _, c := range l.certs {
+		if c.nodeID == nodeID && c.manager == managerCertbot && (c.pending || c.due(l.now) && !w.judged(c)) {
+			return false
+		}
+	}
+	return l.whole[[2]string{nodeID, sourceCerts}]
 }
 
 func (l *ledger) affectedByCertbot(nodeID string) store.IncidentAffects {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -33,8 +34,9 @@ const (
 
 // track is what the last scans said about one service.
 type track struct {
-	scan                           time.Time
-	failed, looping, good, stopped int // scans in a row
+	scan                           graph.Count // the last report that was looked at
+	seen                           time.Time   // when it arrived
+	failed, looping, good, stopped int         // scans in a row
 	badSince                       time.Time
 	steadySince                    time.Time // up since then without a restart
 	restarts                       []restartCount
@@ -60,8 +62,14 @@ func (w *Watch) observe(l *ledger) {
 		if t == nil {
 			t = &track{}
 		}
-		if s.Health != services.HealthUnknown && s.ObservedAt.After(t.scan) {
-			t.observe(s)
+		if isNew, inARow := s.Scan.After(t.scan); isNew {
+			t.scan = s.Scan.Count
+			if !inARow || s.Health == services.HealthUnknown {
+				t.failed, t.looping, t.good, t.stopped = 0, 0, 0, 0
+			}
+			if s.Health != services.HealthUnknown && !s.Scan.Captured.IsZero() {
+				t.observe(s)
+			}
 		}
 		next[s.ID] = t
 		if s.Health == services.HealthFailed && s.Oneshot && s.Origin == originPackage {
@@ -75,10 +83,11 @@ func (w *Watch) observe(l *ledger) {
 }
 
 func (t *track) observe(s *services.Service) {
-	if s.ExpiresAt != nil && !t.scan.IsZero() && apart(t.scan, s.ObservedAt, s.ExpiresAt.Sub(s.ObservedAt)) {
-		*t = track{wasOn: t.wasOn, offWhileUp: t.offWhileUp}
+	// After a silence nobody knows since when it is as it is.
+	if s.ExpiresAt != nil && !t.seen.IsZero() && apart(t.seen, s.ObservedAt, s.ExpiresAt.Sub(s.ObservedAt)) {
+		*t = track{scan: t.scan, wasOn: t.wasOn, offWhileUp: t.offWhileUp}
 	}
-	t.scan = s.ObservedAt
+	t.seen = s.ObservedAt
 	count := func(n *int, holds bool) {
 		if holds {
 			*n++
@@ -99,13 +108,13 @@ func (t *track) observe(s *services.Service) {
 	case up || stopped:
 		t.badSince = time.Time{}
 	case t.badSince.IsZero():
-		t.badSince = t.scan
+		t.badSince = t.seen
 	}
 	switch {
 	case !up:
 		t.steadySince = time.Time{}
 	case t.steadySince.IsZero(), s.Restarts != t.restartCount, s.Since != t.activeSince:
-		t.steadySince = t.scan
+		t.steadySince = t.seen
 	}
 	t.restartCount, t.activeSince = s.Restarts, s.Since
 
@@ -113,11 +122,11 @@ func (t *track) observe(s *services.Service) {
 		t.restarts = nil // systemd starts to count again when a unit is reset
 	}
 	if n := len(t.restarts); n > 0 && t.restarts[n-1].count == s.Restarts {
-		t.restarts[n-1].seen = t.scan
+		t.restarts[n-1].seen = t.seen
 	} else {
-		t.restarts = append(t.restarts, restartCount{s.Restarts, t.scan})
+		t.restarts = append(t.restarts, restartCount{s.Restarts, t.seen})
 	}
-	for t.scan.Sub(t.restarts[0].seen) > loopWindow {
+	for t.seen.Sub(t.restarts[0].seen) > loopWindow {
 		t.restarts = t.restarts[1:]
 	}
 }
@@ -152,7 +161,7 @@ func unitOff(s *services.Service) bool {
 func noFile(s *services.Service) bool { return s.Supervisor == systemdSupervisor && s.Origin == "" }
 
 func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*Problem, *Ending) {
-	if s.Health == services.HealthUnknown {
+	if s.Health == services.HealthUnknown || s.Scan.Captured.IsZero() {
 		return nil, nil
 	}
 	t := w.services[s.ID]
@@ -184,7 +193,7 @@ func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*
 		return l.serviceProblem(open.Kind, AdviceCrashLoop, s, t), nil
 	case t.stopped >= confirmScans:
 		return nil, recovered(open, "is stopped and no longer failing", "It was stopped.")
-	case wasLooping && isUp(s) && t.scan.Sub(t.steadySince) >= loopWindow:
+	case wasLooping && isUp(s) && t.seen.Sub(t.steadySince) >= loopWindow:
 		return nil, recovered(open, "stopped restarting", fmt.Sprintf("It has been up for %d minutes without a restart.", int(loopWindow/time.Minute)))
 	case !wasLooping && isUp(s) && t.good >= confirmScans:
 		return nil, recovered(open, "is running again", "Two scans in a row found it running.")

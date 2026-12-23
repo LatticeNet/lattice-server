@@ -29,6 +29,10 @@ const (
 	EventControlRestored    = attention.KindControlRestored
 	EventCertRenewalFailing = attention.KindCertRenewalFailing
 	EventCertRenewed        = attention.KindCertRenewed
+	EventLedgerDrift        = attention.KindLedgerDrift
+	EventLedgerBalanced     = attention.KindLedgerBalanced
+	EventExposureUnexpected = attention.KindExposureUnexpected
+	EventExposureClosed     = attention.KindExposureClosed
 )
 
 // attentionKnockGate names the SSH gate for the files that may not import the
@@ -36,8 +40,13 @@ const (
 const attentionKnockGate = attention.ControlKnockGate
 
 const (
-	attentionEvery       = time.Minute
-	attentionReadTimeout = 10 * time.Second
+	// attentionEvery is the shortest time between two evaluations. Each liveness
+	// sweep evaluates, three times for each report of the services: an evaluation
+	// that misses a report has to count from the start.
+	attentionEvery = 15 * time.Second
+	// servicesReportedEvery is how often agents report their units and containers.
+	servicesReportedEvery = time.Minute
+	attentionReadTimeout  = 10 * time.Second
 	// absentCoreAge is how old an incident has to be before the absence of the
 	// core means that it was removed.
 	absentCoreAge = 24 * time.Hour
@@ -54,7 +63,7 @@ type attentionState struct {
 }
 
 // evaluateAttention compares one snapshot of the fleet with the open incidents,
-// at most once a minute. The liveness sweep calls it, never a request.
+// at every liveness sweep. No request calls it.
 func (s *Server) evaluateAttention(now time.Time) {
 	st := &s.attention
 	st.mu.Lock()
@@ -66,8 +75,12 @@ func (s *Server) evaluateAttention(now time.Time) {
 
 	// A disabled node is refused at the door, and one that withholds its
 	// services reports none: their last reports prove nothing.
+	withheld := map[string]bool{}
 	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool {
-		return n.Disabled || agentlevel.Withholds(n, model.AgentWithheldServices)
+		if !n.Disabled && agentlevel.Withholds(n, model.AgentWithheldServices) {
+			withheld[n.ID] = true
+		}
+		return n.Disabled || withheld[n.ID]
 	})
 	var snap graph.NodeSnapshot
 	if s.graphStore != nil {
@@ -79,16 +92,21 @@ func (s *Server) evaluateAttention(now time.Time) {
 			return
 		}
 	}
+	ledger := s.store.ServiceLedger()
 	out := st.watch.Evaluate(attention.Input{
-		Now: now, Nodes: nodes, Snapshot: snap,
+		Now: now, Nodes: nodes, Withheld: withheld, Snapshot: snap,
 		Controls: s.attentionControls(nodes, now),
 		Active:   s.store.ActiveIncidents(),
+		Ledger:   ledger, Networks: s.meshAddresses(nodes, ledger),
 	})
 	for _, e := range out.Endings {
 		msg := incidentMessage{title: e.Title, detail: e.Detail, line: e.Line}
-		if e.Retired {
+		switch {
+		case e.Silent:
+			s.supersedeIncident(e.Key, now, msg)
+		case e.Retired:
 			s.retireIncident(e.Key, now, msg)
-		} else {
+		default:
 			s.resolveIncident(e.Key, now, msg)
 		}
 	}
@@ -103,6 +121,48 @@ func (s *Server) evaluateAttention(now time.Time) {
 		}, now)
 	}
 	s.settleRetiredCores(out.Cores, now)
+}
+
+// meshAddresses names the addresses of the nodes with a baseline or a
+// declaration that belong to a tailnet or a WireGuard interface, from the
+// interfaces in their firewall reports. A name stays right when the report is
+// old, so its age does not matter.
+func (s *Server) meshAddresses(nodes []model.Node, ledger store.ServiceLedger) map[string]map[string]string {
+	signed := map[string]bool{}
+	for nodeID := range ledger.Baselines {
+		signed[nodeID] = true
+	}
+	for _, d := range ledger.Declarations {
+		signed[d.NodeID] = true
+	}
+	out := map[string]map[string]string{}
+	for _, n := range nodes {
+		if !signed[n.ID] {
+			continue
+		}
+		names := map[string]string{}
+		if n.WireGuardIP != "" {
+			names[strings.TrimSpace(n.WireGuardIP)] = attention.NetworkWireGuard
+		}
+		report, _ := s.store.GuardRealitySnapshot(n.ID)
+		for _, iface := range report.Reality.Interfaces {
+			network := ""
+			switch {
+			case strings.HasPrefix(iface.Name, "tailscale"):
+				network = attention.NetworkTailnet
+			case strings.HasPrefix(iface.Name, "wg"):
+				network = attention.NetworkWireGuard
+			default:
+				continue
+			}
+			for _, addr := range iface.Addresses {
+				host, _, _ := strings.Cut(addr, "/")
+				names[host] = network
+			}
+		}
+		out[n.ID] = names
+	}
+	return out
 }
 
 // settleRetiredCores ends service.down for a sing-box core that was disabled or
@@ -221,7 +281,7 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, p princip
 	s.attention.mu.Lock()
 	inUse := s.attention.watch.InUse()
 	s.attention.mu.Unlock()
-	items, err := attention.Cleanup(r.Context(), serviceHost{s.store, s.graphStore}, s.now(), inUse, func(nodeID string) bool {
+	items, err := attention.Cleanup(r.Context(), s.serviceHost(), s.now(), inUse, func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
 	})
 	if err != nil {

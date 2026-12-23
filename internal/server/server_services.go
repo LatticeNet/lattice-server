@@ -3,26 +3,45 @@ package server
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	sdkid "github.com/LatticeNet/lattice-sdk/id"
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
-// serviceHost gives the services domain the state it reads.
+// serviceHost gives the services domain the state it reads and signs.
 type serviceHost struct {
 	*store.Store
-	graph *graph.Store
+	graph  *graph.Store
+	logger *log.Logger
 }
 
-func (s *Server) serviceHost() serviceHost { return serviceHost{s.store, s.graphStore} }
+func (s *Server) serviceHost() serviceHost { return serviceHost{s.store, s.graphStore, s.logger} }
+
+// UpdateServiceLedger reports a change that is stored as stored, as the guard
+// reality route does: it is in effect and a restart reads it, so the caller is
+// answered and the audit written. Readiness says that the directory of the state
+// was not synced.
+func (h serviceHost) UpdateServiceLedger(change func(*store.ServiceLedger) error) error {
+	err := h.Store.UpdateServiceLedger(change)
+	if errors.Is(err, store.ErrServiceLedgerDurabilityDegraded) {
+		h.logger.Printf("services: %v", err)
+		return nil
+	}
+	return err
+}
 
 // NodeSnapshot leaves out the rows that say nothing about now, because their
 // node withholds its services or withheld them after it sent the rows.
@@ -32,6 +51,9 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 		// The graph keeps whole seconds: a row counts for all of its second.
 		return !h.EvidenceCounts(nodeID, model.AgentWithheldServices, observed.Add(time.Second-time.Nanosecond))
 	}
+	// Nor does a report from before the node withheld them count as the one before
+	// the first new one.
+	snap.StartRow(func(r graph.SourceRecord) bool { return stale(r.NodeID, r.PreviousAt) })
 	snap.Entities = slices.DeleteFunc(snap.Entities, func(e graph.EntityRecord) bool { return stale(entityNodeID(e.ID), e.ObservedAt) })
 	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
 	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })
@@ -61,6 +83,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, p princi
 		Category:   params.Get("category"),
 		Supervisor: params.Get("supervisor"),
 		System:     params.Get("system") == "1",
+		Fleet:      params.Get("node_id") == "" && !principalHasNodeRestriction(p),
 	}
 	if raw := params.Get("node_id"); raw != "" {
 		query.NodeID = s.store.ResolveNodeID(raw)
@@ -135,7 +158,7 @@ func (s *Server) handleCloudDiscover(w http.ResponseWriter, r *http.Request, p p
 			ServiceName:    svc.LocalName,
 			SuggestedKind:  suggestedWorkloadKind(svc),
 			State:          svc.Health,
-			AlreadyAdopted: svc.WorkloadID != "",
+			AlreadyAdopted: svc.WorkloadID != "" || svc.Declaration != nil,
 			AdoptedID:      svc.WorkloadID,
 		})
 	}
@@ -243,4 +266,274 @@ func dedupeDNSListeners(in []model.DNSListener) []model.DNSListener {
 		return out[i].Protocol < out[j].Protocol
 	})
 	return out
+}
+
+// The writes of the service ledger. Each of them needs workload:admin on the
+// node of the service, so a token that is confined to some nodes can sign there.
+//
+//	POST   /api/services/declare            sign services as they run now
+//	POST   /api/services/retire             say that a service should be gone
+//	POST   /api/services/undeclare          remove a declaration, or dismiss an old record
+//	POST   /api/services/baseline           declare everything a node runs
+//	DELETE /api/services/baseline?node_id=  stop the watch for new listeners
+
+const maxServiceNoteLen = 500
+
+func (s *Server) serviceSigner(p principal) services.Signer {
+	return services.Signer{
+		Name:    principalLabel(p),
+		May:     func(nodeID string) bool { return rbac.Allows(p.Principal, "workload:admin", nodeID) },
+		MayRead: func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) },
+		Now:     s.now().UTC(),
+	}
+}
+
+func (s *Server) auditService(p principal, action, nodeID, serviceID string, d *services.Declaration) {
+	ev := model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: action, Scope: "workload:admin", Decision: "allow",
+		Metadata: map[string]string{"service": serviceID}}
+	if d != nil {
+		// Not the note: it is private like the rest of the ledger, and the audit is
+		// not encrypted.
+		ev.Metadata["name"], ev.Metadata["version"] = d.Name, strconv.FormatInt(d.Version, 10)
+	}
+	s.recordPrincipalAudit(p, ev)
+}
+
+func (s *Server) auditSigned(p principal, signed []store.ServiceDeclaration, how string) {
+	for _, d := range signed {
+		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: d.NodeID, Action: "service.declare", Scope: "workload:admin", Decision: "allow",
+			Metadata: map[string]string{"service": services.EntityKind + ":" + d.Key(), "name": d.Name, "version": strconv.FormatInt(d.Version, 10), "by": how}})
+	}
+}
+
+func checkServiceText(name, note *string) error {
+	if name != nil {
+		*name = strings.TrimSpace(*name)
+		if err := sdkid.ValidateDisplayName(*name); err != nil {
+			return fieldError("name", err)
+		}
+	}
+	if note != nil {
+		*note = strings.TrimSpace(*note)
+		if utf8.RuneCountInString(*note) > maxServiceNoteLen {
+			return fieldErrorf("note", "a note is at most %d characters", maxServiceNoteLen)
+		}
+	}
+	return nil
+}
+
+// handleServiceDeclare answers with one result per item. When all items have one
+// status it is that of the response, so a single stale item is a plain 409.
+func (s *Server) handleServiceDeclare(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	var req struct {
+		Items []services.SignItem `json:"items"`
+		Name  *string             `json:"name,omitempty"`
+		Note  *string             `json:"note,omitempty"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	switch {
+	case len(req.Items) == 0 || len(req.Items) > services.MaxSigned:
+		writeError(w, http.StatusBadRequest, fieldErrorf("items", "between 1 and %d services can be declared at once", services.MaxSigned))
+		return
+	case req.Name != nil && len(req.Items) > 1:
+		writeError(w, http.StatusBadRequest, fieldErrorf("name", "a name is for one service"))
+		return
+	}
+	if err := checkServiceText(req.Name, req.Note); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	results, err := services.Declare(r.Context(), s.serviceHost(), s.serviceSigner(p), req.Items, req.Name, req.Note)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	status := results[0].Status
+	for _, res := range results {
+		switch res.Status {
+		case http.StatusOK:
+			s.auditService(p, "service.declare", res.NodeID, res.ID, res.Declaration)
+		case http.StatusForbidden:
+			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: res.NodeID, Action: "service.declare", Scope: "workload:admin",
+				Decision: "deny", Reason: "missing scope or server allowlist denied", Metadata: map[string]string{"service": res.ID}})
+		}
+		if res.Status != status {
+			status = http.StatusMultiStatus
+		}
+	}
+	body := map[string]any{"results": results}
+	if status >= http.StatusBadRequest {
+		body["error"] = model.APIError{Code: results[0].Error, Message: "no service was declared"}
+	}
+	writeJSON(w, status, body)
+}
+
+// serviceTarget finds the node of a service id and checks that p may sign there.
+func (s *Server) serviceTarget(w http.ResponseWriter, p principal, serviceID string) (nodeID string, ok bool) {
+	nodeID, _, ok = services.SplitID(serviceID)
+	if !ok {
+		writeError(w, http.StatusBadRequest, fieldErrorf("id", "not the id of a service"))
+		return "", false
+	}
+	return nodeID, s.requireNodeScope(w, p, "workload:admin", nodeID)
+}
+
+func (s *Server) handleServiceRetire(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	var req struct {
+		ID   string `json:"id"`
+		Note string `json:"note"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	nodeID, ok := s.serviceTarget(w, p, req.ID)
+	if !ok {
+		return
+	}
+	if err := checkServiceText(nil, &req.Note); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	d, err := services.Retire(r.Context(), s.serviceHost(), s.serviceSigner(p), req.ID, req.Note)
+	if err != nil {
+		writeLedgerError(w, err)
+		return
+	}
+	s.auditService(p, "service.retire", nodeID, req.ID, d)
+	writeJSON(w, http.StatusOK, map[string]any{"id": req.ID, "declaration": d})
+}
+
+func (s *Server) handleServiceUndeclare(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	var req struct {
+		ID       string `json:"id"`
+		RecordID string `json:"record_id"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	if req.RecordID != "" {
+		if req.ID != "" {
+			writeError(w, http.StatusBadRequest, fieldErrorf("record_id", "name a service or a record, not both"))
+			return
+		}
+		s.dismissRecord(w, p, req.RecordID)
+		return
+	}
+	nodeID, ok := s.serviceTarget(w, p, req.ID)
+	if !ok {
+		return
+	}
+	if err := services.Undeclare(r.Context(), s.serviceHost(), req.ID); err != nil {
+		writeLedgerError(w, err)
+		return
+	}
+	s.auditService(p, "service.undeclare", nodeID, req.ID, nil)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// dismissRecord takes an old adopted record off the pending list. It signs
+// nothing.
+func (s *Server) dismissRecord(w http.ResponseWriter, p principal, recordID string) {
+	nodeID, ok := services.RecordNode(s.serviceHost(), recordID)
+	if !ok {
+		writeLedgerError(w, services.ErrNoRecord)
+		return
+	}
+	if !s.requireNodeScope(w, p, "workload:admin", nodeID) {
+		return
+	}
+	if err := services.DismissRecord(s.serviceHost(), recordID); err != nil {
+		writeLedgerError(w, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: "service.undeclare", Scope: "workload:admin", Decision: "allow",
+		Metadata: map[string]string{"record": recordID}})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func writeLedgerError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, services.ErrNotDeclared):
+		writeError(w, http.StatusNotFound, apiError(services.RefusedNotDeclared, err.Error()))
+	case errors.Is(err, services.ErrNoRecord):
+		writeError(w, http.StatusNotFound, apiError(services.RefusedNotFound, err.Error()))
+	case errors.Is(err, services.ErrNoBaseline):
+		writeError(w, http.StatusNotFound, err)
+	default:
+		writeError(w, http.StatusInternalServerError, err)
+	}
+}
+
+func (s *Server) handleServiceBaseline(w http.ResponseWriter, r *http.Request, p principal) {
+	var req struct {
+		NodeID string `json:"node_id"`
+		Hash   string `json:"hash"`
+	}
+	switch r.Method {
+	case http.MethodPost:
+		if !decodeClientJSON(w, r, &req) {
+			return
+		}
+	case http.MethodDelete:
+		req.NodeID = r.URL.Query().Get("node_id")
+	default:
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	nodeID := s.store.ResolveNodeID(strings.TrimSpace(req.NodeID))
+	if nodeID == "" {
+		writeError(w, http.StatusBadRequest, fieldErrorf("node_id", "node_id is required"))
+		return
+	}
+	if !s.requireNodeScope(w, p, "workload:admin", nodeID) {
+		return
+	}
+	if _, ok := s.store.Node(nodeID); !ok {
+		writeError(w, http.StatusNotFound, errors.New("node not found"))
+		return
+	}
+	host, signer := s.serviceHost(), s.serviceSigner(p)
+	audited := func(action string, meta map[string]string) {
+		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: nodeID, Action: action, Scope: "workload:admin", Decision: "allow", Metadata: meta})
+	}
+	if r.Method == http.MethodDelete {
+		if err := services.RemoveBaseline(host, nodeID); err != nil {
+			writeLedgerError(w, err)
+			return
+		}
+		audited("service.baseline.remove", nil)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	signed, offer, refused, err := services.SignBaseline(r.Context(), host, signer, nodeID, req.Hash)
+	switch {
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	case refused != "":
+		body := map[string]any{"error": model.APIError{Code: refused, Message: "the baseline was not signed"}}
+		if offer.Hash != "" && signer.MayRead(nodeID) {
+			body["observed"] = offer
+		}
+		writeJSON(w, http.StatusConflict, body)
+		return
+	}
+	s.auditSigned(p, signed, "baseline")
+	audited("service.baseline.sign", map[string]string{"hash": offer.Hash, "services": strconv.Itoa(len(offer.Services)), "signed": strconv.Itoa(len(signed))})
+	writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "hash": offer.Hash, "signed_by": signer.Name, "signed_at": signer.Now,
+		"services": len(offer.Services), "signed": len(signed)})
 }

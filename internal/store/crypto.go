@@ -36,6 +36,7 @@ import (
 //   - model.ProxyUser.UUID/Password/SubToken subscriber credentials and subscription bearer token
 //   - model.Task.Script                 node-executed script body; may carry generated deployment secrets
 //   - BeaconTarget.Key                  a node's beacon target key (design 29 D3)
+//   - ServiceLedger, as a whole         no credential, but where every service listens (design 35 D7)
 //
 // When adding a new persisted credential, encrypt it here AND extend
 // stateHasEnvelope so the lost-key guard stays accurate.
@@ -277,6 +278,13 @@ func encryptedState(st State, c secret.Cipher) (State, error) {
 			return State{}, fmt.Errorf("encrypt witness lease seed: %w", err)
 		}
 		out.WitnessLeaseSeed = encSeed
+	}
+	if !st.ServiceLedger.empty() {
+		sealed, err := sealServiceLedger(st.ServiceLedger, c)
+		if err != nil {
+			return State{}, err
+		}
+		out.SealedServiceLedger, out.ServiceLedger = sealed, ServiceLedger{}
 	}
 
 	return out, nil
@@ -535,6 +543,13 @@ func decryptState(st *State, c secret.Cipher) error {
 		}
 		st.WitnessLeaseSeed = decSeed
 	}
+	if st.SealedServiceLedger != "" {
+		ledger, err := openServiceLedger(st.SealedServiceLedger, c)
+		if err != nil {
+			return err
+		}
+		st.ServiceLedger, st.SealedServiceLedger = ledger, ""
+	}
 
 	return nil
 }
@@ -558,7 +573,7 @@ func stateHasEnvelope(st *State) bool {
 			return true
 		}
 	}
-	if secret.IsEnvelope(st.WitnessLeaseSeed) {
+	if secret.IsEnvelope(st.WitnessLeaseSeed) || st.SealedServiceLedger != "" {
 		return true
 	}
 	for _, e := range st.PluginSecrets {

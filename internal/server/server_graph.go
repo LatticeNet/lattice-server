@@ -107,6 +107,10 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 		ProjectOnce: s.projectNodesToGraph,
 	})
 	mux.HandleFunc("/api/services", s.withAuth("node:read", s.handleServices))
+	mux.HandleFunc("/api/services/declare", s.withAuth("workload:admin", s.handleServiceDeclare))
+	mux.HandleFunc("/api/services/retire", s.withAuth("workload:admin", s.handleServiceRetire))
+	mux.HandleFunc("/api/services/undeclare", s.withAuth("workload:admin", s.handleServiceUndeclare))
+	mux.HandleFunc("/api/services/baseline", s.withAuth("workload:admin", s.handleServiceBaseline))
 	mux.HandleFunc("/api/cleanup", s.withAuth("node:read", s.handleCleanup))
 }
 
@@ -185,11 +189,6 @@ func (s *Server) projectNodesToGraph() {
 		if raw, err := json.Marshal(status); err == nil {
 			facts = append(facts, model.GraphFact{Entity: entityID, Key: "node.status", Value: raw})
 		}
-		if n.Reachability != nil && n.Reachability.Mode != "" {
-			if raw, err := json.Marshal(n.Reachability.Mode); err == nil {
-				facts = append(facts, model.GraphFact{Entity: entityID, Key: "net.ipv4_class", Value: raw})
-			}
-		}
 	}
 
 	for _, w := range s.store.WorkloadUnits() {
@@ -218,13 +217,6 @@ func (s *Server) projectNodesToGraph() {
 			Scope:  w.Slug,
 			Labels: wLabels,
 		})
-		state := "disabled"
-		if w.Enabled {
-			state = "enabled"
-		}
-		if raw, err := json.Marshal(state); err == nil {
-			facts = append(facts, model.GraphFact{Entity: eid, Key: "workload.state", Value: raw})
-		}
 	}
 	for _, db := range s.store.ManagedDatabases() {
 		if !sdkid.ValidGraphEntityID("database:" + db.ID) {
@@ -246,9 +238,6 @@ func (s *Server) projectNodesToGraph() {
 			Scope:  db.Engine,
 			Labels: dbLabels,
 		})
-		if raw, err := json.Marshal(db.Engine); err == nil && db.Engine != "" {
-			facts = append(facts, model.GraphFact{Entity: eid, Key: "database.engine", Value: raw})
-		}
 	}
 	for _, rt := range s.store.PublishedRoutes() {
 		if !sdkid.ValidGraphEntityID("route:" + rt.ID) {
@@ -271,9 +260,6 @@ func (s *Server) projectNodesToGraph() {
 			Name:   rt.Hostname + rt.PathPrefix,
 			Labels: rtLabels,
 		})
-		if raw, err := json.Marshal(rt.IngressMode); err == nil && rt.IngressMode != "" {
-			facts = append(facts, model.GraphFact{Entity: eid, Key: "edge.ingress_mode", Value: raw})
-		}
 	}
 
 	if err := s.graphStore.UpsertProjectedEntities(context.Background(), "projection:state-nodes", entities, facts); err != nil {

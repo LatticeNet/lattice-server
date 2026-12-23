@@ -28,6 +28,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 const (
@@ -619,7 +620,17 @@ func (s *Server) handleNodesRekey(w http.ResponseWriter, r *http.Request, p prin
 	}
 
 	remapped := map[string]string{}
+	rekeyed := func(res store.RekeyNodeResult) {
+		remapped[res.OldID] = res.NewID
+		if res.IncidentsErr != nil {
+			s.logger.Printf("node rekey: store the incidents of %q under %q: %v", res.OldID, res.NewID, res.IncidentsErr)
+		}
+	}
 	var err error
+	// An evaluation that read the incidents before the rekey would write them
+	// back under the old id.
+	s.attention.mu.Lock()
+	s.incidentMu.Lock()
 	if strings.TrimSpace(req.OldID) != "" {
 		newID := strings.TrimSpace(req.NewID)
 		if newID == "" {
@@ -628,15 +639,17 @@ func (s *Server) handleNodesRekey(w http.ResponseWriter, r *http.Request, p prin
 		res, rerr := s.store.RekeyNode(req.OldID, newID)
 		err = rerr
 		if err == nil {
-			remapped[res.OldID] = res.NewID
+			rekeyed(res)
 		}
 	} else {
 		results, rerr := s.store.RekeyMalformedNodes()
 		err = rerr
 		for _, res := range results {
-			remapped[res.OldID] = res.NewID
+			rekeyed(res)
 		}
 	}
+	s.incidentMu.Unlock()
+	s.attention.mu.Unlock()
 
 	if len(remapped) > 0 {
 		if s.graphStore != nil {

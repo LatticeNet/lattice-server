@@ -192,6 +192,8 @@ The `-timeout 25m` is not decorative. `internal/server` alone runs well past
 `go test`'s 10 minute default under `-race -cover`, so a plain `go test ./...`
 fails on a timeout that has nothing to do with the code under test.
 
+`LATTICE_SIM_FULL=1 go test -v -run '^TestADay' ./internal/server/` simulates 44 nodes for 24 hours and checks which messages they send; CI runs a short day of 6 nodes.
+
 ## Docker
 
 The server image embeds `lattice-dashboard` and keeps runtime state under
@@ -929,6 +931,14 @@ Use the compose file and deployment guide in the umbrella repository:
   HTTP uses the same SSRF/egress guard as webhooks.
 
 ## Storage
+
+While the release before this one runs on this data directory, after going back
+to it, do not give a node a new id: that release does not move the open service
+incidents with the node, and they are sent again after the next upgrade.
+
+Signing the service baseline of a node again keeps the ports of a system service
+that is not listed at that moment (`not_listed_now` in `left_out`). To drop them,
+remove the baseline and sign a new one.
 
 - The default server store is still the encrypted JSON state file plus the
   append-only hash-chained audit WAL (`<state>.audit-wal`) and a local sidecar

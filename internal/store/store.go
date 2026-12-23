@@ -166,8 +166,6 @@ type State struct {
 	// ReportedAgain is when each node last began to report an item it had
 	// withheld (evidence.go), keyed by node id.
 	ReportedAgain map[string]agentlevel.Again `json:"reported_again,omitempty"`
-	// newerState is carried and not read (newer_state.go).
-	newerState
 	// NotifyWebhooks are operator-authored inbound entry points (notify_webhook.go).
 	// They hold a PBKDF2 secret hash, not a reversible secret, so unlike
 	// NotifyChannels they need no pass in crypto.go.
@@ -226,6 +224,12 @@ type State struct {
 	// SSHGuardRetirements names the nodes whose SSH gate was given up on
 	// purpose, keyed by node id.
 	SSHGuardRetirements map[string]SSHGuardRetirement `json:"sshguard_retirements,omitempty"`
+	// ServiceLedger is what the operator signed about services
+	// (service_ledger.go). Replaced as a whole, never written into.
+	ServiceLedger ServiceLedger `json:"service_ledger,omitzero"`
+	// SealedServiceLedger is ServiceLedger on disk while encryption is on. It is
+	// empty in memory.
+	SealedServiceLedger string `json:"service_ledger_sealed,omitempty"`
 	// v3 Sovereign Cloud state collections (zero-value omitempty for clean upgrades).
 	WitnessLeaseSeed    string                              `json:"witness_lease_seed,omitempty"`
 	ActiveWitnessLease  *model.WitnessMaintenanceLease      `json:"active_witness_lease,omitempty"`
@@ -630,6 +634,7 @@ func openWithCipher(path string, cph secret.Cipher, syncParentDir func(string) e
 			s.loadedLastSeen[nodeID] = n.LastSeen
 		}
 	}
+	s.settleServiceLedger()
 	s.confirmParentDirDurability()
 	return s, nil
 }

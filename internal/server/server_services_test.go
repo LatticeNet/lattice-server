@@ -25,6 +25,8 @@ type servicesFixture struct {
 	cookies []*http.Cookie
 	csrf    string
 	tokens  map[string]string
+	posted  int           // batches so far; no two of them were captured at one instant
+	skew    time.Duration // of the clocks of the nodes
 }
 
 func newServicesFixture(t *testing.T, nodeIDs ...string) *servicesFixture {
@@ -86,6 +88,10 @@ func composeService(project, service, image, active, sub string, ports ...string
 
 func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 	f.t.Helper()
+	f.post(f.batch(nodeID, collector, list...))
+}
+
+func (f *servicesFixture) batch(nodeID, collector string, list ...observed) model.FactBatch {
 	b := model.FactBatch{NodeID: nodeID, Collector: collector, Schema: model.GraphSchemaV1, TTLSec: 300}
 	for _, o := range list {
 		id := "service:" + nodeID + "/" + o.path
@@ -101,14 +107,22 @@ func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 				model.GraphFact{Entity: id, Key: "service.spec", Value: json.RawMessage(fmt.Sprintf(`{"supervisor":%q,"enabled":%q,"type":%q}`, o.labels["supervisor"], cmp.Or(o.enabled, "enabled"), cmp.Or(o.typ, "simple")))})
 		}
 	}
-	f.post(b)
+	return b
 }
 
 // post sends a batch with the hash an agent would give it: the server takes a
-// hash it knows as "nothing changed".
+// hash it knows as "nothing changed". Its capture time is not part of the hash.
 func (f *servicesFixture) post(b model.FactBatch) (hash string) {
 	f.t.Helper()
 	b.Hash = fmt.Sprintf("%x", sha256.Sum256(mustJSON(f.t, b)))
+	f.posted++
+	b.ObservedAt = f.clock.now().Add(f.skew + time.Duration(f.posted)*time.Millisecond)
+	return f.deliver(b)
+}
+
+// deliver sends a batch as it is.
+func (f *servicesFixture) deliver(b model.FactBatch) (hash string) {
+	f.t.Helper()
 	nodeID, collector := b.NodeID, b.Collector
 	rec := doAgentRaw(f.t, f.handler, http.MethodPost, "/api/agent/facts", string(mustJSON(f.t, b)), f.tokens[nodeID])
 	if rec.Code != http.StatusOK {
@@ -179,14 +193,14 @@ func TestServicesFromBothCollectors(t *testing.T) {
 	}
 
 	all := f.list("")
-	want := services.Totals{Services: 7, Running: 4, Failed: 1, Flapping: 1, Stopped: 1, Loose: 1, System: 1}
+	want := services.Totals{Services: 7, Running: 4, Failed: 1, Flapping: 1, Stopped: 1, Loose: 1, System: 1, Undeclared: 7}
 	if all.Totals != want || len(all.Services) != 7 {
 		t.Fatalf("totals = %+v with %v, want %+v", all.Totals, serviceNames(all), want)
 	}
 	got := serviceNamed(t, all, "nginx.service")
 	if got.NodeName != "name-node-a" || got.Kind != "nginx" || got.Category != "web" || got.Health != services.HealthRunning ||
 		got.Exposure != services.ExposurePublic || got.Enabled != "enabled" || got.Origin != "local" || len(got.Ports) != 2 ||
-		got.Ownership != services.OwnershipDeclared || got.WorkloadID != "wl_nginx" ||
+		got.Ownership != services.OwnershipObserved || got.WorkloadID != "wl_nginx" ||
 		!slices.Equal(got.Links, []services.Link{{Rel: "proxies_to", To: "service:node-a/compose/shop/web"}}) {
 		t.Fatalf("nginx = %+v", got)
 	}
@@ -253,7 +267,7 @@ func TestServicesExpireBySource(t *testing.T) {
 	if got.Health != services.HealthUnknown || got.Exposure != services.ExposureUnknown || got.Active != "" || len(got.Ports) != 0 || got.ExpiresAt == nil {
 		t.Fatalf("expired container = %+v", got)
 	}
-	if r.Totals != (services.Totals{Services: 2, Running: 1, Unknown: 1}) {
+	if r.Totals != (services.Totals{Services: 2, Running: 1, Unknown: 1, Undeclared: 2}) {
 		t.Fatalf("totals = %+v", r.Totals)
 	}
 	type row struct {
@@ -306,7 +320,7 @@ func TestServicesOfAnOldAgentUntilItIsUpgraded(t *testing.T) {
 	if got.Health != services.HealthRunning || got.Kind != "dnsproxy" || !slices.Equal(got.Ports, []string{"tcp/127.0.0.1:5353"}) || got.Exposure != services.ExposureLocal {
 		t.Fatalf("old agent = %+v", got)
 	}
-	if r.Totals != (services.Totals{Services: 1, Running: 1, System: 1}) || r.Coverage[0].Status != services.CoverageNever {
+	if r.Totals != (services.Totals{Services: 1, Running: 1, System: 1, Undeclared: 1}) || r.Coverage[0].Status != services.CoverageNever {
 		t.Fatalf("old agent: totals %+v coverage %+v", r.Totals, r.Coverage)
 	}
 
@@ -397,7 +411,7 @@ func TestServicesNodeRestrictedToken(t *testing.T) {
 		if len(r.Coverage) != 1 || r.Coverage[0].NodeID != "node-a" {
 			t.Errorf("%q coverage = %+v", query, r.Coverage)
 		}
-		if r.Totals != (services.Totals{Services: 1, Running: 1}) {
+		if r.Totals != (services.Totals{Services: 1, Running: 1, Undeclared: 1}) {
 			t.Errorf("%q totals = %+v", query, r.Totals)
 		}
 	}
@@ -487,7 +501,7 @@ func TestServicesAdoptByLocalName(t *testing.T) {
 	for _, svc := range f.list("").Services {
 		wantOwnership, wantID := services.OwnershipObserved, ""
 		if svc.Name == "shop-web-1" {
-			wantOwnership, wantID = services.OwnershipDeclared, adopted.ID
+			wantID = adopted.ID // named, and signed by nobody
 		}
 		if svc.Ownership != wantOwnership || svc.WorkloadID != wantID {
 			t.Errorf("%s: ownership=%q workload=%q, want %q %q", svc.Name, svc.Ownership, svc.WorkloadID, wantOwnership, wantID)

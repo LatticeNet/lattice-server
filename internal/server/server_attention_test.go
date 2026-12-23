@@ -16,6 +16,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/notify"
 	"github.com/LatticeNet/lattice-server/internal/ratelimit"
+	"github.com/LatticeNet/lattice-server/internal/secret"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -31,6 +32,7 @@ type attentionFixture struct {
 	certs  map[string][]testCert
 	guards map[string]*model.GuardNodeReality
 	read   map[string]bool // deliveries already returned by sweep
+	cipher secret.Cipher   // of the state; nil is none
 	// shortCertFacts makes the facts of a certificate expire before its list.
 	shortCertFacts bool
 }
@@ -55,7 +57,7 @@ func newAttentionFixture(t *testing.T, nodeIDs ...string) *attentionFixture {
 
 func (f *attentionFixture) open() {
 	f.t.Helper()
-	st, err := store.OpenWithCipher(filepath.Join(f.dir, "state.json"), nil)
+	st, err := store.OpenWithCipher(filepath.Join(f.dir, "state.json"), f.cipher)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -71,6 +73,7 @@ func (f *attentionFixture) open() {
 		f.t.Fatal(err)
 	}
 	srv.agentLimiter = ratelimit.New(ratelimit.Config{Rate: 1e6, Burst: 1e6})
+	srv.loginLimiter = ratelimit.New(ratelimit.Config{Rate: 1e6, Burst: 1e6})
 	srv.notifySend = func(context.Context, model.NotifyChannel, notify.Message) error { return nil }
 	f.store, f.graph, f.srv, f.handler = st, gs, srv, srv.Handler()
 	f.cookies, f.csrf = loginSession(f.t, f.handler)
@@ -278,18 +281,28 @@ func TestOneScanEvaluatedTwiceIsStillOneScan(t *testing.T) {
 	f.sent("a second scan", f.minute(), "service.failed: backup.service on name-node-a failed")
 }
 
-func TestEvaluationRunsAtMostOnceAMinute(t *testing.T) {
+// An evaluation that comes less often than twice for each report would miss some
+// as a rule, and what it counts would start again and again.
+func TestEvaluationsOutnumberReports(t *testing.T) {
+	if 2*nodeLivenessSweepInterval > servicesReportedEvery {
+		t.Errorf("a sweep every %s for reports every %s", nodeLivenessSweepInterval, servicesReportedEvery)
+	}
+	if attentionEvery >= nodeLivenessSweepInterval {
+		t.Errorf("a sweep every %s evaluates at most every %s", nodeLivenessSweepInterval, attentionEvery)
+	}
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", failed("backup.service"))
-	f.minute()
-	f.clock.advance(30 * time.Second)
-	f.reportAll()
-	f.sent("half a minute later", f.sweep())
-	f.clock.advance(30 * time.Second)
-	f.reportAll()
-	f.srv.sweepNodeLiveness(f.clock.now(), store.NodeStatusCauseLivenessSweep)
+	for range 2 {
+		f.clock.advance(servicesReportedEvery)
+		f.reportAll()
+		for range 3 {
+			f.srv.sweepNodeLiveness(f.clock.now(), store.NodeStatusCauseLivenessSweep)
+			f.clock.advance(nodeLivenessSweepInterval)
+		}
+		f.clock.advance(-servicesReportedEvery)
+	}
 	if got := f.active(); len(got) != 1 {
-		t.Fatalf("the liveness sweep did not evaluate: %v", got)
+		t.Fatalf("two reports and six sweeps: %v", got)
 	}
 }
 

@@ -178,14 +178,17 @@ type FactRecord struct {
 	Value      json.RawMessage `json:"value,omitempty"`
 	ObservedAt time.Time       `json:"observed_at"`
 	ExpiresAt  *time.Time      `json:"expires_at,omitempty"`
+	// Previous is the value in the report before, when that one was in a row with
+	// this one. Only NodeSnapshot reads it, and only for keptFacts.
+	Previous json.RawMessage `json:"-"`
 }
 
-// DriftRecord flags an entity/key pair where declared intent disagrees with
-// observed reality, or where an observed fact has expired into unknown state.
+// DriftRecord is an entity/key pair whose fresh observed value differs from the
+// declared one.
 type DriftRecord struct {
 	Entity        string          `json:"entity"`
 	Key           string          `json:"key"`
-	Reason        string          `json:"reason"` // mismatch | expired | missing_observed
+	Reason        string          `json:"reason"` // mismatch
 	DeclaredValue json.RawMessage `json:"declared_value,omitempty"`
 	ObservedValue json.RawMessage `json:"observed_value,omitempty"`
 	ObservedAt    *time.Time      `json:"observed_at,omitempty"`
@@ -282,8 +285,10 @@ func (s *Store) DeleteNodeCascade(ctx context.Context, nodeID string) error {
 	srcPrefix := "agent:" + nodeID + "/%"
 	likeSubtree := "%:" + nodeID + "/%"
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collector_state WHERE node_id = ?`, nodeID); err != nil {
-		return err
+	for _, stmt := range []string{`DELETE FROM collector_state WHERE node_id = ?`, `DELETE FROM capture_order WHERE node_id = ?`} {
+		if _, err := tx.ExecContext(ctx, stmt, nodeID); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM fact_current WHERE entity = ? OR entity LIKE ? OR source LIKE ?`, nodeEntity, likeSubtree, srcPrefix); err != nil {
 		return err
@@ -322,9 +327,23 @@ CREATE TABLE IF NOT EXISTS collector_state (
 	schema_ver  TEXT NOT NULL,
 	last_hash   TEXT NOT NULL,
 	observed_at INTEGER NOT NULL,
-	expires_at  INTEGER NOT NULL
+	expires_at  INTEGER NOT NULL,
+	captured_at INTEGER NOT NULL DEFAULT 0,
+	previous_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_collector_node ON collector_state(node_id, collector);
+
+CREATE TABLE IF NOT EXISTS capture_order (
+	node_id      TEXT NOT NULL,
+	collector    TEXT NOT NULL,
+	seq          INTEGER NOT NULL,
+	row_count    INTEGER NOT NULL,
+	known        INTEGER NOT NULL,
+	known_at     INTEGER NOT NULL,
+	candidate    INTEGER NOT NULL,
+	candidate_at INTEGER NOT NULL,
+	PRIMARY KEY (node_id, collector)
+);
 
 CREATE TABLE IF NOT EXISTS entity (
 	id          TEXT NOT NULL,
@@ -367,6 +386,7 @@ CREATE TABLE IF NOT EXISTS fact_current (
 	value_json  TEXT NOT NULL,
 	observed_at INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL,
+	previous_json TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (entity, fact_key, origin, source)
 );
 CREATE INDEX IF NOT EXISTS idx_fact_entity ON fact_current(entity);
@@ -389,7 +409,7 @@ CREATE INDEX IF NOT EXISTS idx_cost_period ON cost_line(period, currency);
 	if err != nil {
 		return fmt.Errorf("graph: migrate: %w", err)
 	}
-	return nil
+	return addColumns(db)
 }
 
 // entityBelongsToNode enforces node isolation on agent-originated writes: a
@@ -578,6 +598,10 @@ func dropGoneCollectors(ctx context.Context, tx *sql.Tx, nodeID, reporting strin
 // refreshes expiry timestamps without rewriting entity/edge/fact rows and sets
 // Ack.Skipped=true. A hash-only batch against a missing or mismatched stored
 // hash returns Ack.NeedsFull=true so the agent resends the full snapshot.
+//
+// What identifies a report is when the agent captured it, not when it arrived;
+// see captureOrder.place for one that is not the latest. A batch that changes
+// nothing does not extend the expiry either.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
 	if err := ValidateFactBatch(batch); err != nil {
 		return model.FactBatchAck{}, err
@@ -597,8 +621,12 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var storedHash string
-	err = tx.QueryRowContext(ctx, `SELECT last_hash FROM collector_state WHERE source = ?`, source).Scan(&storedHash)
+	var (
+		storedHash     string
+		storedObserved int64
+	)
+	err = tx.QueryRowContext(ctx, `SELECT last_hash, observed_at FROM collector_state WHERE source = ?`, source).
+		Scan(&storedHash, &storedObserved)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
@@ -611,14 +639,54 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		}, nil
 	}
 
+	replaced := ""
+	if other, ok := replacedCollectors[batch.Collector]; ok {
+		replaced = fmt.Sprintf("agent:%s/%s", batch.NodeID, other)
+	}
+	var valid int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM collector_state WHERE source IN (?, ?) AND expires_at >= ?`, source, replaced, now.Unix()).Scan(&valid); err != nil {
+		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
+	}
+	order, err := readCaptureOrder(ctx, tx, batch.NodeID, batch.Collector)
+	if err != nil {
+		return model.FactBatchAck{}, err
+	}
+	captured, ttl := int64(0), time.Duration(ttlSec)*time.Second
+	if !batch.ObservedAt.IsZero() {
+		captured = batch.ObservedAt.UnixMilli()
+	}
+	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
+	if err := order.store(ctx, tx, batch.NodeID, batch.Collector); err != nil {
+		return model.FactBatchAck{}, err
+	}
+	switch place {
+	case placeInterrupt:
+		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET captured_at = 0 WHERE source IN (?, ?)`, source, replaced); err != nil {
+			return model.FactBatchAck{}, err
+		}
+		fallthrough
+	case placeSkip:
+		if err := tx.Commit(); err != nil {
+			return model.FactBatchAck{}, err
+		}
+		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
+	case placeDoubt:
+		expires = observed.Add(-time.Second)
+	}
+	follows := order.Row >= 2 // so the stored report is the one before this one
+	previousAt := int64(0)
+	if follows {
+		previousAt = storedObserved
+	}
+
 	if err := dropGoneCollectors(ctx, tx, batch.NodeID, batch.Collector, now); err != nil {
 		return model.FactBatchAck{}, fmt.Errorf("graph: drop expired rows: %w", err)
 	}
 	// Before the unchanged-hash shortcut: an agent that was rolled back and
 	// upgraded again may resend the snapshot the server already holds.
-	if other, ok := replacedCollectors[batch.Collector]; ok {
-		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, other)); err != nil {
-			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", other, err)
+	if replaced != "" {
+		if err := deleteSource(ctx, tx, replaced); err != nil {
+			return model.FactBatchAck{}, fmt.Errorf("graph: retire %s: %w", replaced, err)
 		}
 	}
 
@@ -626,7 +694,7 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		// Unchanged snapshot: refresh timestamps only, avoid full row churn.
 		obsUnix := observed.Unix()
 		expUnix := expires.Unix()
-		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET observed_at = ?, expires_at = ?, captured_at = ?, previous_at = ? WHERE source = ?`, obsUnix, expUnix, captured, previousAt, source); err != nil {
 			return model.FactBatchAck{}, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE entity SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
@@ -635,7 +703,10 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		if _, err := tx.ExecContext(ctx, `UPDATE edge SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
 			return model.FactBatchAck{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE fact_current SET observed_at = ?, expires_at = ? WHERE source = ? AND origin = ?`, obsUnix, expUnix, source, OriginObserved); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE fact_current SET observed_at = ?, expires_at = ?,
+	previous_json = CASE WHEN ? AND fact_key IN `+keptFacts+` THEN value_json ELSE '' END
+WHERE source = ? AND origin = ?`, obsUnix, expUnix, follows, source, OriginObserved); err != nil {
 			return model.FactBatchAck{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -646,6 +717,13 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 			Skipped:    true,
 			StoredHash: storedHash,
 		}, nil
+	}
+
+	previous := map[factID]string{}
+	if follows {
+		if previous, err = readKeptFacts(ctx, tx, source); err != nil {
+			return model.FactBatchAck{}, err
+		}
 	}
 
 	// Replace this collector's owned slice cleanly so vanished listeners or edges disappear.
@@ -714,26 +792,26 @@ ON CONFLICT(from_id, rel, to_id, seq, source) DO UPDATE SET
 
 	for _, f := range batch.Facts {
 		expUnix := defaultExpUnix
-		if f.TTLSec > 0 {
+		if f.TTLSec > 0 && place != placeDoubt {
 			expUnix = observed.Add(time.Duration(clampTTLSec(f.TTLSec)) * time.Second).Unix()
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at, previous_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(entity, fact_key, origin, source) DO UPDATE SET
-	value_json=excluded.value_json, observed_at=excluded.observed_at, expires_at=excluded.expires_at
-`, f.Entity, f.Key, OriginObserved, source, string(f.Value), obsUnix, expUnix); err != nil {
+	value_json=excluded.value_json, observed_at=excluded.observed_at, expires_at=excluded.expires_at, previous_json=excluded.previous_json
+`, f.Entity, f.Key, OriginObserved, source, string(f.Value), obsUnix, expUnix, previous[factID{f.Entity, f.Key}]); err != nil {
 			return model.FactBatchAck{}, err
 		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO collector_state (source, node_id, collector, schema_ver, last_hash, observed_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO collector_state (source, node_id, collector, schema_ver, last_hash, observed_at, expires_at, captured_at, previous_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(source) DO UPDATE SET
 	schema_ver=excluded.schema_ver, last_hash=excluded.last_hash,
-	observed_at=excluded.observed_at, expires_at=excluded.expires_at
-`, source, batch.NodeID, batch.Collector, batch.Schema, batch.Hash, obsUnix, defaultExpUnix); err != nil {
+	observed_at=excluded.observed_at, expires_at=excluded.expires_at, captured_at=excluded.captured_at, previous_at=excluded.previous_at
+`, source, batch.NodeID, batch.Collector, batch.Schema, batch.Hash, obsUnix, defaultExpUnix, captured, previousAt); err != nil {
 		return model.FactBatchAck{}, err
 	}
 
@@ -794,7 +872,9 @@ ON CONFLICT(entity, fact_key, origin, source) DO UPDATE SET
 
 // UpsertProjectedEntities replaces all entities and facts owned by a projection
 // source (such as "projection:state-nodes"). Because the graph is a rebuildable
-// read projection, re-running this is idempotent.
+// read projection, re-running this is idempotent. One fact that the graph would
+// refuse fails the whole projection and leaves the rows as they were: a fact
+// that is dropped in silence looks like one that nobody wrote.
 func (s *Store) UpsertProjectedEntities(ctx context.Context, source string, entities []model.GraphEntity, facts []model.GraphFact) error {
 	if strings.TrimSpace(source) == "" {
 		return errors.New("projection source is required")
@@ -833,8 +913,11 @@ ON CONFLICT(id, source) DO UPDATE SET
 		}
 	}
 	for _, f := range facts {
-		if !identRe.MatchString(f.Entity) || !AllowedFactKeys[f.Key] || !json.Valid(f.Value) {
-			continue
+		switch {
+		case !AllowedFactKeys[f.Key]:
+			return fmt.Errorf("graph projection %s: unregistered fact key %q on %s", source, f.Key, f.Entity)
+		case !identRe.MatchString(f.Entity), !json.Valid(f.Value):
+			return fmt.Errorf("graph projection %s: invalid entity or value of fact %q on %q", source, f.Key, f.Entity)
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at)
@@ -1056,14 +1139,14 @@ LIMIT ?`
 	return out, rows.Err()
 }
 
-func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
+func scanFact(rows *sql.Rows, nowUnix int64, more ...any) (FactRecord, error) {
 	var (
 		rec     FactRecord
 		valJSON string
 		obsUnix int64
 		expUnix int64
 	)
-	if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+	if err := rows.Scan(append([]any{&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix}, more...)...); err != nil {
 		return FactRecord{}, err
 	}
 	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
@@ -1080,24 +1163,22 @@ func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
 	return rec, nil
 }
 
-// QueryDrift computes drift by comparing declared facts against observed facts
-// on the same (entity, key). It surfaces:
-//   - "missing_observed": declared fact exists, no observed fact exists.
-//   - "expired": observed fact exists but passed its TTL (unknown).
-//   - "mismatch": fresh observed fact's normalized JSON differs from declared.
+// QueryDrift lists the declared facts whose fresh observed value differs. A fact
+// that is missing or has expired says nothing about the node, so it is not drift:
+// an offline node would otherwise differ in everything. How services compare with
+// what was signed is not here but in GET /api/services.
 func (s *Store) QueryDrift(ctx context.Context, entityFilter string) ([]DriftRecord, error) {
-	nowUnix := s.now().UTC().Unix()
 	const q = `
-SELECT d.entity, d.fact_key, d.value_json,
-       o.value_json, o.observed_at, o.expires_at
+SELECT d.entity, d.fact_key, d.value_json, o.value_json, o.observed_at, o.expires_at
 FROM fact_current d
-LEFT JOIN fact_current o
+JOIN fact_current o
   ON o.entity = d.entity AND o.fact_key = d.fact_key AND o.origin = ?
 WHERE d.origin = ?
   AND (? = '' OR d.entity = ?)
+  AND (o.expires_at = 0 OR o.expires_at >= ?)
 ORDER BY d.entity ASC, d.fact_key ASC`
 
-	rows, err := s.db.QueryContext(ctx, q, OriginObserved, OriginDeclared, entityFilter, entityFilter)
+	rows, err := s.db.QueryContext(ctx, q, OriginObserved, OriginDeclared, entityFilter, entityFilter, s.now().UTC().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -1106,53 +1187,23 @@ ORDER BY d.entity ASC, d.fact_key ASC`
 	var out []DriftRecord
 	for rows.Next() {
 		var (
-			entity  string
-			key     string
-			declVal string
-			obsVal  sql.NullString
-			obsUnix sql.NullInt64
-			expUnix sql.NullInt64
+			entity, key, declared, observed string
+			obsUnix, expUnix                int64
 		)
-		if err := rows.Scan(&entity, &key, &declVal, &obsVal, &obsUnix, &expUnix); err != nil {
+		if err := rows.Scan(&entity, &key, &declared, &observed, &obsUnix, &expUnix); err != nil {
 			return nil, err
 		}
-		if !obsVal.Valid {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "missing_observed",
-				DeclaredValue: json.RawMessage(declVal),
-			})
+		if normalizeJSON(declared) == normalizeJSON(observed) {
 			continue
 		}
-		obsTime := time.Unix(obsUnix.Int64, 0).UTC()
-		var expPtr *time.Time
-		if expUnix.Valid && expUnix.Int64 > 0 {
-			t := time.Unix(expUnix.Int64, 0).UTC()
-			expPtr = &t
+		observedAt := time.Unix(obsUnix, 0).UTC()
+		rec := DriftRecord{Entity: entity, Key: key, Reason: "mismatch", DeclaredValue: json.RawMessage(declared),
+			ObservedValue: json.RawMessage(observed), ObservedAt: &observedAt}
+		if expUnix > 0 {
+			expiresAt := time.Unix(expUnix, 0).UTC()
+			rec.ExpiresAt = &expiresAt
 		}
-		if expUnix.Valid && expUnix.Int64 > 0 && nowUnix > expUnix.Int64 {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "expired",
-				DeclaredValue: json.RawMessage(declVal),
-				ObservedAt:    &obsTime,
-				ExpiresAt:     expPtr,
-			})
-			continue
-		}
-		if normalizeJSON(declVal) != normalizeJSON(obsVal.String) {
-			out = append(out, DriftRecord{
-				Entity:        entity,
-				Key:           key,
-				Reason:        "mismatch",
-				DeclaredValue: json.RawMessage(declVal),
-				ObservedValue: json.RawMessage(obsVal.String),
-				ObservedAt:    &obsTime,
-				ExpiresAt:     expPtr,
-			})
-		}
+		out = append(out, rec)
 	}
 	return out, rows.Err()
 }

@@ -213,6 +213,9 @@ type State struct {
 	// ServiceLedger is what the operator signed about services
 	// (service_ledger.go). Replaced as a whole, never written into.
 	ServiceLedger ServiceLedger `json:"service_ledger,omitzero"`
+	// SealedServiceLedger is ServiceLedger on disk while encryption is on. It is
+	// empty in memory.
+	SealedServiceLedger string `json:"service_ledger_sealed,omitempty"`
 	// v3 Sovereign Cloud state collections (zero-value omitempty for clean upgrades).
 	WitnessLeaseSeed    string                              `json:"witness_lease_seed,omitempty"`
 	ActiveWitnessLease  *model.WitnessMaintenanceLease      `json:"active_witness_lease,omitempty"`
@@ -531,6 +534,7 @@ func openWithCipher(path string, cph secret.Cipher, syncParentDir func(string) e
 		cipher:             cph,
 		syncParentDir:      syncParentDir,
 	}
+	s.beginServiceLedger()
 	if path == "" {
 		// No file, no WAL, nothing to verify. Recording that explicitly keeps
 		// "there is nothing to check" distinct from "the check never ran".
@@ -612,6 +616,7 @@ func openWithCipher(path string, cph secret.Cipher, syncParentDir func(string) e
 			s.loadedLastSeen[nodeID] = n.LastSeen
 		}
 	}
+	s.beginServiceLedger()
 	s.confirmParentDirDurability()
 	return s, nil
 }

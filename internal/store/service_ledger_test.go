@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/secret"
 )
 
 func signed(nodeID, service string) ServiceDeclaration {
@@ -52,7 +54,7 @@ func TestServiceLedgerFollowsItsNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) {
+	if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) || got.RecordsUntil.IsZero() {
 		t.Fatalf("after a restart: %+v", got)
 	}
 
@@ -70,7 +72,7 @@ func TestServiceLedgerFollowsItsNode(t *testing.T) {
 	if _, _, err := s.DeleteNode(newID); err != nil {
 		t.Fatal(err)
 	}
-	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Migrated) != 1 {
+	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Migrated) != 2 || l.Migrated["wl_old-node"] != "" {
 		t.Fatalf("a deleted node left something: %+v", l)
 	}
 }
@@ -107,10 +109,10 @@ func TestAStateWithoutTheLedgerIsAnEmptyLedger(t *testing.T) {
 	if err := json.Unmarshal(raw, &state); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := state["service_ledger"]; !ok {
+	if _, ok := state["service_ledger_sealed"]; !ok {
 		t.Fatal("the ledger is not where the test looks for it")
 	}
-	delete(state, "service_ledger")
+	delete(state, "service_ledger_sealed")
 	if raw, err = json.Marshal(state); err != nil {
 		t.Fatal(err)
 	}
@@ -128,5 +130,65 @@ func TestAStateWithoutTheLedgerIsAnEmptyLedger(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestARefusedChangeOfNestedValuesChangesNothing(t *testing.T) {
+	_, s := openWithLedger(t)
+	before := string(ledgerJSON(t, s))
+	_ = s.UpdateServiceLedger(func(l *ServiceLedger) error {
+		l.Declarations["old-node/systemd/nginx.service"].Snapshot.Listen[0] = "tcp/*:1"
+		b := l.Baselines["old-node"]
+		b.SystemListen["systemd/rpcbind.service"][0] = "tcp/*:2"
+		b.SystemListen["x"] = nil
+		l.Migrated["x"] = "y"
+		return errors.New("refused")
+	})
+	if after := string(ledgerJSON(t, s)); after != before {
+		t.Fatalf("before %s\nafter  %s", before, after)
+	}
+}
+
+func ledgerJSON(t *testing.T, s *Store) []byte {
+	t.Helper()
+	raw, err := json.Marshal(s.ServiceLedger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestTheLedgerIsEncryptedAtRest(t *testing.T) {
+	path, s := openWithLedger(t)
+	if !s.cipher.Enabled() {
+		t.Fatal("the store under test does not encrypt")
+	}
+	if err := s.UpdateServiceLedger(func(l *ServiceLedger) error {
+		d := l.Declarations["old-node/systemd/nginx.service"]
+		d.Note, d.Snapshot.Listen = "marker-note", []string{"tcp/192.0.2.77:443"}
+		l.Declarations[d.Key()] = d
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := string(ledgerJSON(t, s))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{"marker-note", "192.0.2.77", "nginx.service", "rpcbind"} {
+		if strings.Contains(string(raw), marker) {
+			t.Errorf("the state file has %q in plain text", marker)
+		}
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(ledgerJSON(t, reopened)); got != want {
+		t.Fatalf("after a restart: %s\nwant %s", got, want)
+	}
+	if _, err := OpenWithCipher(path, secret.Disabled()); err == nil {
+		t.Error("opened without the key")
 	}
 }

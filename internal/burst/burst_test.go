@@ -23,7 +23,7 @@ func TestGate(t *testing.T) {
 		t.Fatalf("a summary before the window ended: %+v", got)
 	}
 	got := g.Due(at.Add(10*time.Minute), false)
-	want := []Summary{{Key: "a", Held: 95, Details: []string{"d5", "d6", "d0", "d1", "d2"}}}
+	want := []Summary{{Key: "a", Held: 95, Details: []string{"d5", "d6", "d0", "d1", "d2"}, Unnamed: 26}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("summaries %+v, want %+v", got, want)
 	}

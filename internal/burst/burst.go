@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// maxDetails is how many different held-back messages a summary names.
-const maxDetails = 5
+// defaultDetails is how many different held-back messages a summary names.
+const defaultDetails = 5
 
 // Gate holds one window per key. Set Limit and Window before its first use; a
 // Gate without a limit lets everything through. Keys come from the caller's own objects, so their number is
@@ -18,6 +18,8 @@ const maxDetails = 5
 type Gate struct {
 	Limit  int
 	Window time.Duration
+	// Details replaces defaultDetails when it is set.
+	Details int
 
 	mu      sync.Mutex
 	windows map[string]*window
@@ -27,6 +29,7 @@ type window struct {
 	start   time.Time
 	passed  int
 	held    int
+	unnamed int
 	details []string
 }
 
@@ -35,6 +38,8 @@ type Summary struct {
 	Key     string
 	Held    int
 	Details []string
+	// Unnamed counts the held-back messages that are not in Details.
+	Unnamed int
 }
 
 // Allow reports whether a message about key goes out now. One that does not is
@@ -59,8 +64,16 @@ func (g *Gate) Allow(key, detail string, now time.Time) bool {
 		return true
 	}
 	w.held++
-	if len(w.details) < maxDetails && !slices.Contains(w.details, detail) {
+	most := g.Details
+	if most == 0 {
+		most = defaultDetails
+	}
+	switch {
+	case slices.Contains(w.details, detail):
+	case len(w.details) < most:
 		w.details = append(w.details, detail)
+	default:
+		w.unnamed++
 	}
 	return false
 }
@@ -76,7 +89,7 @@ func (g *Gate) Due(now time.Time, all bool) []Summary {
 			continue
 		}
 		if w.held > 0 {
-			out = append(out, Summary{Key: key, Held: w.held, Details: w.details})
+			out = append(out, Summary{Key: key, Held: w.held, Details: w.details, Unnamed: w.unnamed})
 		}
 		delete(g.windows, key)
 	}

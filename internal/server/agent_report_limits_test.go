@@ -9,50 +9,130 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/ratelimit"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
-func TestReportsOfANodeFillABoundedPartOfTheAuditLog(t *testing.T) {
+// auditFixture is one node that may send as often as it likes, and sends of the
+// kinds that have a budget.
+type auditFixture struct {
+	srv           *Server
+	st            *store.Store
+	nodeID, token string
+	handler       http.Handler
+}
+
+func newAuditFixture(t *testing.T) *auditFixture {
+	t.Helper()
 	srv, handler, st := newDDNSServer(t)
 	srv.agentLimiter = ratelimit.New(ratelimit.Config{Rate: 1e6, Burst: 1e6})
 	cookies, csrf := loginSession(t, handler)
 	nodeID, token := enrollNode(t, handler, cookies, csrf)
-	for i := range nodeAuditLimit + 40 {
-		body := fmt.Sprintf(`{"node_id":%q,"kind":"ssh_login","user":"u%d","address":"203.0.113.5","method":"password"}`, nodeID, i)
-		if rec := doAgentRaw(t, handler, http.MethodPost, "/api/agent/event", body, token); rec.Code != http.StatusOK {
-			t.Fatalf("event: %d", rec.Code)
+	return &auditFixture{srv: srv, st: st, nodeID: nodeID, token: token, handler: handler}
+}
+
+func (f *auditFixture) login(t *testing.T, user, address string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"node_id":%q,"kind":"ssh_login","user":%q,"address":%q,"method":"password"}`, f.nodeID, user, address)
+	if rec := doAgentRaw(t, f.handler, http.MethodPost, "/api/agent/event", body, f.token); rec.Code != http.StatusOK {
+		t.Fatalf("event: %d", rec.Code)
+	}
+}
+
+func (f *auditFixture) suspect(user, address string) {
+	f.srv.handleSSHPressure(f.nodeID, &sshPressurePayload{Failures: 1, SuspectSuccess: []sshSuspectSuccess{{Address: address, User: user, PriorFailures: 9}}})
+}
+
+// traceGap is the row a trace batch with lost lines leaves.
+func (f *auditFixture) traceGap() {
+	r := httptest.NewRequest(http.MethodPost, "/api/agent/trace", nil)
+	f.srv.recordRequestAudit(r, model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "trace.ingest.gap"})
+}
+
+func (f *auditFixture) rows(action string) []model.AuditEvent {
+	return auditsOf(f.st.AuditEvents(), action)
+}
+
+func (f *auditFixture) summaries() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, ev := range f.rows("node.audit_summary") {
+		out[ev.Metadata["action"]] = ev.Metadata
+	}
+	return out
+}
+
+func TestNoKindOfReportUsesUpTheRoomOfAnother(t *testing.T) {
+	f := newAuditFixture(t)
+	for range 10 * nodeAuditLimit {
+		f.traceGap()
+	}
+	for i := range loginAuditLimit {
+		f.login(t, fmt.Sprintf("u%d", i), "203.0.113.5")
+	}
+	f.login(t, "root", "203.0.113.9")
+	f.suspect("root", "203.0.113.9")
+	f.srv.recordRequestAudit(httptest.NewRequest(http.MethodPost, "/api/agent/metrics", nil), model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "singbox.service.state", Decision: "observe"})
+	for action, want := range map[string]int{"trace.ingest.gap": nodeAuditLimit, "ssh.login": loginAuditLimit, EventSSHCompromiseSuspected: 1, EventSSHPressureWindow: 1, "singbox.service.state": 1} {
+		if got := len(f.rows(action)); got != want {
+			t.Errorf("%d rows of %s, want %d", got, action, want)
 		}
 	}
-	for range 5 {
-		srv.handleSSHPressure(nodeID, &sshPressurePayload{Failures: 1, SuspectSuccess: []sshSuspectSuccess{{Address: "203.0.113.9", User: "root", PriorFailures: 9}}})
+	serverClock(t, f.srv).advance(loginNoticeWindow + time.Second)
+	f.srv.sendLoginSummaries(false)
+	f.srv.sendLoginSummaries(false)
+	sums := f.summaries()
+	if len(sums) != 2 || len(f.rows("node.audit_summary")) != 2 {
+		t.Fatalf("summaries %v", sums)
 	}
-	count := func() (n int) {
-		for _, ev := range st.AuditEvents() {
-			if ev.NodeID == nodeID && ev.Decision == "observe" {
-				n++
-			}
+	if got := sums["ssh.login"]; got["held_back"] != "1" || got["left_out"] != "root from 203.0.113.9" {
+		t.Errorf("login summary %v", got)
+	}
+	if got := sums["trace.ingest.gap"]; got["held_back"] != fmt.Sprint(9*nodeAuditLimit) {
+		t.Errorf("trace summary %v", got)
+	}
+	f.login(t, "later", "203.0.113.5")
+	if len(f.rows("ssh.login")) != loginAuditLimit+1 {
+		t.Error("nothing is audited after the window")
+	}
+}
+
+func TestASummaryNamesABoundedNumberOfTheLeftOut(t *testing.T) {
+	f := newAuditFixture(t)
+	for i := range suspectAuditLimit + maxSummaryNames + 7 {
+		f.suspect(fmt.Sprintf("u%d", i), "203.0.113.9")
+	}
+	if got := len(f.rows(EventSSHCompromiseSuspected)); got != suspectAuditLimit {
+		t.Fatalf("%d rows, want %d", got, suspectAuditLimit)
+	}
+	f.srv.sendLoginSummaries(true)
+	got := f.summaries()[EventSSHCompromiseSuspected]
+	names := strings.Split(got["left_out"], "; ")
+	if len(names) != maxSummaryNames || names[0] != fmt.Sprintf("u%d from 203.0.113.9", suspectAuditLimit) || got["not_named"] != "7" {
+		t.Fatalf("summary %v", got)
+	}
+}
+
+func TestAnswersToOrdersAndForeignRequestsHaveNoBudget(t *testing.T) {
+	f := newAuditFixture(t)
+	result := httptest.NewRequest(http.MethodPost, "/api/agent/task-result", nil)
+	beat := httptest.NewRequest(http.MethodPost, "/api/agent/metrics", nil)
+	const n = 3 * loginAuditLimit
+	for range n {
+		f.srv.recordRequestAudit(result, model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "network.apply", Decision: "deny"})
+		f.srv.recordRequestAudit(result, model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "agent.update.failed", Decision: "deny"})
+		f.srv.recordRequestAudit(beat, model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "agent.update.applied", Decision: "allow"})
+		// A result nobody asked for can be sent again and again.
+		f.srv.recordRequestAudit(result, model.AuditEvent{ID: id.New("audit"), NodeID: f.nodeID, Action: "task.result", Decision: "deny"})
+	}
+	for action, want := range map[string]int{"network.apply": n, "agent.update.failed": n, "agent.update.applied": n, "task.result": nodeAuditLimit} {
+		if got := len(f.rows(action)); got != want {
+			t.Errorf("%d rows of %s, want %d", got, action, want)
 		}
-		return n
 	}
-	if n := count(); n != nodeAuditLimit {
-		t.Fatalf("%d rows, want %d", n, nodeAuditLimit)
-	}
-	// What an operator does to the node, and what somebody else does in its
-	// name, does not depend on the budget.
-	doAgentRaw(t, handler, http.MethodPost, "/api/agent/event", `{"node_id":"`+nodeID+`"}`, "wrong")
-	if len(auditsOf(st.AuditEvents(), "agent.auth")) != 1 {
-		t.Fatal("a refused sign-in is not audited once the budget is used up")
-	}
-	serverClock(t, srv).advance(loginNoticeWindow + time.Second)
-	srv.sendLoginSummaries(false)
-	srv.sendLoginSummaries(false)
-	sums := auditsOf(st.AuditEvents(), "node.audit_summary")
-	if len(sums) != 1 || sums[0].NodeID != nodeID || sums[0].Metadata["held_back"] != "50" || !strings.Contains(sums[0].Metadata["actions"], "ssh.login") {
-		t.Fatalf("summary %+v", sums)
-	}
-	doAgentRaw(t, handler, http.MethodPost, "/api/agent/event", `{"node_id":"`+nodeID+`","kind":"later"}`, token)
-	if len(auditsOf(st.AuditEvents(), "agent.event")) != 1 {
-		t.Fatal("nothing is audited after the window")
+	doAgentRaw(t, f.handler, http.MethodPost, "/api/agent/event", `{"node_id":"`+f.nodeID+`"}`, "wrong")
+	if len(f.rows("agent.auth")) != 1 {
+		t.Error("a refused sign-in is not audited")
 	}
 }
 

@@ -267,6 +267,8 @@ func (s *Server) handleSingBoxManageAdd(w http.ResponseWriter, r *http.Request, 
 		Protocol string   `json:"protocol"`
 		Port     int      `json:"port"`
 		Args     []string `json:"args"` // optional positional args after [port], e.g. [uuid]/[sni]
+
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -280,7 +282,8 @@ func (s *Server) handleSingBoxManageAdd(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadRequest, fmt.Errorf("unsupported sing-box protocol %q", req.Protocol))
 		return
 	}
-	if !s.requireNodeScope(w, p, "task:run", req.NodeID) {
+	if !s.requireNodeScope(w, p, "task:run", req.NodeID) ||
+		!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "singbox.manage.add", Scope: "task:run"}) {
 		return
 	}
 	// Scope says the caller may run tasks here; this says sing-box may act on
@@ -413,6 +416,7 @@ func (s *Server) handleSingBoxManageUsers(w http.ResponseWriter, r *http.Request
 		LineHashID    string   `json:"line_hash_id"`
 		BindUserIDs   []string `json:"bind_user_ids"`
 		UnbindUserIDs []string `json:"unbind_user_ids"`
+		StepUpGrant   string   `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -423,7 +427,8 @@ func (s *Server) handleSingBoxManageUsers(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, errors.New("node_id and line_hash_id are required"))
 		return
 	}
-	if !s.requireNodeScope(w, p, "proxy:admin", req.NodeID) || !s.requireNodeScope(w, p, "task:run", req.NodeID) {
+	if !s.requireNodeScope(w, p, "proxy:admin", req.NodeID) || !s.requireNodeScope(w, p, "task:run", req.NodeID) ||
+		!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "singbox.manage.users", Scope: "task:run"}) {
 		return
 	}
 	// Scope says the caller may run tasks here; this says sing-box may act on
@@ -573,6 +578,8 @@ func (s *Server) handleSingBoxManageConncheck(w http.ResponseWriter, r *http.Req
 		Name       string `json:"name"`
 		URL        string `json:"url"`
 		TimeoutSec int    `json:"timeout_sec"`
+
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -585,6 +592,10 @@ func (s *Server) handleSingBoxManageConncheck(w http.ResponseWriter, r *http.Req
 	}
 	if !singBoxNodeNameRe.MatchString(name) {
 		writeError(w, http.StatusBadRequest, errors.New("invalid node name"))
+		return
+	}
+	if !s.requireNodeScope(w, p, "task:run", req.NodeID) ||
+		!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "singbox.manage.conncheck", Scope: "task:run"}) {
 		return
 	}
 	if !s.singBoxInventoryHasNode(req.NodeID, name) {
@@ -610,9 +621,6 @@ func (s *Server) handleSingBoxManageConncheck(w http.ResponseWriter, r *http.Req
 	}
 	if timeoutSec < 2 || timeoutSec > 60 {
 		writeError(w, http.StatusBadRequest, errors.New("timeout_sec must be 2-60"))
-		return
-	}
-	if !s.requireNodeScope(w, p, "task:run", req.NodeID) {
 		return
 	}
 	// Scope says the caller may run tasks here; this says sing-box may act on

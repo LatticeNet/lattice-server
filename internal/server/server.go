@@ -3337,6 +3337,10 @@ func (s *Server) handleNodeReconfigureCommand(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusNotFound, errors.New("node not found"))
 		return
 	}
+	// The command is made to run as root.
+	if s.refuseAutomationTier(w, p, model.AuditEvent{NodeID: req.NodeID, Action: "node.reconfigure.command", Scope: "node:admin"}) {
+		return
+	}
 	launch := normalizeAgentLaunchConfig(req.AgentLaunch)
 	launch.UpdatedAt = time.Now().UTC()
 	node.AgentLaunch = &launch
@@ -8681,7 +8685,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 	if !s.requireApprovalDecisionScopes(w, p, approval) {
 		return
 	}
-	if req.QueueApply && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
+	if (req.QueueApply || approvalTakesEffectAtOnce(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
 		Scope: approvalDecisionAuditScope(approval), Metadata: map[string]string{"approval_id": approval.ID}}) {
 		return
 	}

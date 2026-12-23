@@ -26,6 +26,7 @@ var orderRequests = []struct{ name, path, body string }{
 	{"user delete", "/api/users/delete", `{"id":"order-other"}`},
 	{"node enroll", "/api/nodes/enroll-token", `{"node_id":"order-new","name":"order-new"}`},
 	{"node token rotation", "/api/nodes/rotate-token", `{"node_id":"order-node"}`},
+	{"sing-box add", "/api/proxy/managed/add", `{"node_id":"order-node","protocol":"vless"}`},
 	{"address script", "/api/nodes/ip-config", `{"node_id":"order-node","mode":"script","script":"echo 192.0.2.1"}`},
 }
 

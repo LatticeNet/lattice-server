@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/id"
 )
 
 // orderStepUpTTL is how long one step-up grant covers orders. Revealing a
@@ -40,6 +41,26 @@ func (s *Server) orderStepUpState(p principal) string {
 	return orderStepUpNoSecondFactor
 }
 
+// refuseAutomationTier refuses an automation token what can end in root on a
+// node, and reports whether it did. Scopes that lead there alone are refused by
+// rbac; this is for the ones that also cover harmless work, as node:admin does.
+func (s *Server) refuseAutomationTier(w http.ResponseWriter, p principal, ev model.AuditEvent) bool {
+	if p.TokenTier != model.TokenTierAutomation {
+		return false
+	}
+	ev.ID, ev.Decision, ev.Reason = id.New("audit"), "deny", "automation tokens give no orders"
+	s.recordPrincipalAudit(p, ev)
+	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "an automation token cannot do this; it takes a session or a token of another tier"))
+	return true
+}
+
+// approvalTakesEffectAtOnce reports whether approving a is itself the change,
+// with or without queue_apply: the mirrors nodes fetch their agent from, and the
+// beacon settings a node pulls.
+func approvalTakesEffectAtOnce(a model.Approval) bool {
+	return isAgentMirrorsApproval(a) || isBeaconApproval(a)
+}
+
 // requireFactorStepUp is the gate in front of a change of the caller's factors:
 // a passkey added or removed, an authenticator set up. The first factor of an
 // account asks for none, because there is nothing to ask. Turning the
@@ -50,8 +71,12 @@ func (s *Server) requireFactorStepUp(w http.ResponseWriter, p principal, grantID
 
 // requireOrderStepUp is the gate in front of an order. It answers a missing or
 // expired grant as the secret reveal gate does, 403 step_up_required, and
-// audits the refusal as ev. The handler checks scope first.
+// audits the refusal as ev. The handler checks scope first. An automation token
+// gives no orders, whatever its scopes.
 func (s *Server) requireOrderStepUp(w http.ResponseWriter, p principal, grantID string, ev model.AuditEvent) bool {
+	if s.refuseAutomationTier(w, p, ev) {
+		return false
+	}
 	if s.orderStepUpState(p) != orderStepUpRequired {
 		return true
 	}

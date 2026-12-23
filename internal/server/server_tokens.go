@@ -61,6 +61,23 @@ func (s *Server) containTokenNetworks(p principal, networks []string) ([]string,
 	return networks, nil
 }
 
+// childTokenEnd is when a token made by p ends, given the end that was asked
+// for. It is never later than the end of the token p came in with; a child of a
+// token without an end lives maxTokenTTLHours at most. A session's is as asked.
+func (s *Server) childTokenEnd(p principal, asked, now time.Time) time.Time {
+	if p.TokenID == "" {
+		return asked
+	}
+	latest := now.Add(maxTokenTTLHours * time.Hour)
+	if parent, ok := s.store.Token(p.TokenID); ok && !parent.ExpiresAt.IsZero() && parent.ExpiresAt.Before(latest) {
+		latest = parent.ExpiresAt
+	}
+	if asked.IsZero() || asked.After(latest) {
+		return latest
+	}
+	return asked
+}
+
 // networkWithin reports whether one of the parents holds all of network. Both
 // are entries normalizeSourceAllowlist made.
 func networkWithin(parents []string, network string) bool {
@@ -291,6 +308,7 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 		if req.TTLHours > 0 {
 			expiresAt = s.now().Add(time.Duration(req.TTLHours) * time.Hour)
 		}
+		expiresAt = s.childTokenEnd(p, expiresAt, s.now())
 		tok := model.Token{
 			ID:              id.New("token"),
 			Name:            req.Name,

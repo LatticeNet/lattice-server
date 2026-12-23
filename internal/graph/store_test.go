@@ -382,8 +382,10 @@ func TestABatchIsNewByItsCaptureTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The table as the server before this one made it, with a row in it.
-	if _, err := st.db.Exec(`ALTER TABLE collector_state DROP COLUMN captured_at`); err != nil {
-		t.Fatal(err)
+	for _, column := range []string{"captured_at", "previous_at"} {
+		if _, err := st.db.Exec(`ALTER TABLE collector_state DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := st.db.Exec(`INSERT INTO collector_state VALUES ('agent:n/units', 'n', 'units', 's', 'h0', 1, 1)`); err != nil {
 		t.Fatal(err)

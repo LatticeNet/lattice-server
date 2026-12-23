@@ -51,6 +51,17 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 		// The graph keeps whole seconds: a row counts for all of its second.
 		return !h.EvidenceCounts(nodeID, model.AgentWithheldServices, observed.Add(time.Second-time.Nanosecond))
 	}
+	// Nor does a report from before the node withheld them count as the one before
+	// the first new one.
+	alone := map[string]bool{}
+	for _, r := range snap.Sources {
+		alone[r.NodeID+"/"+r.Collector] = !r.PreviousAt.IsZero() && stale(r.NodeID, r.PreviousAt)
+	}
+	for i := range snap.Facts {
+		if alone[strings.TrimPrefix(snap.Facts[i].Source, "agent:")] {
+			snap.Facts[i].Previous = nil
+		}
+	}
 	snap.Entities = slices.DeleteFunc(snap.Entities, func(e graph.EntityRecord) bool { return stale(entityNodeID(e.ID), e.ObservedAt) })
 	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
 	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })

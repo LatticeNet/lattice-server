@@ -222,6 +222,9 @@ func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Qu
 	}
 	for i := range r.absent {
 		r.absent[i].SignableReason = RefusedNotFound
+		if r.absent[i].BalanceReason == ReasonWithheld {
+			r.absent[i].SignableReason = ReasonWithheld
+		}
 	}
 	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, r.snap), Baselines: baselinesOf(nodes, r), Pending: r.pending}
 	if q.Fleet {

@@ -130,6 +130,7 @@ func readKeptFacts(ctx context.Context, tx *sql.Tx, source string) (map[factID]s
 func addColumns(db *sql.DB) error {
 	for _, c := range []struct{ table, name, definition string }{
 		{"collector_state", "captured_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"collector_state", "previous_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"fact_current", "previous_json", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var has int

@@ -102,10 +102,12 @@ func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, na
 		}
 		seen[item.ID] = true
 	}
-	r, err := read(ctx, host, visibleNodes(host, func(nodeID string) bool { return wanted[nodeID] }))
+	nodes := visibleNodes(host, func(nodeID string) bool { return wanted[nodeID] })
+	r, err := read(ctx, host, nodes)
 	if err != nil {
 		return nil, err
 	}
+	withheld := ListsOf(nodes, r.snap).withheld
 	byID := make(map[string]*Service, len(r.all))
 	for i := range r.all {
 		byID[r.all[i].ID] = &r.all[i]
@@ -118,6 +120,10 @@ func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, na
 				continue
 			}
 			s := byID[res.ID]
+			if withheld[res.NodeID] {
+				res.refuse(http.StatusConflict, ReasonWithheld)
+				continue
+			}
 			if s == nil {
 				res.refuse(http.StatusNotFound, RefusedNotFound)
 				continue

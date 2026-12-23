@@ -900,3 +900,73 @@ func TestOnlyAStopEndsThatAServiceReturned(t *testing.T) {
 	f.units("node-a", running("web.service"), with(running("old.service"), `{"active":"inactive","sub":"dead"}`))
 	f.sent("stopped", f.minutes(3), "ledger.balanced: old.service on name-node-a no longer runs")
 }
+
+// A node that withholds its services says nothing about them: its signed services
+// are unknown, nothing on it can be signed, and no incident opens or ends.
+func TestANodeThatWithholdsItsServicesProvesNothing(t *testing.T) {
+	f := newAttentionFixture(t, "node-a", "node-b")
+	base := []observed{listening("web.service", "tcp/*:80"), running("api.service")}
+	level := func(level string) {
+		t.Helper()
+		f.clock.advance(time.Second)
+		if rec := doAgentRaw(t, f.handler, http.MethodPost, "/api/agent/hello", fmt.Sprintf(`{"node_id":"node-a","version":"0.4.0","level":%q}`, level), f.tokens["node-a"]); rec.Code != http.StatusOK {
+			t.Fatalf("hello = %d %s", rec.Code, rec.Body)
+		}
+	}
+	report := func(list ...observed) {
+		f.units("node-a", list...)
+		f.containers("node-a")
+	}
+	report(base...)
+	f.minutes(2)
+	f.signBaseline("node-a")
+	f.minute()
+	changed := []observed{listening("web.service", "tcp/*:80", "tcp/*:81"), unit("api.service", "other", "active", "running")}
+	report(changed...)
+	if got := f.minutes(2); len(got) != 2 {
+		t.Fatalf("before: %q", got)
+	}
+	open := f.active()
+	hash := f.row("node-a/systemd/web.service").ObservedHash
+
+	level(model.AgentLevelPrivate)
+	f.silence("node-a")
+	f.sent("withheld", f.minutes(4))
+	if got := f.active(); !slices.Equal(got, open) {
+		t.Errorf("incidents = %v, were %v", got, open)
+	}
+	for _, path := range []string{"node-a/systemd/web.service", "node-a/systemd/api.service"} {
+		if s := f.wire(path); s["balance"] != "unknown" || s["balance_reason"] != "withheld" || s["signable"] != false || s["signable_reason"] != "withheld" || s["proposed"] != nil {
+			t.Errorf("%s = %v", path, s)
+		}
+	}
+	var out declareAnswer
+	if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": "service:node-a/systemd/web.service", "observed_hash": hash}}}, &out); status != http.StatusConflict || out.Error.Code != "withheld" {
+		t.Errorf("declare = %d %+v", status, out)
+	}
+	if b := f.ledger("?node_id=node-a").Baselines[0]; b.Hash != "" || b.Reason != services.ReasonWithheld || b.SignedAt == nil {
+		t.Errorf("baseline = %+v", b)
+	}
+	if status := f.call(http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a", "hash": "x"}, &out); status != http.StatusConflict || out.Error.Code != "withheld" {
+		t.Errorf("baseline = %d %+v", status, out.Error)
+	}
+
+	// The report from before does not count as the first of two.
+	level(model.AgentLevelOpen)
+	f.balance("nothing came yet", "node-a/systemd/web.service", services.BalanceUnknown)
+	report(base...)
+	f.sent("one report", f.minute())
+	if s := f.row("node-a/systemd/web.service"); s.Signable || s.SignableReason != services.ReasonStarting {
+		t.Errorf("after one report: signable %v %s", s.Signable, s.SignableReason)
+	}
+	if got := f.active(); !slices.Equal(got, open) {
+		t.Errorf("one report ended an incident: %v", got)
+	}
+	if got := f.minute(); len(got) != 2 || len(f.active()) != 0 {
+		t.Errorf("two reports: %q, %v", got, f.active())
+	}
+	level(model.AgentLevelPrivate)
+	level(model.AgentLevelOpen)
+	report(changed...)
+	f.sent("one report after a short break", f.minute())
+}

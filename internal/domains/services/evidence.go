@@ -24,6 +24,7 @@ const (
 	ReasonNoUnitsListed = "no_units_listed" // the list of a machine without systemd, or of one that did not answer
 	ReasonImageByID     = "image_by_id"     // Docker names the image by its id, which can be the declared one
 	ReasonSessionEnded  = "session_ended"   // a unit of a user of whom no unit is listed, as when nobody is logged in
+	ReasonWithheld      = "withheld"        // the node says that it does not report its services
 	// ReasonStarting is for a signature alone: which ports the service has cannot
 	// be told yet.
 	ReasonStarting = "starting"
@@ -64,14 +65,19 @@ type Lists struct {
 	// reporting holds the nodes with any current list, units those with a systemd
 	// unit on one, and users "<node>/<uid>" of the listed units of users.
 	reporting, units, users map[string]bool
+	// withheld holds the nodes that do not report their services.
+	withheld map[string]bool
 }
 
 func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
-	l := Lists{status: map[nodeSource]string{}, scans: map[nodeSource]Scan{}, reporting: map[string]bool{}, units: map[string]bool{}, users: map[string]bool{}}
+	l := Lists{status: map[nodeSource]string{}, scans: map[nodeSource]Scan{}, reporting: map[string]bool{}, units: map[string]bool{}, users: map[string]bool{}, withheld: map[string]bool{}}
 	for _, c := range CoverageOf(nodes, snap) {
 		l.status[nodeSource{c.NodeID, c.Source}] = c.Status
-		if c.Status == CoverageFresh || c.Status == CoveragePartial {
+		switch c.Status {
+		case CoverageFresh, CoveragePartial:
 			l.reporting[c.NodeID] = true
+		case CoverageWithheld:
+			l.withheld[c.NodeID] = true
 		}
 	}
 	for _, r := range snap.Sources {
@@ -96,6 +102,9 @@ func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
 // one, or "".
 func (l Lists) source(nodeID, source string) (Scan, string) {
 	at := nodeSource{nodeID, source}
+	if l.withheld[nodeID] {
+		return Scan{}, ReasonWithheld
+	}
 	status := l.status[at]
 	if (status == CoverageFresh || status == CoveragePartial) && l.scans[at].Captured.IsZero() {
 		return l.scans[at], ReasonFieldMissing

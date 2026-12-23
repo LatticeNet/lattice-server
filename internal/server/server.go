@@ -34,10 +34,12 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/applyskel"
 	"github.com/LatticeNet/lattice-server/internal/audit"
 	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/cftunnel"
+	"github.com/LatticeNet/lattice-server/internal/cutoff"
 	"github.com/LatticeNet/lattice-server/internal/ddns"
 	"github.com/LatticeNet/lattice-server/internal/geoip"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -157,10 +159,11 @@ type Options struct {
 	// AuditHeadShipping periodically POSTs the verified, locally anchored audit
 	// WAL head to an operator-controlled HTTPS endpoint. Empty URL disables it.
 	AuditHeadShipping AuditHeadShippingOptions
-	// TaskExecutionDisabled is a server-side fleet kill switch. When true, new
-	// tasks are not queued and agents receive no task leases. Already leased
-	// task results are still accepted so in-flight work can report terminal state.
+	// TaskExecutionDisabled starts the server with the fleet cut-off on
+	// (server_cutoff.go), until it is lifted or the next start without it.
 	TaskExecutionDisabled bool
+	// CutoffFile holds the fleet cut-off on while it exists. Empty for none.
+	CutoffFile string
 	// ApprovalAutoRules is the operator's JSON-encoded auto-approve policy list
 	// (LATTICE_APPROVAL_AUTO_RULES). Empty keeps approvals fully manual — the
 	// default. Malformed input is logged and ignored, never fatal.
@@ -553,10 +556,9 @@ type Server struct {
 	// auditHeadShipper owns optional automated off-box custody for the verified
 	// audit WAL head. Nil means disabled.
 	auditHeadShipper *auditHeadShipper
-	// taskExecutionDisabled is the server-side fleet kill switch. It is process
-	// config, not persisted policy; restart with the flag/env cleared to re-enable
-	// queueing and leasing.
-	taskExecutionDisabled bool
+	// cutoff says for which nodes no work is queued or handed out; see
+	// server_cutoff.go.
+	cutoff *cutoff.Guard
 	// approvalAutoRules is the parsed auto-approve policy list. Nil (the
 	// default) keeps every approval manual.
 	approvalAutoRules []approvalAutoRule
@@ -654,11 +656,13 @@ type Server struct {
 	pendingSingboxProbeMu      sync.Mutex
 	pendingSingboxProbeNodeIDs map[string]string // nodeID → probe task ID
 
-	// stepUpGrants are short-lived, interactive-session-bound 2FA grants used to
+	// stepUp holds the short-lived, interactive-session-bound 2FA grants used to
 	// reveal sensitive operational data or perform destructive proxy-line actions.
 	// They are intentionally in-memory: a server restart expires them.
-	stepUpMu     sync.Mutex
-	stepUpGrants map[string]stepUpGrant
+	stepUp stepUpBook
+	// loginNotices bounds the login messages of each node; see
+	// server_login_events.go.
+	loginNotices loginNotices
 
 	// webauthnRP is the passkey relying party derived once from publicURL. It is
 	// built lazily (webauthnOnce) so an invalid/absent external URL does not fail
@@ -696,7 +700,7 @@ var allowedTaskInterpreters = map[string]bool{
 	"node":    true,
 }
 
-var errTaskExecutionDisabled = errors.New("task execution is disabled by server fleet kill switch")
+var errTaskExecutionDisabled = errors.New("task execution is disabled: orders are stopped for the fleet or a target node")
 
 type principal struct {
 	rbac.Principal
@@ -704,6 +708,8 @@ type principal struct {
 	CorrelationID string
 	sessionID     string
 	viaBearer     bool
+	// sourceIP is the client address of the request that authenticated.
+	sourceIP string
 }
 
 type requestIDContextKey struct{}
@@ -743,7 +749,6 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	build := normalizeBuildInfo(opts.Build)
-	build.TaskExecutionDisabled = opts.TaskExecutionDisabled
 	approvalAutoRules, err := parseApprovalAutoRules(opts.ApprovalAutoRules)
 	if err != nil {
 		// Auto-approve is an operator opt-in; malformed policy must never block
@@ -781,7 +786,7 @@ func New(opts Options) (*Server, error) {
 		webhookFireLimiter: ratelimit.New(ratelimit.Config{Rate: 10.0 / 60.0, Burst: 10}),
 		// Second-factor guesses are throttled PER USER (keyed on user id, not IP)
 		// so the guess budget cannot be widened by rotating source addresses.
-		totpLimiter: ratelimit.New(ratelimit.Config{Rate: 5.0 / 3600.0, Burst: 5}),
+		totpLimiter: ratelimit.New(ratelimit.Config{Rate: 5.0 / 3600.0, Burst: 5, TTL: time.Hour}),
 		// Agents poll on an interval; allow generous but bounded throughput.
 		agentLimiter: ratelimit.New(ratelimit.Config{Rate: 10, Burst: 40}),
 		// Per-source failures dedup within a 1-minute window; a shared global
@@ -805,34 +810,34 @@ func New(opts Options) (*Server, error) {
 		ddnsProvider: func(p model.DDNSProfile) (ddns.Provider, error) {
 			return ddns.NewProvider(p, nil)
 		},
-		ddnsLookupHost:        net.DefaultResolver.LookupHost,
-		ddnsLookupTimeout:     ddnsSaveLookupTimeout,
-		oidc:                  oidc.NewManager(),
-		publicURL:             strings.TrimRight(opts.PublicURL, "/"),
-		metricsToken:          strings.TrimSpace(opts.MetricsToken),
-		coreDNSBinary:         coreDNSBinary,
-		geoResolver:           opts.GeoResolver,
-		agentReleaseRepo:      agentReleaseRepo,
-		probe:                 newProbeClient(opts.ProbeSocket),
-		auditHeadShipper:      auditHeadShipper,
-		taskExecutionDisabled: opts.TaskExecutionDisabled,
-		approvalAutoRules:     approvalAutoRules,
-		terminalBroker:        newTerminalBroker(),
-		terminalHub:           newTerminalHub(),
-		agentControlHub:       newAgentControlHub(),
-		build:                 build,
-		pluginTrust:           opts.PluginTrust,
-		reminderInterval:      opts.RenewalReminderInterval,
-		subscriptionCache:     newSubscriptionByteCache(subscriptionBodyCacheBytes, subscriptionCacheTTL),
-		identityLinkCache:     newSubscriptionByteCache(identityLinkBodyCacheBytes, identityLinkCacheTTL),
-		shareFetchStats:       newShareFetchStats(),
-		shareFlushStop:        make(chan struct{}),
-		latencySyncStop:       make(chan struct{}),
-		subscriptionDecoy:     opts.SubscriptionDecoy,
-		now:                   func() time.Time { return time.Now().UTC() },
-		tlsMonitorTargets:     defaultTLSMonitorTargets,
-		userLoginFail:         make(map[string]*loginFailBucket),
-		proxyDrift:            make(map[string]proxyDriftState),
+		ddnsLookupHost:    net.DefaultResolver.LookupHost,
+		ddnsLookupTimeout: ddnsSaveLookupTimeout,
+		oidc:              oidc.NewManager(),
+		publicURL:         strings.TrimRight(opts.PublicURL, "/"),
+		metricsToken:      strings.TrimSpace(opts.MetricsToken),
+		coreDNSBinary:     coreDNSBinary,
+		geoResolver:       opts.GeoResolver,
+		agentReleaseRepo:  agentReleaseRepo,
+		probe:             newProbeClient(opts.ProbeSocket),
+		auditHeadShipper:  auditHeadShipper,
+		cutoff:            cutoff.New(opts.Store, opts.CutoffFile),
+		approvalAutoRules: approvalAutoRules,
+		terminalBroker:    newTerminalBroker(),
+		terminalHub:       newTerminalHub(),
+		agentControlHub:   newAgentControlHub(),
+		build:             build,
+		pluginTrust:       opts.PluginTrust,
+		reminderInterval:  opts.RenewalReminderInterval,
+		subscriptionCache: newSubscriptionByteCache(subscriptionBodyCacheBytes, subscriptionCacheTTL),
+		identityLinkCache: newSubscriptionByteCache(identityLinkBodyCacheBytes, identityLinkCacheTTL),
+		shareFetchStats:   newShareFetchStats(),
+		shareFlushStop:    make(chan struct{}),
+		latencySyncStop:   make(chan struct{}),
+		subscriptionDecoy: opts.SubscriptionDecoy,
+		now:               func() time.Time { return time.Now().UTC() },
+		tlsMonitorTargets: defaultTLSMonitorTargets,
+		userLoginFail:     make(map[string]*loginFailBucket),
+		proxyDrift:        make(map[string]proxyDriftState),
 	}
 	if opts.Now != nil {
 		s.now = opts.Now
@@ -841,9 +846,6 @@ func New(opts Options) (*Server, error) {
 		s.reminderInterval = time.Hour
 	}
 	s.shareRenderBudget = newShareRenderBudget(func() time.Time { return s.now() })
-	if s.taskExecutionDisabled {
-		s.logger.Printf("WARNING: task execution fleet kill switch is enabled; new tasks will not queue and agents will receive no task leases")
-	}
 	if len(s.approvalAutoRules) > 0 {
 		s.logger.Printf("approval auto-approve: %d rule(s) active", len(s.approvalAutoRules))
 	}
@@ -972,7 +974,9 @@ func New(opts Options) (*Server, error) {
 		// grow a goroutine walking a WAL it never wrote.
 		newAuditWALVerifier(opts.Store, opts.Logger, auditWALVerifyInterval).start()
 	}
+	s.loginNotices.limit()
 	s.startTerminalReaper()
+	s.startCutoff(opts.TaskExecutionDisabled)
 	return s, nil
 }
 
@@ -1306,6 +1310,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/2fa/totp/activate", s.withAuth("", s.handle2FAActivate))
 	mux.HandleFunc("/api/2fa/totp/disable", s.withAuth("", s.handle2FADisable))
 	mux.HandleFunc("/api/security/step-up", s.withAuth("", s.handleSecurityStepUp))
+	mux.HandleFunc("/api/security/cutoff", s.withAuth("", s.handleCutoff))
 	mux.HandleFunc("/api/security/step-up/webauthn/begin", s.withAuth("", s.handleWebAuthnStepUpBegin))
 	mux.HandleFunc("/api/security/step-up/webauthn/finish", s.withAuth("", s.handleWebAuthnStepUpFinish))
 	mux.HandleFunc("/api/security/webauthn/register/begin", s.withAuth("", s.handleWebAuthnRegisterBegin))
@@ -1334,6 +1339,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/nodes/enroll-token", s.withAuth("node:admin", s.handleEnrollNode))
 	mux.HandleFunc("/api/nodes/reconfigure-command", s.withAuth("node:admin", s.handleNodeReconfigureCommand))
 	mux.HandleFunc("/api/nodes/rotate-token", s.withAuth("node:admin", s.handleRotateNodeToken))
+	mux.HandleFunc("/api/nodes/agent-level/accept", s.withAuth("node:admin", s.handleAcceptAgentLevel))
 	mux.HandleFunc("/api/nodes/disable", s.withAuth("node:admin", s.handleNodeDisable))
 	mux.HandleFunc("/api/nodes/update", s.withAuth("node:admin", s.handleUpdateNode))
 	mux.HandleFunc("/api/nodes/duplicates", s.withAuth("node:read", s.handleNodeDuplicates))
@@ -1475,10 +1481,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/expiring", s.withAuth("", s.handleExpiring))
 	mux.HandleFunc("/api/machine-vendors", s.withAuth("", s.handleMachineVendors))
 	mux.HandleFunc("/api/machine-vendors/delete", s.withAuth("inventory:admin", s.handleDeleteMachineVendor))
-	mux.HandleFunc("/api/monitors", s.withAuth("", s.handleMonitors))
-	mux.HandleFunc("/api/monitors/delete", s.withAuth("monitor:admin", s.handleDeleteMonitor))
+	mux.HandleFunc("/api/monitors", s.withAuth("", s.frozenByCutoff(s.handleMonitors)))
+	mux.HandleFunc("/api/monitors/delete", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleDeleteMonitor)))
 	mux.HandleFunc("/api/monitors/results", s.withAuth("monitor:read", s.handleMonitorResults))
-	mux.HandleFunc("/api/monitors/update", s.withAuth("monitor:admin", s.handleMonitorUpdate))
+	mux.HandleFunc("/api/monitors/update", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleMonitorUpdate)))
 	mux.HandleFunc("/api/monitors/series", s.withAuth("monitor:read", s.handleMonitorSeries))
 	mux.HandleFunc("/api/monitors/paths", s.withAuth("monitor:read", s.handleMonitorPaths))
 	mux.HandleFunc("/api/monitors/settings", s.withAuth("monitor:read", s.handleMonitorSettings))
@@ -1489,12 +1495,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/incidents/snooze", s.withAuth("monitor:admin", s.handleIncidentSnooze))
 	mux.HandleFunc("/api/maintenance-windows", s.withAuth("monitor:read", s.handleMaintenanceWindows))
 	mux.HandleFunc("/api/maintenance-windows/delete", s.withAuth("monitor:admin", s.handleDeleteMaintenanceWindow))
-	mux.HandleFunc("/api/monitors/latency", s.withAuth("", s.handleLatencyProbes))
-	mux.HandleFunc("/api/monitors/definitions", s.withAuth("", s.handleCheckDefinitions))
-	mux.HandleFunc("/api/monitors/definitions/update", s.withAuth("monitor:admin", s.handleCheckDefinitionUpdate))
+	mux.HandleFunc("/api/monitors/latency", s.withAuth("", s.frozenByCutoff(s.handleLatencyProbes)))
+	mux.HandleFunc("/api/monitors/definitions", s.withAuth("", s.frozenByCutoff(s.handleCheckDefinitions)))
+	mux.HandleFunc("/api/monitors/definitions/update", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionUpdate)))
 	mux.HandleFunc("/api/monitors/definitions/preview", s.withAuth("monitor:admin", s.handleCheckDefinitionPreview))
-	mux.HandleFunc("/api/monitors/definitions/delete", s.withAuth("monitor:admin", s.handleCheckDefinitionDelete))
-	mux.HandleFunc("/api/monitors/definitions/forget", s.withAuth("monitor:admin", s.handleCheckDefinitionForget))
+	mux.HandleFunc("/api/monitors/definitions/delete", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionDelete)))
+	mux.HandleFunc("/api/monitors/definitions/forget", s.withAuth("monitor:admin", s.frozenByCutoff(s.handleCheckDefinitionForget)))
 	mux.HandleFunc("/api/monitors/latency/rollups", s.withAuth("monitor:read", s.handleLatencyRollups))
 	mux.HandleFunc("/api/monitors/latency/series", s.withAuth("monitor:read", s.handleLatencySeries))
 	// Evidence is the job "show me what the nodes actually did": the log store
@@ -1644,6 +1650,8 @@ func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	s.cutoff.Close()
+	s.sendLoginSummaries(true)
 	s.sendOwedAlerts(s.now())
 	// The link audit flushers stop first, so none of them writes after the
 	// final flush below or after the store closes. Then the open hour's
@@ -1760,14 +1768,6 @@ func normalizeBuildInfo(info BuildInfo) BuildInfo {
 	return info
 }
 
-func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	writeJSON(w, http.StatusOK, s.build)
-}
-
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -1792,43 +1792,6 @@ func constantTokenEqual(got, want string) bool {
 	gotHash := sha256.Sum256([]byte(got))
 	wantHash := sha256.Sum256([]byte(want))
 	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
-}
-
-func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	status := "ok"
-	code := http.StatusOK
-	checks := map[string]string{}
-	if err := s.store.ReadyCheck(); err != nil {
-		status = "error"
-		code = http.StatusServiceUnavailable
-		checks["store"] = err.Error()
-	} else {
-		checks["store"] = "ok"
-	}
-	// Readiness reports what the last chain walk found. It used to run its own,
-	// which meant every probe read the whole append-only log, holding the store
-	// lock for six seconds on a million records. The walk now happens on a
-	// timer; a probe that outran it, or a verifier that has stopped running,
-	// says so instead of reporting a stale "ok".
-	if walCheck, ok := s.auditWALReadiness(s.now()); !ok {
-		status = "error"
-		code = http.StatusServiceUnavailable
-		checks["audit_wal"] = walCheck
-	} else {
-		checks["audit_wal"] = walCheck
-	}
-	respBody := map[string]any{"status": status, "checks": checks}
-	if lease := s.activeWitnessMaintenanceLease(s.now()); lease != nil {
-		respBody["witness_lease"] = lease
-		if raw, err := json.Marshal(lease); err == nil {
-			w.Header().Set("X-Lattice-Witness-Lease", base64.StdEncoding.EncodeToString(raw))
-		}
-	}
-	writeJSON(w, code, respBody)
 }
 
 // auditWALReadiness turns the last chain walk into a readiness line, and says
@@ -1907,8 +1870,8 @@ func staticCacheControl(name string) string {
 	}
 }
 
-// withAgentLimit applies per-source rate limiting to the unauthenticated-facing
-// agent endpoints so a flood cannot exhaust CPU on token verification.
+// withAgentLimit limits the agent endpoints per source address, so a flood
+// cannot exhaust CPU on token verification, and per node token.
 func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -1916,7 +1879,7 @@ func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
 		defer func() {
 			telemetry.ObserveAgentRequest(r.URL.Path, lw.status, time.Since(start))
 		}()
-		if !s.agentLimiter.Allow(s.clientIP(r)) {
+		if !s.allowAgentRequest(r) {
 			writeError(lw, http.StatusTooManyRequests, errors.New("rate limited"))
 			return
 		}
@@ -1952,6 +1915,9 @@ func (s *Server) withAuth(scope string, next func(http.ResponseWriter, *http.Req
 		p, err := s.principalFromRequest(r)
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, err)
+			return
+		}
+		if s.refuseTokenUnderCutoff(w, r, p) {
 			return
 		}
 		if s.mfaRequiredForPrincipal(p) && !mfaSetupAllowedPath(r.URL.Path) {
@@ -2008,7 +1974,9 @@ func (s *Server) withAuth(scope string, next func(http.ResponseWriter, *http.Req
 
 func mfaSetupAllowedPath(path string) bool {
 	switch path {
-	case "/api/me", "/api/logout", "/api/2fa/totp/enroll", "/api/2fa/totp/activate":
+	case "/api/me", "/api/logout", "/api/2fa/totp/enroll", "/api/2fa/totp/activate",
+		// An account with a passkey sets up its authenticator with a grant.
+		"/api/security/step-up/webauthn/begin", "/api/security/step-up/webauthn/finish":
 		return true
 	default:
 		return false
@@ -2027,16 +1995,13 @@ func (s *Server) requireNodeScope(w http.ResponseWriter, p principal, scope, nod
 	if rbac.Allows(p.Principal, scope, nodeID) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        nodeID,
-		Action:        "authorize.node",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "missing scope or server allowlist denied",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   nodeID,
+		Action:   "authorize.node",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "missing scope or server allowlist denied",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false
@@ -2046,15 +2011,12 @@ func (s *Server) requireScope(w http.ResponseWriter, p principal, scope string) 
 	if rbac.Allows(p.Principal, scope, "") {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		Action:        "authorize.scope",
-		Scope:         scope,
-		Decision:      "deny",
-		Reason:        "missing scope",
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		Action:   "authorize.scope",
+		Scope:    scope,
+		Decision: "deny",
+		Reason:   "missing scope",
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "forbidden"))
 	return false
@@ -2165,6 +2127,9 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 		if !auth.VerifySecret(token.TokenHash, secret) {
 			return principal{}, errors.New("invalid bearer token")
 		}
+		if err := s.admitTokenUse(r, token); err != nil {
+			return principal{}, err
+		}
 		return principal{
 			Principal: rbac.Principal{
 				ActorID:         token.ActorID,
@@ -2175,6 +2140,7 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 			},
 			CorrelationID: correlationIDFromRequest(r),
 			viaBearer:     true,
+			sourceIP:      s.clientIP(r),
 		}, nil
 	}
 	cookie, err := r.Cookie("lattice_session")
@@ -2208,6 +2174,7 @@ func (s *Server) principalFromRequest(r *http.Request) (principal, error) {
 		CSRFToken:     session.CSRFToken,
 		CorrelationID: correlationIDFromRequest(r),
 		sessionID:     session.ID,
+		sourceIP:      s.clientIP(r),
 	}, nil
 }
 
@@ -2419,6 +2386,7 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request, p 
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		RevokeTokens    bool   `json:"revoke_tokens"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -2459,7 +2427,14 @@ func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), ActorID: user.ID, Action: "auth.password.change", Decision: "allow"})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	tokens, ok := s.settleAccountTokens(w, p, user.ID, req.RevokeTokens)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		OK bool `json:"ok"`
+		accountTokens
+	}{true, tokens})
 }
 
 // issueTOTPChallenge gates a 2FA-enabled user: it stores a short-lived, IP-bound,
@@ -2616,6 +2591,15 @@ func (s *Server) handle2FAEnroll(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, http.StatusConflict, errors.New("2fa already enabled; disable it first"))
 		return
 	}
+	var req struct {
+		StepUpGrant string `json:"step_up_grant"`
+	}
+	if r.ContentLength != 0 && !decodeClientJSON(w, r, &req) {
+		return
+	}
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "2fa.enroll") {
+		return
+	}
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -2656,7 +2640,8 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	var req struct {
-		Code string `json:"code"`
+		Code        string `json:"code"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -2664,6 +2649,9 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 	user, ok := s.store.User(p.ActorID)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, errors.New("unknown user"))
+		return
+	}
+	if !s.requireFactorStepUp(w, p, req.StepUpGrant, "2fa.activate") {
 		return
 	}
 	if user.TOTPSecret == "" {
@@ -2680,57 +2668,6 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "2fa.activate", Decision: "allow"})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// handle2FADisable turns 2FA off after verifying a current code or recovery code,
-// wiping the secret and recovery hashes.
-func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	if p.viaBearer {
-		writeError(w, http.StatusForbidden, errors.New("2fa management requires an interactive session"))
-		return
-	}
-	var req struct {
-		Code string `json:"code"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	user, ok := s.store.User(p.ActorID)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, errors.New("unknown user"))
-		return
-	}
-	if !user.TOTPEnabled {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-	verified := auth.ValidateTOTP(user.TOTPSecret, req.Code, time.Now().UTC())
-	if !verified {
-		consumed, err := s.store.ConsumeRecoveryCode(user.ID, req.Code)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		verified = consumed
-	}
-	if !verified {
-		writeError(w, http.StatusUnauthorized, errors.New("invalid code"))
-		return
-	}
-	user.TOTPEnabled = false
-	user.TOTPSecret = ""
-	user.RecoveryCodeHashes = nil
-	user.SecurityEpoch++
-	if err := s.store.UpsertUser(user); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "2fa.disable", Decision: "allow"})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -2773,10 +2710,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, p principal) {
 		"totp_enabled":         totpEnabled,
 		"mfa_required":         mfaRequired,
 		"totp_policy_required": s.requireTOTP,
+		"order_step_up":        s.orderStepUpState(p),
 	})
 }
 
 type nodeView struct {
+	agentLevelView
 	ID                  string                  `json:"id"`
 	DisplayName         string                  `json:"display_name,omitempty"`
 	Slug                string                  `json:"slug,omitempty"`
@@ -2859,7 +2798,8 @@ func (s *Server) toNodeView(n model.Node) nodeView {
 	st := s.nodeStatusFor(n, now)
 	assess := computeNodeAssessment(n, now)
 	return nodeView{
-		Status: st.Status, StatusSince: st.Since, StatusReason: st.Reason,
+		agentLevelView: s.agentLevelViewOf(n),
+		Status:         st.Status, StatusSince: st.Since, StatusReason: st.Reason,
 		ID: n.ID, DisplayName: n.DisplayName, Slug: n.Slug, Labels: n.Labels, PillarRoles: n.PillarRoles, ReachabilitySpec: n.Reachability, SealPublicKey: n.SealPublicKey,
 		LatticeIdentityUUID: n.LatticeIdentityUUID, Name: n.Name, Comment: n.Comment, Tags: n.Tags, Role: n.Role, Inventory: n.Inventory,
 		WireGuardIP: n.WireGuardIP, WireGuardPublicKey: n.WireGuardPublicKey,
@@ -2961,12 +2901,12 @@ func (s *Server) taskExecContext(taskID, nodeID string) *store.TaskExecContext {
 
 func (s *Server) agentRuntimeSnapshot(nodeID string) *agentRuntimeConfig {
 	s.agentRuntimeMu.RLock()
-	defer s.agentRuntimeMu.RUnlock()
-	if runtime, ok := s.agentRuntime[nodeID]; ok {
-		cp := runtime
-		return &cp
+	runtime, ok := s.agentRuntime[nodeID]
+	s.agentRuntimeMu.RUnlock()
+	if !ok || !s.store.EvidenceCounts(nodeID, model.AgentWithheldConfig, runtime.ReportedAt) {
+		return nil
 	}
-	return nil
+	return &runtime
 }
 
 func (s *Server) replaceAgentCapabilities(nodeID string, capabilities []string) {
@@ -3057,7 +2997,7 @@ func normalizeNodeInventory(inv *model.NodeInventory) (*model.NodeInventory, err
 	return &out, nil
 }
 
-func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
+func normalizeSourceAllowlist(field string, values []string) ([]string, error) {
 	out := []string{}
 	seen := map[string]bool{}
 	for _, value := range values {
@@ -3069,13 +3009,13 @@ func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
 		if strings.Contains(value, "/") {
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid agent_source_allowlist entry %q", value)
+				return nil, fmt.Errorf("invalid %s entry %q", field, value)
 			}
 			normalized = prefix.Masked().String()
 		} else {
 			addr, err := netip.ParseAddr(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid agent_source_allowlist entry %q", value)
+				return nil, fmt.Errorf("invalid %s entry %q", field, value)
 			}
 			normalized = addr.Unmap().String()
 		}
@@ -3083,7 +3023,7 @@ func normalizeAgentSourceAllowlist(values []string) ([]string, error) {
 			continue
 		}
 		if len(out) >= maxAgentSourceAllowlistEntries {
-			return nil, fmt.Errorf("agent_source_allowlist must contain at most %d entries", maxAgentSourceAllowlistEntries)
+			return nil, fmt.Errorf("%s must contain at most %d entries", field, maxAgentSourceAllowlistEntries)
 		}
 		seen[normalized] = true
 		out = append(out, normalized)
@@ -3159,7 +3099,8 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 		// AllowDuplicateName enrolls a second node under a name that is already
 		// in use. It exists so the refusal below is a speed bump for the common
 		// mistake rather than a wall, and it is recorded in the audit trail.
-		AllowDuplicateName bool `json:"allow_duplicate_name"`
+		AllowDuplicateName bool   `json:"allow_duplicate_name"`
+		StepUpGrant        string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -3230,6 +3171,9 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 		writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "node id outside token allowlist"))
 		return
 	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "node.enroll", Scope: "node:admin", NodeID: req.NodeID}) {
+		return
+	}
 	if req.Name == "" {
 		req.Name = req.NodeID
 	}
@@ -3250,7 +3194,7 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 		writeJSON(w, http.StatusConflict, conflict)
 		return
 	}
-	agentSourceAllowlist, err := normalizeAgentSourceAllowlist(req.AgentSourceAllowlist)
+	agentSourceAllowlist, err := normalizeSourceAllowlist("agent_source_allowlist", req.AgentSourceAllowlist)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -3391,6 +3335,10 @@ func (s *Server) handleNodeReconfigureCommand(w http.ResponseWriter, r *http.Req
 	node, ok := s.store.Node(req.NodeID)
 	if !ok {
 		writeError(w, http.StatusNotFound, errors.New("node not found"))
+		return
+	}
+	// The command is made to run as root.
+	if s.refuseAutomationTier(w, p, model.AuditEvent{NodeID: req.NodeID, Action: "node.reconfigure.command", Scope: "node:admin"}) {
 		return
 	}
 	launch := normalizeAgentLaunchConfig(req.AgentLaunch)
@@ -3638,7 +3586,8 @@ func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	var req struct {
-		NodeID string `json:"node_id"`
+		NodeID      string `json:"node_id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -3647,7 +3596,8 @@ func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, errors.New("node_id is required"))
 		return
 	}
-	if !s.requireNodeScope(w, p, "node:admin", req.NodeID) {
+	if !s.requireNodeScope(w, p, "node:admin", req.NodeID) ||
+		!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "node.token.rotate", Scope: "node:admin"}) {
 		return
 	}
 	token, err := auth.NewRandomToken(32)
@@ -3706,6 +3656,9 @@ func (s *Server) handleNodeDisable(w http.ResponseWriter, r *http.Request, p pri
 	if req.Disabled {
 		action = "node.disable"
 	}
+	if req.Disabled {
+		s.closeTerminals(s.store.ResolveNodeID(req.NodeID), "closed because the node was disabled")
+	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: action, Scope: "node:admin"})
 	// A disabled node takes no part in a check definition's sets.
 	s.resyncCheckDefinitions("node")
@@ -3741,7 +3694,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, p prin
 	}
 	var agentSourceAllowlist *[]string
 	if req.AgentSourceAllowlist != nil {
-		normalized, err := normalizeAgentSourceAllowlist(*req.AgentSourceAllowlist)
+		normalized, err := normalizeSourceAllowlist("agent_source_allowlist", *req.AgentSourceAllowlist)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
@@ -3886,7 +3839,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 			// a free-text script "is" a sing-box script, so an operator declaring
 			// one is making a promise about their own intent, which is safe to
 			// honour as a restriction and worthless as a grant.
-			Capability string `json:"capability,omitempty"`
+			Capability  string `json:"capability,omitempty"`
+			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -3895,7 +3849,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusBadRequest, errors.New("targets and script are required"))
 			return
 		}
-		if !s.requireAllNodeScopes(w, p, "task:run", req.Targets) {
+		if !s.requireAllNodeScopes(w, p, "task:run", req.Targets) ||
+			!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "task.create", Scope: "task:run"}) {
 			return
 		}
 		req.Capability = strings.TrimSpace(req.Capability)
@@ -4044,8 +3999,9 @@ func (s *Server) handleRerunTask(w http.ResponseWriter, r *http.Request, p princ
 		return
 	}
 	var req struct {
-		ID     string `json:"id"`
-		NodeID string `json:"node_id"`
+		ID          string `json:"id"`
+		NodeID      string `json:"node_id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -4075,6 +4031,9 @@ func (s *Server) handleRerunTask(w http.ResponseWriter, r *http.Request, p princ
 		}
 		targets = []string{rerunOfNode}
 	} else if !s.requireAllNodeScopes(w, p, "task:run", targets) {
+		return
+	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "task.rerun", Scope: "task:run", Metadata: map[string]string{"rerun_of": src.ID}}) {
 		return
 	}
 	if s.store.TaskUsesLineChainProtocol(src.ID) {
@@ -4305,7 +4264,7 @@ func (s *Server) queueTask(task model.Task) error {
 // behaved before this existed, so an un-migrated caller keeps working rather
 // than silently losing its gate.
 func (s *Server) queueTaskFor(capability string, task model.Task) error {
-	if s.taskExecutionDisabled {
+	if s.workCutOff("") || slices.ContainsFunc(task.Targets, s.workCutOff) {
 		return errTaskExecutionDisabled
 	}
 	if capability == "" {
@@ -4371,11 +4330,14 @@ type taskView struct {
 	// task; TargetStates carries the same per node for every leased task, so
 	// a fan-out row can say which node is on its third try. All omitted when
 	// nothing has been leased, so older consumers see the shape they had.
-	Attempts        int                       `json:"attempts,omitempty"`
-	MaxAttempts     int                       `json:"max_attempts,omitempty"`
-	LeaseAgeSeconds int64                     `json:"lease_age_seconds,omitempty"`
-	StalledReason   string                    `json:"stalled_reason,omitempty"`
-	TargetStates    map[string]taskTargetView `json:"target_states,omitempty"`
+	Attempts        int    `json:"attempts,omitempty"`
+	MaxAttempts     int    `json:"max_attempts,omitempty"`
+	LeaseAgeSeconds int64  `json:"lease_age_seconds,omitempty"`
+	StalledReason   string `json:"stalled_reason,omitempty"`
+	// CancelReason says why the control plane cancelled a task that no node was
+	// handed.
+	CancelReason string                    `json:"cancel_reason,omitempty"`
+	TargetStates map[string]taskTargetView `json:"target_states,omitempty"`
 	// Origin is how the task was queued: approval, rerun or direct
 	// (taskOrigin). The origin filter on GET /api/tasks matches it.
 	Origin string `json:"origin"`
@@ -4410,7 +4372,7 @@ type taskTargetView struct {
 // existed.
 func (s *Server) toTaskView(t model.Task) taskView {
 	view := s.taskStateView(t)
-	view.ScriptSHA256 = scriptSHA256(t.Script)
+	view.ScriptSHA256 = s.shownScriptSHA256(t)
 	return view
 }
 
@@ -4460,6 +4422,7 @@ func (s *Server) taskStateView(t model.Task) taskView {
 		maxAttempts = store.MaxTaskLeaseAttempts
 	}
 	return taskView{
+		CancelReason:    s.store.TaskCancelReason(t),
 		Attempts:        attempts,
 		MaxAttempts:     maxAttempts,
 		LeaseAgeSeconds: leaseAge,
@@ -4489,6 +4452,15 @@ func (s *Server) taskProgressIfLeased(t model.Task, status string) (store.TaskPr
 		return store.TaskProgress{}, false
 	}
 	return s.store.TaskProgress(t.ID, s.now())
+}
+
+// shownScriptSHA256 is the digest a task view carries. It is empty for a script
+// with a credential in it, which only the reveal endpoint answers for.
+func (s *Server) shownScriptSHA256(t model.Task) string {
+	if len(s.taskScriptOwners(t)) > 0 {
+		return ""
+	}
+	return scriptSHA256(t.Script)
 }
 
 func scriptSHA256(script string) string {
@@ -6456,10 +6428,9 @@ func (s *Server) handleAgentEvent(w http.ResponseWriter, r *http.Request) {
 	case "ssh_pressure":
 		s.handleSSHPressure(req.NodeID, req.Pressure)
 	case "ssh_login":
-		s.recordRequestAudit(r, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "ssh.login", Decision: "observe", Metadata: map[string]string{"user": req.User, "address": req.Address, "method": req.Method}})
-		s.emitNotify("🔐 SSH login", fmt.Sprintf("node %s: %s logged in from %s (%s)", req.NodeID, req.User, req.Address, req.Method))
+		s.recordSSHLogin(r, req.NodeID, req.User, req.Address, req.Method)
 	default:
-		s.recordRequestAudit(r, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "agent.event", Decision: "observe", Metadata: map[string]string{"kind": req.Kind, "message": req.Message}})
+		s.recordAgentEvent(r, req.NodeID, req.Kind, req.Message)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -7175,241 +7146,6 @@ func (s *Server) runDDNSWithAudit(profile model.DDNSProfile, v4, v6 string, reco
 	return applyErr
 }
 
-// tokenView is the safe projection of a token returned to clients: it never
-// includes the hash or the secret.
-type tokenView struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	ActorID         string     `json:"actor_id"`
-	Tier            string     `json:"tier,omitempty"`
-	Scopes          []string   `json:"scopes"`
-	ServerAllowlist []string   `json:"server_allowlist"`
-	CreatedAt       time.Time  `json:"created_at"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
-}
-
-func toTokenView(t model.Token) tokenView {
-	v := tokenView{
-		ID:              t.ID,
-		Name:            t.Name,
-		ActorID:         t.ActorID,
-		Tier:            t.Tier,
-		Scopes:          t.Scopes,
-		ServerAllowlist: t.ServerAllowlist,
-		CreatedAt:       t.CreatedAt,
-	}
-	if !t.ExpiresAt.IsZero() {
-		e := t.ExpiresAt.UTC()
-		v.ExpiresAt = &e
-	}
-	// Serialize empty lists as [] (not null): a nil slice marshals to JSON null,
-	// and clients that do `server_allowlist.length` would throw on it.
-	if v.ServerAllowlist == nil {
-		v.ServerAllowlist = []string{}
-	}
-	if v.Scopes == nil {
-		v.Scopes = []string{}
-	}
-	// Only emit revoked_at for genuinely revoked tokens. encoding/json's omitempty
-	// does NOT omit a zero time.Time (it is a struct), so emitting it raw makes
-	// active tokens look revoked to clients — use a pointer so it is nil (omitted)
-	// while the token is active.
-	if !t.RevokedAt.IsZero() {
-		r := t.RevokedAt.UTC()
-		v.RevokedAt = &r
-	}
-	return v
-}
-
-func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principal) {
-	switch r.Method {
-	case http.MethodGet:
-		// tokenView carries ServerAllowlist, so listing every token handed a
-		// node-confined principal the node ids of the whole fleet out of other
-		// tokens' allowlists, plus who holds which scope. The route's node check
-		// keys on ?node_id, which this GET never carries, so nothing applied.
-		//
-		// Filtered, not refused: this is a list. A confined principal sees the
-		// tokens whose allowlist is a subset of its own, which is the same
-		// containment rule token creation already enforces on the write side.
-		tokens := s.store.Tokens()
-		views := make([]tokenView, 0, len(tokens))
-		for _, t := range tokens {
-			if principalHasNodeRestriction(p) && !serverAllowlistSubset(p.ServerAllowlist, t.ServerAllowlist) {
-				continue
-			}
-			views = append(views, toTokenView(t))
-		}
-		writeJSON(w, http.StatusOK, views)
-	case http.MethodPost:
-		var req struct {
-			Name            string   `json:"name"`
-			Tier            string   `json:"tier,omitempty"`
-			TTLHours        int      `json:"ttl_hours,omitempty"`
-			Scopes          []string `json:"scopes"`
-			ServerAllowlist []string `json:"server_allowlist"`
-			// StepUpGrant is required to grant secrets:reveal or mint break_glass tokens.
-			StepUpGrant string `json:"step_up_grant"`
-		}
-		if !decodeClientJSON(w, r, &req) {
-			return
-		}
-		if strings.TrimSpace(req.Name) == "" || len(req.Scopes) == 0 {
-			writeError(w, http.StatusBadRequest, errors.New("name and at least one scope are required"))
-			return
-		}
-		req.Tier = strings.TrimSpace(req.Tier)
-		if req.Tier != "" && req.Tier != model.TokenTierAutomation && req.Tier != model.TokenTierBreakGlass {
-			writeError(w, http.StatusBadRequest, fmt.Errorf("invalid token tier %q (want automation or break_glass)", req.Tier))
-			return
-		}
-		if req.Tier == model.TokenTierBreakGlass {
-			if req.TTLHours <= 0 || req.TTLHours > 24 {
-				writeError(w, http.StatusBadRequest, errors.New("break_glass tokens require ttl_hours between 1 and 24"))
-				return
-			}
-			if !s.requireSecretRevealGrantAuthority(w, p, req.StepUpGrant) {
-				return
-			}
-		}
-		// Privilege containment: a caller may only mint a token whose scopes are
-		// a subset of its own, so token creation cannot be used to escalate.
-		// secrets:reveal is the exception with its own door
-		// (requireSecretRevealGrantAuthority): nobody holds it by delegation.
-		grantsReveal := false
-		for _, scope := range req.Scopes {
-			if !rbac.ValidScope(scope) {
-				writeError(w, http.StatusBadRequest, fmt.Errorf("unknown scope %q", scope))
-				return
-			}
-			if req.Tier == model.TokenTierAutomation && rbac.AutomationForbidden(scope) {
-				writeError(w, http.StatusBadRequest, fmt.Errorf("automation tier cannot hold scope %q", scope))
-				return
-			}
-			if rbac.ExplicitOnly(scope) {
-				grantsReveal = true
-				continue
-			}
-			if !rbac.CanDelegateScope(p.Principal, scope) {
-				writeError(w, http.StatusForbidden, fmt.Errorf("cannot grant scope %q beyond your own", scope))
-				return
-			}
-		}
-		if grantsReveal && !s.requireSecretRevealGrantAuthority(w, p, req.StepUpGrant) {
-			return
-		}
-		if !serverAllowlistSubset(p.ServerAllowlist, req.ServerAllowlist) {
-			writeError(w, http.StatusForbidden, errors.New("cannot grant server allowlist beyond your own"))
-			return
-		}
-		secret, err := auth.NewRandomToken(32)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		hash, err := auth.HashSecret(secret)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		var expiresAt time.Time
-		if req.TTLHours > 0 {
-			expiresAt = s.now().Add(time.Duration(req.TTLHours) * time.Hour)
-		}
-		tok := model.Token{
-			ID:              id.New("token"),
-			Name:            req.Name,
-			Tier:            req.Tier,
-			TokenHash:       hash,
-			ActorID:         p.ActorID,
-			Scopes:          req.Scopes,
-			ServerAllowlist: req.ServerAllowlist,
-			CreatedAt:       s.now(),
-			ExpiresAt:       expiresAt,
-		}
-		if err := s.store.UpsertToken(tok); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		createMeta := map[string]string{"token_id": tok.ID}
-		if grantsReveal {
-			// The one grant that lets a token read secrets is named in the
-			// trail where it was made, not only in the token's scope list.
-			createMeta["grants_secret_reveal"] = "true"
-		}
-		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.create", Scope: "token:admin", Metadata: createMeta})
-		// The credential is returned exactly once, in "<id>.<secret>" form.
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id":    tok.ID,
-			"token": auth.FormatToken(tok.ID, secret),
-			"view":  toTokenView(tok),
-		})
-	default:
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-	}
-}
-
-func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	var req struct {
-		TokenID string `json:"token_id"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	tok, ok := s.store.Token(req.TokenID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	if tok.RevokedAt.IsZero() {
-		tok.RevokedAt = time.Now().UTC()
-		if err := s.store.UpsertToken(tok); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.revoke", Scope: "token:admin", Metadata: map[string]string{"token_id": tok.ID}})
-	writeJSON(w, http.StatusOK, toTokenView(tok))
-}
-
-func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	var req struct {
-		TokenID string `json:"token_id"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	tok, ok := s.store.Token(req.TokenID)
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	if tok.RevokedAt.IsZero() {
-		writeError(w, http.StatusConflict, errors.New("token must be revoked before deletion"))
-		return
-	}
-	deleted, ok, err := s.store.DeleteToken(tok.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		writeError(w, http.StatusNotFound, errors.New("token not found"))
-		return
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "token.delete", Scope: "token:admin", Metadata: map[string]string{"token_id": deleted.ID}})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 func (s *Server) handleNFTPlan(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -8054,17 +7790,9 @@ func (s *Server) approvalPrimaryScopeAllows(p principal, approval model.Approval
 		return rbac.Allows(p.Principal, "monitor:read", approval.NodeID) &&
 			rbac.Allows(p.Principal, "network:plan", approval.NodeID)
 	case sshGuardPlugin:
-		// An SSH Guard plan carries the node's knock sequence in plaintext,
-		// inside the knockd block a reviewer is meant to read. The sequence is
-		// a credential: it is drawn from crypto/rand precisely so that knowing
-		// a node id tells you nothing about it.
-		//
-		// Authoring one requires sshguard:admin and deciding one requires it
-		// too, so reading one must require the domain as well. Without this it
-		// fell to the default below and bare network:plan on the node was
-		// enough to read the secret, which is the same asymmetry that let
-		// network:apply dispatch a netguard change it could not write, except
-		// that this one leaks rather than acts.
+		// An SSH Guard plan is written and decided with sshguard:admin, so
+		// reading one takes the read scope of that domain. The view masks the
+		// ports of the knock sequence (approvalShownPlan).
 		return rbac.Allows(p.Principal, "sshguard:read", approval.NodeID) &&
 			rbac.Allows(p.Principal, "network:plan", approval.NodeID)
 	default:
@@ -8958,7 +8686,8 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 		// changed between review and approval is rejected (TOCTOU / plan-swap
 		// defense). The client computes it over the Plan text it received from
 		// /api/network/approvals.
-		PlanSHA256 string `json:"plan_sha256,omitempty"`
+		PlanSHA256  string `json:"plan_sha256,omitempty"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -8970,6 +8699,10 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 		return
 	}
 	if !s.requireApprovalDecisionScopes(w, p, approval) {
+		return
+	}
+	if (req.QueueApply || approvalTakesEffectAtOnce(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
+		Scope: approvalDecisionAuditScope(approval), Metadata: map[string]string{"approval_id": approval.ID}}) {
 		return
 	}
 	updated, err := s.approveApprovalCore(r.Context(), p, approval, req.QueueApply, req.PlanSHA256)
@@ -9067,11 +8800,8 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 	if approvalRequiresPlanHash(approval) && planSHA256 == "" {
 		return approval, &approvalDecisionError{status: http.StatusBadRequest, err: apiError(model.APIErrorBadRequest, "plan_sha256 is required for this approval")}
 	}
-	if planSHA256 != "" {
-		sum := sha256.Sum256([]byte(approval.Plan))
-		if !strings.EqualFold(planSHA256, hex.EncodeToString(sum[:])) {
-			return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorApprovalStale, "plan changed since review; re-review before approving")}
-		}
+	if planSHA256 != "" && !approvalPlanMatches(approval, planSHA256) {
+		return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorApprovalStale, "plan changed since review; re-review before approving")}
 	}
 	if approval.Plugin == "nftpolicy" {
 		if err := s.requireCurrentNetPolicyApproval(approval); err != nil {
@@ -9224,7 +8954,7 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 	if isBeaconApproval(approval) {
 		return s.beaconApprove(ctx, p, approval, queueApply)
 	}
-	if queueApply && s.taskExecutionDisabled {
+	if queueApply && s.workCutOff(approval.NodeID) {
 		s.recordPrincipalAudit(p, model.AuditEvent{
 			ID:       id.New("audit"),
 			NodeID:   approval.NodeID,
@@ -9636,17 +9366,14 @@ func (s *Server) requireApprovalPrimaryRead(w http.ResponseWriter, p principal, 
 	if s.approvalPrimaryScopeAllows(p, approval) {
 		return true
 	}
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        approval.NodeID,
-		Action:        "authorize.approval",
-		Scope:         "network:plan",
-		Decision:      "deny",
-		Reason:        "the caller may not read this approval's plan, so it may not decide it",
-		Metadata:      map[string]string{"approval_id": approval.ID, "plugin": approval.Plugin},
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   approval.NodeID,
+		Action:   "authorize.approval",
+		Scope:    "network:plan",
+		Decision: "deny",
+		Reason:   "the caller may not read this approval's plan, so it may not decide it",
+		Metadata: map[string]string{"approval_id": approval.ID, "plugin": approval.Plugin},
 	})
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied,
 		"deciding this approval requires reading its plan, which this session may not do"))
@@ -9662,16 +9389,13 @@ func (s *Server) requireApprovalNodeReach(w http.ResponseWriter, p principal, ap
 		return true
 	}
 	denied := s.deniedApprovalNodeCount(p, approval)
-	s.recordAudit(model.AuditEvent{
-		ID:            id.New("audit"),
-		ActorID:       p.ActorID,
-		TokenID:       p.TokenID,
-		NodeID:        approval.NodeID,
-		Action:        "authorize.approval",
-		Scope:         "network:plan",
-		Decision:      "deny",
-		Reason:        fmt.Sprintf("%d node(s) in the approval are outside the session server allowlist", denied),
-		CorrelationID: p.CorrelationID,
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   approval.NodeID,
+		Action:   "authorize.approval",
+		Scope:    "network:plan",
+		Decision: "deny",
+		Reason:   fmt.Sprintf("%d node(s) in the approval are outside the session server allowlist", denied),
 	})
 	writeError(w, http.StatusForbidden, fmt.Errorf(
 		"deciding this approval would disclose a plan covering %d node(s) this session cannot read: %w",
@@ -9771,8 +9495,14 @@ func (s *Server) handleAgentHello(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	req.Version = clampPrintable(req.Version, maxAgentVersion)
 	oldV4, oldV6 := n.PublicIP, n.PublicIPv6
-	v4, v6 := s.resolvePublicIPs(r, req.PublicIP, req.PublicIPv6, n.PublicIP, n.PublicIPv6)
+	n, err := s.takeAgentLevel(n, &req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	v4, v6 := s.agentPublicIPs(r, n, req)
 	n.AgentVersion = req.Version
 	n.PublicIP = v4
 	n.PublicIPv6 = v6
@@ -9868,7 +9598,16 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	v4, v6 := s.resolvePublicIPs(r, req.PublicIP, req.PublicIPv6, old.PublicIP, old.PublicIPv6)
+	req.Version = clampPrintable(req.Version, maxAgentVersion)
+	current, err := s.takeAgentLevel(old, &req.agentAuthRequest)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+		req.Metrics = model.Metrics{}
+	}
+	v4, v6 := s.agentPublicIPs(r, current, req.agentAuthRequest)
 	inV4, inV6 := "", ""
 	if ip := strings.TrimSpace(req.InternalIP); net.ParseIP(ip) != nil {
 		inV4 = ip
@@ -9885,7 +9624,11 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 	if cameOnline {
 		s.recordNodeOnline(req.NodeID)
 	}
-	s.selfmon.observeBeat(req.NodeID, req.Metrics, s.now())
+	if agentlevel.Withholds(current, model.AgentWithheldMetrics) {
+		s.selfmon.pauseBeats(req.NodeID)
+	} else {
+		s.selfmon.observeBeat(req.NodeID, req.Metrics, s.now())
+	}
 	s.replaceAgentCapabilities(req.NodeID, req.Capabilities)
 	// The facts are written only when they changed; a failed write is
 	// logged, never a failed beat, and the next beat tries again.
@@ -9933,7 +9676,7 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID = n.ID
-	if s.taskExecutionDisabled {
+	if s.workCutOff(nodeID) {
 		w.Header().Set("X-Lattice-Task-Execution-Disabled", "1")
 		writeJSON(w, http.StatusOK, []agentTaskView{})
 		return
@@ -10412,6 +10155,8 @@ type agentAuthRequest struct {
 	// Beacon is the agent's report about its beacon responder (design 29
 	// D12); absent from agents that predate it.
 	Beacon *model.BeaconFacts `json:"beacon"`
+	// The node's own level; absent from agents that predate it.
+	model.AgentLevelReport
 }
 
 var blockedReportedPublicPrefixes = []netip.Prefix{
@@ -10713,6 +10458,20 @@ func (s *Server) recordAudit(ev model.AuditEvent) {
 	}
 }
 
+// withSource names the address the principal called from. A principal the
+// server made for its own work has none.
+func (p principal) withSource(ev model.AuditEvent) model.AuditEvent {
+	if _, named := ev.Metadata["source_ip"]; named || p.sourceIP == "" {
+		return ev
+	}
+	// A copy: callers keep their map, and some hand it to two events.
+	metadata := make(map[string]string, len(ev.Metadata)+1)
+	maps.Copy(metadata, ev.Metadata)
+	metadata["source_ip"] = p.sourceIP
+	ev.Metadata = metadata
+	return ev
+}
+
 func (s *Server) recordPrincipalAudit(p principal, ev model.AuditEvent) {
 	if ev.ActorID == "" {
 		ev.ActorID = p.ActorID
@@ -10723,7 +10482,7 @@ func (s *Server) recordPrincipalAudit(p principal, ev model.AuditEvent) {
 	if ev.CorrelationID == "" {
 		ev.CorrelationID = p.CorrelationID
 	}
-	s.recordAudit(ev)
+	s.recordAudit(p.withSource(ev))
 }
 
 func (s *Server) recordRequestAudit(r *http.Request, ev model.AuditEvent) {
@@ -10738,8 +10497,12 @@ func (s *Server) recordRequestAudit(r *http.Request, ev model.AuditEvent) {
 	if ev.Metadata == nil {
 		ev.Metadata = map[string]string{}
 	}
-	if _, ok := ev.Metadata["source_ip"]; !ok {
+	if _, ok := ev.Metadata["source_ip"]; !ok && !s.withholdsSource(r, ev.NodeID) {
 		ev.Metadata["source_ip"] = s.clientIP(r)
+	}
+	if isNodeReport(r, ev) {
+		s.recordNodeReport(ev)
+		return
 	}
 	s.recordAudit(ev)
 }

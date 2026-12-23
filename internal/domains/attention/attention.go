@@ -91,7 +91,8 @@ type Ending struct {
 
 type Input struct {
 	Now      time.Time
-	Nodes    []model.Node // without the disabled ones
+	Nodes    []model.Node    // without the disabled ones and those in Withheld
+	Withheld map[string]bool // nodes that do not report their services
 	Snapshot graph.NodeSnapshot
 	Controls []Control
 	Active   []store.Incident
@@ -211,10 +212,13 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	w.weigh(l, in, &out, signed, failing)
 	for _, group := range []map[string]*store.Incident{open, signed.drift, signed.exposure} {
 		for _, inc := range group {
-			// Nodes leaves the disabled ones out, and a deleted node takes its
-			// incidents with it.
-			if !l.watches(inc) {
-				out.Endings = append(out.Endings, *retired(inc, "Its node is disabled."))
+			// Nodes leaves out the disabled ones and those that withhold their
+			// services, and a deleted node takes its incidents with it. What an
+			// operator signed holds on while a node withholds: it was not kept, and
+			// nobody knows whether it is now.
+			withheld := in.Withheld[inc.NodeID] && (inc.Kind == KindLedgerDrift || inc.Kind == KindExposureUnexpected)
+			if !l.watches(inc) && !withheld {
+				out.Endings = append(out.Endings, *retired(inc, "Its node is disabled or withholds its services."))
 			}
 		}
 	}

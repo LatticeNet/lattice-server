@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 )
 
 // Per-line usage attribution. A sing-box node reports one cumulative counter
@@ -53,6 +54,7 @@ const (
 	usageCollectorStateError       = model.ProxyUsageCollectorStatusError
 	usageCollectorStateStatsOff    = "stats_off"
 	usageCollectorStateNoCollector = "no_collector"
+	usageCollectorStateWithheld    = "withheld"
 
 	// proxyUsageCollectorStatusStatsOff is what a node reports when its
 	// sing-box config has no experimental.v2ray_api: nothing to collect, and
@@ -730,6 +732,9 @@ func diffTrafficCounters(current, previous map[string]model.ProxyTrafficCounter,
 // usageCollectorState folds a profile's collector fields into one of four
 // states: a node that never reported a collector is no_collector, not "ok".
 func usageCollectorState(profile model.ProxyNodeProfile) string {
+	if profile.UsageCollectorStatus == usageCollectorStateWithheld {
+		return usageCollectorStateWithheld
+	}
 	if validProxyUsageCollectorStatus(profile.UsageCollectorStatus) {
 		return profile.UsageCollectorStatus
 	}
@@ -737,6 +742,32 @@ func usageCollectorState(profile model.ProxyNodeProfile) string {
 		return usageCollectorStateError
 	}
 	return usageCollectorStateNoCollector
+}
+
+// withReportedCollector returns the profile without collector health that its
+// node withholds, or withheld after it sent it. The traffic counted so far is
+// an account, not a state, and stays. The time is the node's own, so after a
+// return a clock that runs behind delays the first state by as much.
+func (s *Server) withReportedCollector(profile model.ProxyNodeProfile) model.ProxyNodeProfile {
+	if s.store.EvidenceCounts(profile.NodeID, model.AgentWithheldUsage, profile.UsageCollectorCheckedAt) {
+		return profile
+	}
+	profile.UsageCollectorSource, profile.UsageCollectorStatus, profile.UsageCollectorLastError = "", "", ""
+	profile.UsageCollectorCheckedAt, profile.UsageCollectorLastOKAt, profile.UsageCollectorLastErrorAt = time.Time{}, time.Time{}, time.Time{}
+	if n, _ := s.store.Node(profile.NodeID); agentlevel.Withholds(n, model.AgentWithheldUsage) {
+		profile.UsageCollectorStatus = usageCollectorStateWithheld
+	}
+	return profile
+}
+
+// withReportedSnapshotCollector is withReportedCollector for the health a usage
+// snapshot carries beside its counters.
+func (s *Server) withReportedSnapshotCollector(snapshot model.ProxyUsageSnapshot) model.ProxyUsageSnapshot {
+	if !s.store.EvidenceCounts(snapshot.NodeID, model.AgentWithheldUsage, snapshot.CollectorCheckedAt) {
+		snapshot.CollectorSource, snapshot.CollectorStatus, snapshot.CollectorError = "", "", ""
+		snapshot.CollectorCheckedAt = time.Time{}
+	}
+	return snapshot
 }
 
 // quotaPeriodBounds is the monthly window containing now for a reset day in

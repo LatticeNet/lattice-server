@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -191,4 +192,27 @@ func (s *Store) ConsumeWebAuthnChallenge(id string) error {
 	}
 	delete(s.state.WebAuthnChallenges, id)
 	return s.Save()
+}
+
+// RemoveSecondFactors takes the authenticator, the recovery codes and every
+// passkey from the account, ends its sessions, and returns how many passkeys
+// there were.
+func (s *Store) RemoveSecondFactors(userID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.state.Users[userID]
+	if !ok {
+		return 0, fmt.Errorf("user %q not found", userID)
+	}
+	u.TOTPEnabled, u.TOTPSecret, u.RecoveryCodeHashes = false, "", nil
+	u.SecurityEpoch++
+	s.state.Users[userID] = u
+	passkeys := 0
+	for id, c := range s.state.WebAuthnCreds {
+		if c.UserID == userID {
+			delete(s.state.WebAuthnCreds, id)
+			passkeys++
+		}
+	}
+	return passkeys, s.Save()
 }

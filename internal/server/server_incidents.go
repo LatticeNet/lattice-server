@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -287,7 +288,11 @@ func (s *Server) nodeNames() map[string]string {
 // UpdatedAt (zero when the next probe decides).
 func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	var out []store.Incident
+	byID := map[string]model.Node{}
 	pending := func(inc store.Incident, opensAt time.Time) {
+		if item, ok := incidentEvidence[inc.Kind]; ok && agentlevel.Withholds(byID[inc.NodeID], item) {
+			return
+		}
 		if _, ok := s.store.ActiveIncident(inc.Key); ok {
 			return
 		}
@@ -298,16 +303,17 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		out = append(out, inc)
 	}
 	nodes := s.store.Nodes()
-	byID := make(map[string]model.Node, len(nodes))
 	for _, n := range nodes {
 		byID[n.ID] = n
+	}
+	for _, n := range nodes {
 		if n.Disabled || n.LastSeen.IsZero() {
 			continue
 		}
 		name := nodeLabel(n)
 		// With the slack the sweep uses, so a fleet restarted after a crash
 		// does not list a pending node.offline for every node until it beats.
-		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+s.store.NodeLastSeenSlack(n.ID) {
+		if !n.Online || now.Sub(n.LastSeen) > nodeOfflineThreshold+agentlevel.Patience(n)+s.store.NodeLastSeenSlack(n.ID) {
 			delay, pages := nodeOfflineDelay(n)
 			if !pages || !now.Before(n.LastSeen.Add(delay)) {
 				continue

@@ -161,7 +161,7 @@ func TestScopeDelegationCannotLaunderRuntimeCompatibility(t *testing.T) {
 		t.Fatalf("legacy user migration grant: got %d", userGrant.StatusCode)
 	}
 	patGrant := doBearerJSON(t, h, http.MethodPost, "/api/tokens",
-		`{"name":"migrated-token","scopes":["vpncore:read","substore:*"]}`, legacyToken)
+		`{"name":"migrated-token","scopes":["vpncore:read","substore:*"],"ttl_hours":24}`, legacyToken)
 	defer patGrant.Body.Close()
 	if patGrant.StatusCode != http.StatusOK {
 		t.Fatalf("legacy PAT migration grant: got %d", patGrant.StatusCode)

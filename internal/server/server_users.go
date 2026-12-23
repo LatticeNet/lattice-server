@@ -171,6 +171,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request, p principal
 			Scopes          []string `json:"scopes"`
 			ServerAllowlist []string `json:"server_allowlist"`
 			Password        string   `json:"password"`
+			StepUpGrant     string   `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -194,6 +195,9 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request, p principal
 		if status, err := s.validateGrantAllowlist(p, allowlist); err != nil {
 			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "user.create", Scope: "user:admin", Decision: "deny", Reason: err.Error(), Metadata: map[string]string{"username": username}})
 			writeError(w, status, err)
+			return
+		}
+		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.create", Scope: "user:admin", Metadata: map[string]string{"username": username}}) {
 			return
 		}
 		u := model.User{
@@ -242,6 +246,8 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request, p prin
 		// the account it touched.
 		ServerAllowlist *[]string `json:"server_allowlist"`
 		Password        string    `json:"password"`
+		StepUpGrant     string    `json:"step_up_grant"`
+		RevokeTokens    bool      `json:"revoke_tokens"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -293,6 +299,9 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request, p prin
 		writeError(w, http.StatusConflict, errors.New("refusing to remove the last administrator (*)"))
 		return
 	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.update", Scope: "user:admin", Metadata: map[string]string{"target": target.ID}}) {
+		return
+	}
 	target.Scopes = newScopes
 	target.ServerAllowlist = newAllowlist
 	if req.Password != "" {
@@ -309,7 +318,14 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request, p prin
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "user.update", Scope: "user:admin", Decision: "allow", Metadata: map[string]string{"target": target.ID, "scopes": strings.Join(target.Scopes, ","), "server_allowlist": strings.Join(target.ServerAllowlist, ","), "password_reset": fmt.Sprintf("%t", req.Password != "")}})
-	writeJSON(w, http.StatusOK, toUserView(target))
+	tokens, ok := s.settleAccountTokens(w, p, target.ID, req.RevokeTokens)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		userView
+		accountTokens
+	}{toUserView(target), tokens})
 }
 
 // handleDeleteUser removes a user and cascades: revoke their API tokens (bearer
@@ -322,7 +338,8 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, p prin
 		return
 	}
 	var req struct {
-		ID string `json:"id"`
+		ID          string `json:"id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -343,7 +360,14 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, p prin
 		writeError(w, http.StatusConflict, errors.New("refusing to delete the last administrator (*)"))
 		return
 	}
-	tokensRevoked := s.store.RevokeTokensByActor(target.ID)
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.delete", Scope: "user:admin", Metadata: map[string]string{"target": target.ID}}) {
+		return
+	}
+	tokensRevoked, err := s.store.RevokeTokensByActor(target.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("revoke tokens: %w", err))
+		return
+	}
 	oidcRemoved := s.store.DeleteOIDCIdentitiesByUser(target.ID)
 	sessionsKilled := s.store.DeleteSessionsByActor(target.ID)
 	s.store.DeleteUser(target.ID)

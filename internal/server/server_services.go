@@ -5,9 +5,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	sdkid "github.com/LatticeNet/lattice-sdk/id"
@@ -41,8 +43,26 @@ func (h serviceHost) UpdateServiceLedger(change func(*store.ServiceLedger) error
 	return err
 }
 
+// NodeSnapshot leaves out the rows that say nothing about now, because their
+// node withholds its services or withheld them after it sent the rows.
 func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
-	return h.graph.NodeSnapshot(ctx, nodeIDs, kinds...)
+	snap, err := h.graph.NodeSnapshot(ctx, nodeIDs, kinds...)
+	stale := func(nodeID string, observed time.Time) bool {
+		// The graph keeps whole seconds: a row counts for all of its second.
+		return !h.EvidenceCounts(nodeID, model.AgentWithheldServices, observed.Add(time.Second-time.Nanosecond))
+	}
+	snap.Entities = slices.DeleteFunc(snap.Entities, func(e graph.EntityRecord) bool { return stale(entityNodeID(e.ID), e.ObservedAt) })
+	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
+	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })
+	snap.Sources = slices.DeleteFunc(snap.Sources, func(r graph.SourceRecord) bool { return stale(r.NodeID, r.ObservedAt) })
+	return snap, err
+}
+
+// entityNodeID is the node in an entity id, "<kind>:<node>/<rest>".
+func entityNodeID(entityID string) string {
+	_, rest, _ := strings.Cut(entityID, ":")
+	nodeID, _, _ := strings.Cut(rest, "/")
+	return nodeID
 }
 
 // handleServices answers GET /api/services. Unlike the /api/graph reads it

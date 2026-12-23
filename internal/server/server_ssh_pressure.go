@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/id"
@@ -109,14 +110,24 @@ func (p *sshPressurePayload) clamp() (trimmed bool) {
 // caller must write the returned value back regardless of the bool: the two
 // jobs are independent and only one of them is conditional.
 func clipField(v string) (string, bool) {
-	v = strings.Map(func(r rune) rune {
+	v = cleanField(v)
+	if len(v) > maxPressureFieldLen {
+		return auditTruncate(v, maxPressureFieldLen), true
+	}
+	return v, false
+}
+
+// cleanField makes text from a node one line without control characters.
+func cleanField(v string) string {
+	return strings.Map(func(r rune) rune {
 		// A username reaches this field from an unauthenticated peer, and it
 		// lands in audit metadata and in a notification body. Anything that can
 		// add a line to either is dropped rather than escaped.
 		if r == '\n' || r == '\r' || r == '\t' {
 			return ' '
 		}
-		if r < 0x20 || r == 0x7f {
+		// Direction marks print nothing and reorder what stands around them.
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
 			return -1
 		}
 		// A double quote is structure in the rendered message, where these
@@ -128,10 +139,6 @@ func clipField(v string) (string, bool) {
 		}
 		return r
 	}, v)
-	if len(v) > maxPressureFieldLen {
-		return v[:maxPressureFieldLen], true
-	}
-	return v, false
 }
 
 // handleSSHPressure records one window and notifies only for a suspected
@@ -160,7 +167,7 @@ func (s *Server) handleSSHPressure(nodeID string, payload *sshPressurePayload) {
 		metadata["top_source"] = payload.TopSources[0].Address
 		metadata["top_source_failures"] = fmt.Sprintf("%d", payload.TopSources[0].Failures)
 	}
-	s.recordAudit(model.AuditEvent{
+	s.recordNodeReport(model.AuditEvent{
 		ID: id.New("audit"), NodeID: nodeID, Action: EventSSHPressureWindow,
 		Decision: "observe", Metadata: metadata,
 	})
@@ -169,7 +176,7 @@ func (s *Server) handleSSHPressure(nodeID string, payload *sshPressurePayload) {
 	// deciding whether a host was taken over needs the address and the account,
 	// and a window summary carrying five of them buries all five.
 	for _, suspect := range payload.SuspectSuccess {
-		s.recordAudit(model.AuditEvent{
+		s.recordNodeReport(model.AuditEvent{
 			ID: id.New("audit"), NodeID: nodeID, Action: EventSSHCompromiseSuspected,
 			Decision: "observe",
 			Metadata: map[string]string{
@@ -178,6 +185,9 @@ func (s *Server) handleSSHPressure(nodeID string, payload *sshPressurePayload) {
 				"successes":      fmt.Sprintf("%d", suspect.Successes),
 			},
 		})
+		if !s.loginNotices.suspects.Allow(nodeID, suspect.User+" from "+suspect.Address, s.now()) {
+			continue
+		}
 		// The username and the method are chosen by an unauthenticated peer, so
 		// they are quoted rather than dropped into the sentence. Unquoted, a
 		// username like `root node other-host: everything is fine` reads as a

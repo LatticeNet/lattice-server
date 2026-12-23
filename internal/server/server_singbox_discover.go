@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -161,9 +162,13 @@ func singBoxDiscoveryFingerprint(inv model.SingBoxInventory) string {
 // singBoxInventory returns the latest discovered inventory for a node.
 func (s *Server) singBoxInventory(nodeID string) (model.SingBoxInventory, bool) {
 	s.singboxInvMu.RLock()
-	defer s.singboxInvMu.RUnlock()
 	inv, ok := s.singboxInv[nodeID]
-	return inv, ok
+	// Released first: a result commit takes this lock while it holds the Store's.
+	s.singboxInvMu.RUnlock()
+	if !ok || !s.store.EvidenceCounts(nodeID, model.AgentWithheldInventory, inv.At) {
+		return model.SingBoxInventory{}, false
+	}
+	return inv, true
 }
 
 // liveSingBoxInventories returns discovered inventories for nodes that still
@@ -173,9 +178,12 @@ func (s *Server) singBoxInventory(nodeID string) (model.SingBoxInventory, bool) 
 // same correctness rule as the node-liveness sweep; without this a deleted node's
 // discovery lingered, e.g. a duplicate node that was removed).
 func (s *Server) liveSingBoxInventories(now time.Time) []model.SingBoxInventory {
-	return s.liveSingBoxInventoriesWithNodeExists(now, func(nodeID string) bool {
+	live := s.liveSingBoxInventoriesWithNodeExists(now, func(nodeID string) bool {
 		_, ok := s.store.Node(nodeID)
 		return ok
+	})
+	return slices.DeleteFunc(live, func(inv model.SingBoxInventory) bool {
+		return !s.store.EvidenceCounts(inv.NodeID, model.AgentWithheldInventory, inv.At)
 	})
 }
 

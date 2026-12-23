@@ -191,6 +191,17 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		delete(staged.NodeOfflineAlerts, oldID)
 		staged.NodeOfflineAlerts[newID] = v
 	}
+	if v, ok := staged.AcceptedAgentLevels[oldID]; ok {
+		delete(staged.AcceptedAgentLevels, oldID)
+		staged.AcceptedAgentLevels[newID] = v
+	}
+	if v, ok := staged.ReportedAgain[oldID]; ok {
+		delete(staged.ReportedAgain, oldID)
+		staged.ReportedAgain[newID] = v
+	}
+	if v, ok := staged.Cutoff.Nodes[oldID]; ok {
+		staged.Cutoff = staged.Cutoff.With(oldID, nil).With(newID, &v)
+	}
 	if v, ok := staged.AgentUpdates[oldID]; ok {
 		delete(staged.AgentUpdates, oldID)
 		v.NodeID = newID

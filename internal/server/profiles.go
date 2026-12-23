@@ -69,6 +69,7 @@ func (s *Server) buildNodeProfileRuntimes() []NodeProfileRuntime {
 		if _, exists := s.store.Node(prof.NodeID); !exists {
 			continue
 		}
+		prof = s.withReportedCollector(prof)
 		rt := get(prof.NodeID)
 		rt.Managed = true
 		rt.Origin = proxyProfileOrigin(prof)

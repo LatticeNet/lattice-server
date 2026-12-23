@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 )
 
@@ -28,6 +29,8 @@ const (
 	dnsDriftOK      = "ok"
 	dnsDriftDrift   = "drift"
 	dnsDriftUnknown = "unknown"
+	// dnsDriftWithheld: the node does not report its listeners by its own setting.
+	dnsDriftWithheld = "withheld"
 )
 
 // dnsDriftView is the read-time verdict on an external engine's listener set.
@@ -205,8 +208,12 @@ func guardHasListener(listeners []model.GuardListener, protocol string, port int
 // guard reality. It is computed on every read and produces findings only.
 func (s *Server) dnsExternalDrift(dep model.DNSDeployment, now time.Time) *dnsDriftView {
 	nodeName := dep.NodeID
-	if n, ok := s.store.Node(dep.NodeID); ok && n.Name != "" {
+	n, _ := s.store.Node(dep.NodeID)
+	if n.Name != "" {
 		nodeName = n.Name
+	}
+	if agentlevel.Withholds(n, model.AgentWithheldGuardReality) {
+		return &dnsDriftView{Status: dnsDriftWithheld, Findings: []string{}}
 	}
 	snapshot, ok := s.store.GuardRealitySnapshot(dep.NodeID)
 	if !ok {

@@ -146,7 +146,7 @@ func (s *Server) noteSingBoxLiveness(nodeID string, rt *model.SingBoxRuntime) {
 	}
 
 	if hadPrev && prev.State != state {
-		s.recordAudit(model.AuditEvent{
+		s.recordNodeReport(model.AuditEvent{
 			ID:       id.New("audit"),
 			NodeID:   nodeID,
 			Action:   "singbox.service.state",

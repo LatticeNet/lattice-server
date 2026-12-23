@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 func TestLineChainPlanPublicationWaitsForGraphReaders(t *testing.T) {
@@ -51,7 +52,11 @@ func TestSubscriptionGraphAuthorityNestedReadDoesNotReacquire(t *testing.T) {
 }
 
 func TestSubscriptionGraphAuthorityBlocksLiveInventoryPublication(t *testing.T) {
-	srv := &Server{singboxInv: map[string]model.SingBoxInventory{}}
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{store: st, singboxInv: map[string]model.SingBoxInventory{}}
 	waiter := make(chan struct{}, 1)
 	srv.subscriptionGraphWriteWaiter = waiter
 	_, releaseRead := srv.acquireSubscriptionGraphRead(context.Background(), vpnCorePluginID)

@@ -256,3 +256,53 @@ func TestAStateThatThePreviousServerCarriedOpensWithItsLedger(t *testing.T) {
 		t.Fatalf("a change after it: %v", err)
 	}
 }
+
+// The offline tools take the state to bbolt and back. The ledger goes along,
+// encrypted or not.
+func TestTheLedgerSurvivesTheBoltRoundTrip(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		dir := t.TempDir()
+		cph := secret.Disabled()
+		if encrypted {
+			key, err := secret.Resolve(dir, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cph = key.Cipher
+		}
+		from, hot, to := filepath.Join(dir, "state.json"), filepath.Join(dir, "state.db"), filepath.Join(dir, "back.json")
+		s, err := OpenWithCipher(from, cph)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertNode(model.Node{ID: "old-node", Name: "old-node"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateServiceLedger(func(l *ServiceLedger) error {
+			l.Put(signed("old-node", "systemd/nginx.service"))
+			l.Baselines["old-node"] = ServiceBaseline{NodeID: "old-node", SignedBy: "admin"}
+			l.Undeclared["old-node/systemd/old.service"] = 1
+			l.DecidedRecords["wl_1"] = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := s.ServiceLedger()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateJSONToBolt(from, hot, cph, MigrationOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ExportBoltToJSON(hot, to, cph, MigrationOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if s, err = OpenWithCipher(to, cph); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) {
+			t.Errorf("encrypted %v: %+v, want %+v", encrypted, got, want)
+		}
+		_ = s.Close()
+	}
+}

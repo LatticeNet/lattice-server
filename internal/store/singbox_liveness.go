@@ -142,7 +142,10 @@ func (s *Store) SingBoxLivenessRecord(nodeID string) (SingBoxLiveness, bool) {
 	defer s.mu.Unlock()
 	s.ensureMaps()
 	rec, ok := s.state.SingBoxLiveness[nodeID]
-	return rec, ok
+	if !ok || !s.evidenceCountsLocked(nodeID, model.AgentWithheldInventory, rec.ReceivedAt) {
+		return SingBoxLiveness{}, false
+	}
+	return rec, true
 }
 
 // SingBoxLivenessAll returns a copy of every node's liveness record.
@@ -152,7 +155,9 @@ func (s *Store) SingBoxLivenessAll() map[string]SingBoxLiveness {
 	s.ensureMaps()
 	out := make(map[string]SingBoxLiveness, len(s.state.SingBoxLiveness))
 	for nodeID, rec := range s.state.SingBoxLiveness {
-		out[nodeID] = rec
+		if s.evidenceCountsLocked(nodeID, model.AgentWithheldInventory, rec.ReceivedAt) {
+			out[nodeID] = rec
+		}
 	}
 	return out
 }

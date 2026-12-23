@@ -538,7 +538,7 @@ func (s *Server) evaluatePathDegraded(now time.Time) pathDegradedPass {
 	var windows map[store.MonitorPair]store.MonitorWindowSummary
 	var bases map[store.MonitorPair]store.MonitorBaseline
 	if len(pairs) > 0 {
-		windows, err = s.store.MonitorRowSummaries(pairs, now.Add(-model.PathDegradedLossWindow), now.Add(-model.PathDegradedLatencyWindow), now.Add(time.Nanosecond))
+		windows, err = s.store.CurrentMonitorRowSummaries(pairs, now.Add(-model.PathDegradedLossWindow), now.Add(-model.PathDegradedLatencyWindow), now.Add(time.Nanosecond))
 		if err != nil {
 			s.logger.Printf("degraded paths: read windows: %v", err)
 			return pass

@@ -1,6 +1,11 @@
 package services
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/graph"
+)
 
 func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
 	for _, tc := range []struct {
@@ -134,5 +139,12 @@ func TestTextFindsPortsInsideRanges(t *testing.T) {
 	}
 	if !(Query{Text: " POOL "}).matches(svc) {
 		t.Error("text search is case sensitive")
+	}
+}
+
+func TestCoverageOfANodeThatWithholdsItsServices(t *testing.T) {
+	got := CoverageOf([]model.Node{{ID: "n", AgentWithheld: []string{model.AgentWithheldServices}}}, graph.NodeSnapshot{})
+	if len(got) != 1 || got[0].Status != CoverageWithheld {
+		t.Fatalf("coverage %+v", got)
 	}
 }

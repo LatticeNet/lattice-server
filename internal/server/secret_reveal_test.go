@@ -65,7 +65,7 @@ func (h *revealHarness) stepUp() string {
 // secrets:reveal through its own door, which needs the step-up grant.
 func (h *revealHarness) token(scopes []string, withReveal bool) (string, string) {
 	h.t.Helper()
-	body := map[string]any{"name": "reveal-test", "scopes": scopes, "server_allowlist": []string{}}
+	body := map[string]any{"name": "reveal-test", "scopes": scopes, "server_allowlist": []string{}, "ttl_hours": 24}
 	if withReveal {
 		body["scopes"] = append(append([]string(nil), scopes...), rbac.SecretRevealScope)
 		body["step_up_grant"] = h.stepUp()

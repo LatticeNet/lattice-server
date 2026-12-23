@@ -134,7 +134,9 @@ func TestVersionEndpointExposesBuildInfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := doJSON(t, srv.Handler(), http.MethodGet, "/api/version", "", nil, "")
+	handler := srv.Handler()
+	cookies, _ := loginSession(t, handler)
+	res := doJSON(t, handler, http.MethodGet, "/api/version", "", cookies, "")
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("version endpoint failed: %d", res.StatusCode)
@@ -154,6 +156,7 @@ func createPAT(t *testing.T, handler http.Handler, cookies []*http.Cookie, csrf 
 		"name":             "test-token",
 		"scopes":           scopes,
 		"server_allowlist": allowlist,
+		"ttl_hours":        24,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +520,7 @@ func TestRemainingPrivilegedAllowAuditsUseRequestID(t *testing.T) {
 	assertResponseAuditCorrelation(t, st, ddnsDelete, "ddns.delete", "ddns:admin")
 
 	tokenCreate := doJSON(t, handler, http.MethodPost, "/api/tokens",
-		`{"name":"audit-revoke","scopes":["node:read"]}`, cookies, csrf)
+		`{"name":"audit-revoke","scopes":["node:read"],"ttl_hours":24}`, cookies, csrf)
 	if tokenCreate.StatusCode != http.StatusOK {
 		tokenCreate.Body.Close()
 		t.Fatalf("token create failed: %d", tokenCreate.StatusCode)
@@ -638,7 +641,7 @@ func TestPrivilegedAllowAuditUsesRequestID(t *testing.T) {
 	}
 
 	tokenCreate := doJSON(t, handler, http.MethodPost, "/api/tokens",
-		`{"name":"audit-token","scopes":["node:read"]}`, cookies, csrf)
+		`{"name":"audit-token","scopes":["node:read"],"ttl_hours":24}`, cookies, csrf)
 	tokenCreate.Body.Close()
 	if tokenCreate.StatusCode != http.StatusOK {
 		t.Fatalf("token create failed: %d", tokenCreate.StatusCode)
@@ -964,7 +967,7 @@ func TestPATCreateUseAndRevoke(t *testing.T) {
 	cookies, csrf := loginSession(t, handler)
 
 	create := doJSON(t, handler, http.MethodPost, "/api/tokens",
-		`{"name":"ci","scopes":["node:read"]}`, cookies, csrf)
+		`{"name":"ci","scopes":["node:read"],"ttl_hours":24}`, cookies, csrf)
 	defer create.Body.Close()
 	if create.StatusCode != http.StatusOK {
 		t.Fatalf("token create failed: %d", create.StatusCode)
@@ -1069,7 +1072,7 @@ func TestMeExposesBearerServerAllowlist(t *testing.T) {
 func TestTokenListHidesHash(t *testing.T) {
 	handler, _ := newTestServer(t)
 	cookies, csrf := loginSession(t, handler)
-	doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"x","scopes":["node:read"]}`, cookies, csrf).Body.Close()
+	doJSON(t, handler, http.MethodPost, "/api/tokens", `{"name":"x","scopes":["node:read"],"ttl_hours":24}`, cookies, csrf).Body.Close()
 	res := doJSON(t, handler, http.MethodGet, "/api/tokens", "", cookies, "")
 	defer res.Body.Close()
 	buf := new(bytes.Buffer)

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 )
 
 const (
@@ -105,6 +107,7 @@ type LineChainObservation struct {
 // without further store reads or identity allocation.
 type LineChainCompileStateSnapshot struct {
 	Nodes               map[string]model.Node
+	ReportedAgain       map[string]agentlevel.Again
 	LineUUIDByHash      map[string]string
 	LineUUIDOwnerByHash map[string]string
 	VpnUsers            map[string]VpnUserPublicRecord
@@ -135,7 +138,9 @@ func (s *Store) lineChainCompileStateSnapshotLocked() LineChainCompileStateSnaps
 		}
 	}
 	return LineChainCompileStateSnapshot{
-		Nodes: nodes, LineUUIDByHash: uuidByHash, LineUUIDOwnerByHash: ownerByHash,
+		// Began never changes a stored Again, so the copy may share them.
+		ReportedAgain: maps.Clone(s.state.ReportedAgain),
+		Nodes:         nodes, LineUUIDByHash: uuidByHash, LineUUIDOwnerByHash: ownerByHash,
 		VpnUsers: cloneVpnUserPublicRecords(s.state.VpnUsers), VpnUserSecrets: cloneVpnUserSecretRecords(s.state.VpnUserSecrets),
 		ManagedLines: cloneManagedLinePublicRecords(s.state.ManagedLines), ManagedLineSecrets: cloneManagedLineSecretRecords(s.state.ManagedLineSecrets),
 		Chains: LineChainSnapshot{Definitions: cloneLineChainDefinitions(s.state.LineChainDefinitions), Attempts: cloneLineChainAttempts(s.state.LineChainAttempts), Revision: s.state.LineChainGraphRevision},

@@ -210,7 +210,7 @@ func (s *Server) taskRowViews(p principal, rows []taskRow) []taskView {
 	views := make([]taskView, 0, len(rows))
 	for _, row := range rows {
 		view := row.view
-		view.ScriptSHA256 = scriptSHA256(row.task.Script)
+		view.ScriptSHA256 = s.shownScriptSHA256(row.task)
 		if readable[row.task.ApprovalID] {
 			view.ApprovalID = row.task.ApprovalID
 		}

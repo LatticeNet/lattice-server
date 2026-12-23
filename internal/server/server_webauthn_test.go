@@ -90,6 +90,30 @@ func doPasskeyLoginWithRP(t *testing.T, handler http.Handler, remoteAddr string,
 	return doLoginFrom(t, handler, "/api/auth/webauthn/login/finish", string(finish), remoteAddr)
 }
 
+// doPasskeyStepUp proves the passkey inside a session and returns the grant.
+func doPasskeyStepUp(t *testing.T, handler http.Handler, cookies []*http.Cookie, csrf string, authr *virtualwebauthn.Authenticator, cred virtualwebauthn.Credential) string {
+	t.Helper()
+	res := doJSON(t, handler, http.MethodPost, "/api/security/step-up/webauthn/begin", "{}", cookies, csrf)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	var begin struct {
+		ChallengeID string `json:"challenge_id"`
+	}
+	if err := json.Unmarshal(body, &begin); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("step-up begin: %d %v %s", res.StatusCode, err, body)
+	}
+	opts, err := virtualwebauthn.ParseAssertionOptions(string(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := mustJSON(t, map[string]any{"challenge_id": begin.ChallengeID, "credential": json.RawMessage(virtualwebauthn.CreateAssertionResponse(webAuthnRP(), *authr, cred, *opts))})
+	var out struct {
+		Grant string `json:"grant"`
+	}
+	decodeOK(t, doJSON(t, handler, http.MethodPost, "/api/security/step-up/webauthn/finish", string(finish), cookies, csrf), "step-up finish", &out)
+	return out.Grant
+}
+
 func adminID(t *testing.T, st *store.Store) string {
 	t.Helper()
 	u, ok := st.UserByUsername("admin")
@@ -169,9 +193,9 @@ func TestWebAuthnRegisterAndLoginRoundTrip(t *testing.T) {
 	}
 	rename.Body.Close()
 
-	// --- delete (no TOTP enrolled → no step-up required) ---
+	// --- delete, with the passkey's own step-up ---
 	del := doJSON(t, handler, http.MethodPost, "/api/security/webauthn/credentials/delete",
-		`{"id":"`+credID+`"}`, cookies, csrf)
+		`{"id":"`+credID+`","step_up_grant":"`+doPasskeyStepUp(t, handler, cookies, csrf, &authr, cred)+`"}`, cookies, csrf)
 	if del.StatusCode != http.StatusOK {
 		t.Fatalf("delete: %d", del.StatusCode)
 	}

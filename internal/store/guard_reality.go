@@ -152,7 +152,7 @@ func (s *Store) GuardRealitySnapshot(nodeID string) (GuardRealitySnapshot, bool)
 	defer s.mu.Unlock()
 	s.ensureMaps()
 	snapshot, ok := s.state.GuardRealitySnapshots[nodeID]
-	if !ok {
+	if !ok || !s.evidenceCountsLocked(nodeID, model.AgentWithheldGuardReality, snapshot.ReceivedAt) {
 		return GuardRealitySnapshot{}, false
 	}
 	return cloneGuardRealitySnapshot(snapshot), true
@@ -164,8 +164,10 @@ func (s *Store) GuardRealitySnapshots() []GuardRealitySnapshot {
 	defer s.mu.Unlock()
 	s.ensureMaps()
 	out := make([]GuardRealitySnapshot, 0, len(s.state.GuardRealitySnapshots))
-	for _, snapshot := range s.state.GuardRealitySnapshots {
-		out = append(out, cloneGuardRealitySnapshot(snapshot))
+	for nodeID, snapshot := range s.state.GuardRealitySnapshots {
+		if s.evidenceCountsLocked(nodeID, model.AgentWithheldGuardReality, snapshot.ReceivedAt) {
+			out = append(out, cloneGuardRealitySnapshot(snapshot))
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Reality.NodeID < out[j].Reality.NodeID

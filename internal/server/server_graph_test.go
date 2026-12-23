@@ -101,7 +101,7 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	}
 
 	// Node-restricted PAT (ServerAllowlist without "*") must be refused with 403.
-	patReq := httptest.NewRequest(http.MethodPost, "/api/tokens", bytes.NewBufferString(`{"name":"node-only","scopes":["node:read"],"server_allowlist":["node-jp"]}`))
+	patReq := httptest.NewRequest(http.MethodPost, "/api/tokens", bytes.NewBufferString(`{"name":"node-only","scopes":["node:read"],"server_allowlist":["node-jp"],"ttl_hours":24}`))
 	patReq.Header.Set("Content-Type", "application/json")
 	patReq.Header.Set("X-Lattice-CSRF", csrf)
 	for _, c := range cookies {
@@ -134,7 +134,7 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertCostLine: %v", err)
 	}
-	nodeOnlyReq := httptest.NewRequest(http.MethodPost, "/api/tokens", bytes.NewBufferString(`{"name":"fleet-node-read","scopes":["node:read"]}`))
+	nodeOnlyReq := httptest.NewRequest(http.MethodPost, "/api/tokens", bytes.NewBufferString(`{"name":"fleet-node-read","scopes":["node:read"],"ttl_hours":24}`))
 	nodeOnlyReq.Header.Set("Content-Type", "application/json")
 	nodeOnlyReq.Header.Set("X-Lattice-CSRF", csrf)
 	for _, c := range cookies {

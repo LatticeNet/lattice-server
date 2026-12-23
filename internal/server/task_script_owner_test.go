@@ -60,6 +60,7 @@ func revealScopeToken(t *testing.T, srv *Server, handler http.Handler, cookies [
 		"name":             "reveal-owner",
 		"scopes":           append(append([]string(nil), scopes...), rbac.SecretRevealScope),
 		"server_allowlist": allowlist,
+		"ttl_hours":        24,
 		"step_up_grant":    sessionStepUpGrant(t, srv, cookies),
 	}
 	res := doJSON(t, handler, http.MethodPost, "/api/tokens", string(mustJSON(t, body)), cookies, csrf)

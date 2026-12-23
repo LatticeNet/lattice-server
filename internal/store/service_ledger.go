@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	bolt "go.etcd.io/bbolt"
+
 	"github.com/LatticeNet/lattice-server/internal/secret"
 )
 
@@ -267,4 +269,46 @@ func (l ServiceLedger) withoutNode(nodeID string) ServiceLedger {
 	delete(out.Baselines, nodeID)
 	maps.DeleteFunc(out.Undeclared, func(key string, _ int64) bool { return strings.HasPrefix(key, nodeID+"/") })
 	return out
+}
+
+// The meta keys keep the ledger through the offline migrate round trip, under
+// the names of the state file. The release before the ledger writes them too.
+var (
+	boltKeyServiceLedger       = []byte("service_ledger")
+	boltKeyServiceLedgerSealed = []byte("service_ledger_sealed")
+)
+
+func putBoltServiceLedger(tx *bolt.Tx, st State) error {
+	meta := tx.Bucket(boltBucketMeta)
+	put := func(key []byte, value any, empty bool) error {
+		if empty {
+			return meta.Delete(key)
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", key, err)
+		}
+		return meta.Put(key, raw)
+	}
+	if err := put(boltKeyServiceLedger, st.ServiceLedger, st.ServiceLedger.empty()); err != nil {
+		return err
+	}
+	return put(boltKeyServiceLedgerSealed, st.SealedServiceLedger, st.SealedServiceLedger == "")
+}
+
+func readBoltServiceLedger(tx *bolt.Tx, st *State) error {
+	meta := tx.Bucket(boltBucketMeta)
+	if meta == nil {
+		return nil
+	}
+	for key, into := range map[string]any{string(boltKeyServiceLedger): &st.ServiceLedger, string(boltKeyServiceLedgerSealed): &st.SealedServiceLedger} {
+		raw := meta.Get([]byte(key))
+		if raw == nil {
+			continue
+		}
+		if err := json.Unmarshal(raw, into); err != nil {
+			return fmt.Errorf("decode %s: %w", key, err)
+		}
+	}
+	return nil
 }

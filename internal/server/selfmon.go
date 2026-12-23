@@ -259,6 +259,16 @@ func (m *selfMonitor) observeBeat(nodeID string, metrics model.Metrics, now time
 	m.observeLocked(owner, seriesNodeTx, metrics.NetTxSpeed)
 }
 
+// pauseBeats leaves the time until the node's next observed beat out of its gaps.
+func (m *selfMonitor) pauseBeats(nodeID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.lastBeat, nodeID)
+}
+
 // forgetNode drops a deleted node's history and anything still collected
 // for it this minute, so the next flush cannot bring the owner back.
 func (m *selfMonitor) forgetNode(nodeID string) (int, error) {

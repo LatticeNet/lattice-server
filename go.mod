@@ -1,8 +1,8 @@
 module github.com/LatticeNet/lattice-server
 
-go 1.26
+go 1.26.0
 
-toolchain go1.26.6
+toolchain go1.26.12
 
 require (
 	github.com/LatticeNet/lattice-sdk v0.2.26-alpha.1
@@ -16,7 +16,7 @@ require (
 	modernc.org/sqlite v1.57.0
 )
 
-require golang.org/x/net v0.54.0 // indirect
+require golang.org/x/net v0.64.0 // indirect
 
 // filippo.io/age encrypts a share body for its recipient in core (design 28).
 require filippo.io/age v1.2.1
@@ -24,7 +24,7 @@ require filippo.io/age v1.2.1
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.2 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.2.6 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
@@ -36,9 +36,9 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/tinylib/msgp v1.6.4 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	golang.org/x/crypto v0.52.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/sync v0.21.0
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	modernc.org/libc v1.74.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

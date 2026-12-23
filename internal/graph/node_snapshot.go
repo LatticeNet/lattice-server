@@ -17,8 +17,8 @@ type SourceRecord struct {
 	ExpiresAt  time.Time
 }
 
-// NodeSnapshot is everything the graph holds about one kind of entity on a set
-// of nodes. Edges are the outgoing ones.
+// NodeSnapshot is everything the graph holds about some kinds of entity on a
+// set of nodes. Edges are the outgoing ones.
 type NodeSnapshot struct {
 	Entities []EntityRecord
 	Facts    []FactRecord
@@ -26,11 +26,11 @@ type NodeSnapshot struct {
 	Sources  []SourceRecord
 }
 
-// NodeSnapshot reads the entities of kind that belong to nodeIDs, with their
+// NodeSnapshot reads the entities of kinds that belong to nodeIDs, with their
 // facts and edges, and what each collector of those nodes last reported. It has
 // no row limit: the node set bounds it, and a cut list would read as "this
 // service does not exist".
-func (s *Store) NodeSnapshot(ctx context.Context, kind string, nodeIDs []string) (NodeSnapshot, error) {
+func (s *Store) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
 	var out NodeSnapshot
 	// One transaction, so a batch that lands between two reads cannot leave an
 	// entity without its facts. Read-only, or it would take the write lock.
@@ -42,27 +42,29 @@ func (s *Store) NodeSnapshot(ctx context.Context, kind string, nodeIDs []string)
 
 	nowUnix := s.now().UTC().Unix()
 	for _, nodeID := range nodeIDs {
-		// "0" is the byte after "/": the range holds exactly the ids that start
-		// with "<kind>:<node>/", and unlike LIKE it uses the index and has no
-		// wildcard for the "_" in node ids.
-		from, to := kind+":"+nodeID+"/", kind+":"+nodeID+"0"
+		for _, kind := range kinds {
+			// "0" is the byte after "/": the range holds exactly the ids that start
+			// with "<kind>:<node>/", and unlike LIKE it uses the index and has no
+			// wildcard for the "_" in node ids.
+			from, to := kind+":"+nodeID+"/", kind+":"+nodeID+"0"
 
-		if out.Entities, err = appendRows(ctx, tx, out.Entities, scanEntity, `
+			if out.Entities, err = appendRows(ctx, tx, out.Entities, scanEntity, `
 SELECT id, source, kind, name, scope, labels_json, declared, origin, observed_at, expires_at
 FROM entity WHERE id >= ? AND id < ? ORDER BY id, source`, from, to); err != nil {
-			return NodeSnapshot{}, fmt.Errorf("graph: snapshot entities of %s: %w", nodeID, err)
-		}
-		if out.Facts, err = appendRows(ctx, tx, out.Facts, func(rows *sql.Rows) (FactRecord, error) {
-			return scanFact(rows, nowUnix)
-		}, `
+				return NodeSnapshot{}, fmt.Errorf("graph: snapshot entities of %s: %w", nodeID, err)
+			}
+			if out.Facts, err = appendRows(ctx, tx, out.Facts, func(rows *sql.Rows) (FactRecord, error) {
+				return scanFact(rows, nowUnix)
+			}, `
 SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at
 FROM fact_current WHERE entity >= ? AND entity < ? ORDER BY entity, fact_key, origin, source`, from, to); err != nil {
-			return NodeSnapshot{}, fmt.Errorf("graph: snapshot facts of %s: %w", nodeID, err)
-		}
-		if out.Edges, err = appendRows(ctx, tx, out.Edges, scanEdge, `
+				return NodeSnapshot{}, fmt.Errorf("graph: snapshot facts of %s: %w", nodeID, err)
+			}
+			if out.Edges, err = appendRows(ctx, tx, out.Edges, scanEdge, `
 SELECT from_id, rel, to_id, seq, source, attrs_json, origin, observed_at, expires_at
 FROM edge WHERE from_id >= ? AND from_id < ? ORDER BY from_id, rel, seq, to_id`, from, to); err != nil {
-			return NodeSnapshot{}, fmt.Errorf("graph: snapshot edges of %s: %w", nodeID, err)
+				return NodeSnapshot{}, fmt.Errorf("graph: snapshot edges of %s: %w", nodeID, err)
+			}
 		}
 		if out.Sources, err = appendRows(ctx, tx, out.Sources, func(rows *sql.Rows) (SourceRecord, error) {
 			return scanSource(rows, nowUnix)

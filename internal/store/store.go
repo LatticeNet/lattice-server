@@ -210,6 +210,9 @@ type State struct {
 	// SSHGuardRetirements names the nodes whose SSH gate was given up on
 	// purpose, keyed by node id.
 	SSHGuardRetirements map[string]SSHGuardRetirement `json:"sshguard_retirements,omitempty"`
+	// ServiceLedger is what the operator signed about services
+	// (service_ledger.go). Replaced as a whole, never written into.
+	ServiceLedger ServiceLedger `json:"service_ledger,omitzero"`
 	// v3 Sovereign Cloud state collections (zero-value omitempty for clean upgrades).
 	WitnessLeaseSeed    string                              `json:"witness_lease_seed,omitempty"`
 	ActiveWitnessLease  *model.WitnessMaintenanceLease      `json:"active_witness_lease,omitempty"`

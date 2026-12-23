@@ -182,6 +182,7 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		v.NodeID = newID
 		staged.SSHGuardRetirements[newID] = v
 	}
+	staged.ServiceLedger = staged.ServiceLedger.rekeyNode(oldID, newID)
 	if v, ok := staged.NodeOfflineAlerts[oldID]; ok {
 		delete(staged.NodeOfflineAlerts, oldID)
 		staged.NodeOfflineAlerts[newID] = v

@@ -79,8 +79,10 @@ func (s *Server) cutoffViewFor(p principal) cutoffView {
 
 // handleCutoff is /api/security/cutoff. GET shows the switches, POST turns one
 // on, DELETE turns one off. Turning one on needs node:admin and never a second
-// factor, because it must be quick. Turning one off needs a session, and its
-// second factor when the account has one.
+// factor, because it must be quick. Asking for one that is on already changes
+// nothing, unless a grant comes with it: then it ends the sessions and terminals
+// again. Turning one off needs a session, and its second factor when the account
+// has one.
 func (s *Server) handleCutoff(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method == http.MethodGet {
 		if s.requireScope(w, p, "node:read") {
@@ -141,8 +143,18 @@ func (s *Server) handleCutoff(w http.ResponseWriter, r *http.Request, p principa
 	if sw.Reason == "" {
 		sw.Reason = "no reason given"
 	}
-	first, saveErr := s.cutoff.Engage(req.NodeID, sw)
-	effects, endErr := s.applyCutoff(p, req.NodeID, sw, first)
+	granted := s.stepUpGrantCovers(p, strings.TrimSpace(req.StepUpGrant), orderStepUpTTL)
+	first, saveErr := false, error(nil)
+	if granted || !s.cutoffHeld(req.NodeID) {
+		first, saveErr = s.cutoff.Engage(req.NodeID, sw)
+	}
+	var effects cutoffEffects
+	var endErr error
+	if first || granted {
+		effects, endErr = s.applyCutoff(p, req.NodeID, sw, first)
+	} else {
+		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: action, Scope: "node:admin", Decision: "observe", Reason: "the switch is on already"})
+	}
 	if err := errors.Join(saveErr, endErr); err != nil {
 		s.logger.Printf("cut-off: on, but not fully written: %v", err)
 		writeError(w, http.StatusInternalServerError, clientFacingError{errors.New("orders are stopped, but this could not be written to disk and may end with a restart; use the cutoff file in the data directory as well")})
@@ -152,6 +164,17 @@ func (s *Server) handleCutoff(w http.ResponseWriter, r *http.Request, p principa
 		cutoffView
 		cutoffEffects
 	}{s.cutoffViewFor(p), effects})
+}
+
+// cutoffHeld reports whether the node's own switch is on, or the fleet's when
+// nodeID is empty.
+func (s *Server) cutoffHeld(nodeID string) bool {
+	if nodeID == "" {
+		_, on := s.cutoff.Fleet()
+		return on
+	}
+	_, on := s.cutoff.Nodes()[nodeID]
+	return on
 }
 
 // liftCutoff turns a switch off. What waited behind it is cancelled unless keep

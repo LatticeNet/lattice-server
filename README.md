@@ -315,6 +315,10 @@ Use the compose file and deployment guide in the umbrella repository:
   reports are accepted. Tasks that waited are cancelled when orders are allowed
   again, unless the request sets `keep_waiting`. A file named `cutoff` in the data
   directory does the same for the fleet while it exists.
+- Orders are stopped and somebody else holds a session: create that `cutoff`
+  file as root on the server's machine. It ends every session, theirs included.
+  Sign in, change the password with `revoke_tokens`, remove the file, and allow
+  orders again with your second factor.
 - Approvals are manual by default. `LATTICE_APPROVAL_AUTO_RULES` (or
   `-approval-auto-rules`) accepts a JSON array of opt-in auto-approve rules for
   trusted writers, e.g.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/auth"
 	"github.com/LatticeNet/lattice-server/internal/cutoff"
 )
 
@@ -409,5 +410,41 @@ func TestTheSwitchStaysOnUntilWhatWaitedIsCancelled(t *testing.T) {
 	f.srv.cutoff.CheckFile(time.Now())
 	if f.srv.workCutOff("node-a") || f.taskStatus(t, "b") != model.TaskCancelled {
 		t.Fatal("the next look did not finish the start")
+	}
+}
+
+func TestTurningOnASwitchThatIsOnEndsSessionsOnlyWithAGrant(t *testing.T) {
+	for _, held := range []string{"request", "file"} {
+		t.Run(held, func(t *testing.T) {
+			f := newCutoffFixture(t, Options{})
+			enableAdminTOTP(t, f.st)
+			grant := adminStepUp(t, f.srv, f.st, f.cookies[0].Value)
+			if held == "file" {
+				if err := os.WriteFile(f.file, []byte("test"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.srv.cutoff.CheckFile(time.Now())
+			} else {
+				f.cutoffCall(t, http.MethodPost, fleetOn)
+			}
+			admin, _ := f.st.UserByUsername("admin")
+			if err := f.st.PutSession(auth.Session{ID: "other", ActorID: admin.ID, CSRFToken: "c", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			for _, body := range []string{fleetOn, `{"scope":"fleet","step_up_grant":"made-up"}`} {
+				f.cutoffCall(t, http.MethodPost, body)
+				if _, ok := f.st.Session("other"); !ok {
+					t.Fatalf("%s ended a session", body)
+				}
+			}
+			if _, stored := f.st.CutoffFleet(); stored != (held == "request") {
+				t.Fatalf("stored switch %t", stored)
+			}
+			f.cutoffCall(t, http.MethodPost, `{"scope":"fleet","step_up_grant":"`+grant+`"}`)
+			if _, ok := f.st.Session("other"); ok {
+				t.Fatal("a grant ended no session")
+			}
+			f.want(t, f.call(t, http.MethodGet, "/api/me", ""), http.StatusOK, "")
+		})
 	}
 }

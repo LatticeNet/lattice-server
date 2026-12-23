@@ -171,6 +171,7 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request, p principal
 			Scopes          []string `json:"scopes"`
 			ServerAllowlist []string `json:"server_allowlist"`
 			Password        string   `json:"password"`
+			StepUpGrant     string   `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -194,6 +195,9 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request, p principal
 		if status, err := s.validateGrantAllowlist(p, allowlist); err != nil {
 			s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "user.create", Scope: "user:admin", Decision: "deny", Reason: err.Error(), Metadata: map[string]string{"username": username}})
 			writeError(w, status, err)
+			return
+		}
+		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.create", Scope: "user:admin", Metadata: map[string]string{"username": username}}) {
 			return
 		}
 		u := model.User{
@@ -242,6 +246,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request, p prin
 		// the account it touched.
 		ServerAllowlist *[]string `json:"server_allowlist"`
 		Password        string    `json:"password"`
+		StepUpGrant     string    `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -293,6 +298,9 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request, p prin
 		writeError(w, http.StatusConflict, errors.New("refusing to remove the last administrator (*)"))
 		return
 	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.update", Scope: "user:admin", Metadata: map[string]string{"target": target.ID}}) {
+		return
+	}
 	target.Scopes = newScopes
 	target.ServerAllowlist = newAllowlist
 	if req.Password != "" {
@@ -322,7 +330,8 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, p prin
 		return
 	}
 	var req struct {
-		ID string `json:"id"`
+		ID          string `json:"id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -341,6 +350,9 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, p prin
 	if hasWildcardScope(target.Scopes) && s.store.CountWildcardAdmins(target.ID) == 0 {
 		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "user.delete", Scope: "user:admin", Decision: "deny", Reason: "would remove last admin", Metadata: map[string]string{"target": target.ID}})
 		writeError(w, http.StatusConflict, errors.New("refusing to delete the last administrator (*)"))
+		return
+	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "user.delete", Scope: "user:admin", Metadata: map[string]string{"target": target.ID}}) {
 		return
 	}
 	tokensRevoked := s.store.RevokeTokensByActor(target.ID)

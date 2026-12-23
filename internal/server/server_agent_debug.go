@@ -214,6 +214,8 @@ func (s *Server) handleNodeIPConfig(w http.ResponseWriter, r *http.Request, p pr
 		StaticIPv6 string   `json:"static_ipv6"`
 		Resolvers  []string `json:"resolvers"`
 		Script     string   `json:"script"`
+		// StepUpGrant is asked for in script mode only.
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -237,7 +239,8 @@ func (s *Server) handleNodeIPConfig(w http.ResponseWriter, r *http.Request, p pr
 		return
 	}
 	if cfg != nil && cfg.Mode == model.NodeIPModeScript {
-		if !s.requireNodeScope(w, p, "network:plan", req.NodeID) {
+		if !s.requireNodeScope(w, p, "network:plan", req.NodeID) ||
+			!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "node.ip.config", Scope: "node:admin", Metadata: nodeIPConfigAuditMetadata(cfg)}) {
 			return
 		}
 	}

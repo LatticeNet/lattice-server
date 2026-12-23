@@ -55,6 +55,9 @@ func TestTwoFactorFullLifecycle(t *testing.T) {
 	handler, _ := newTestServer(t)
 	cookies, csrf := loginSession(t, handler)
 
+	// Made first: with the authenticator on, a token needs a step-up grant.
+	pat := createPAT(t, handler, cookies, csrf, []string{"node:read"}, nil)
+
 	// --- enroll ---
 	res := doJSON(t, handler, http.MethodPost, "/api/2fa/totp/enroll", "{}", cookies, csrf)
 	if res.StatusCode != http.StatusOK {
@@ -148,7 +151,6 @@ func TestTwoFactorFullLifecycle(t *testing.T) {
 	res.Body.Close()
 
 	// --- a PAT (bearer) must not be able to manage 2FA ---
-	pat := createPAT(t, handler, cookies, csrf, []string{"node:read"}, nil)
 	res = doBearerJSON(t, handler, http.MethodPost, "/api/2fa/totp/disable", `{"code":"x"}`, pat)
 	if res.StatusCode != http.StatusForbidden {
 		t.Fatalf("bearer must be forbidden from 2FA management, got %d", res.StatusCode)

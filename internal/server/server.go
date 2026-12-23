@@ -2722,6 +2722,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, p principal) {
 		"totp_enabled":         totpEnabled,
 		"mfa_required":         mfaRequired,
 		"totp_policy_required": s.requireTOTP,
+		"order_step_up":        s.orderStepUpState(p),
 	})
 }
 
@@ -3108,7 +3109,8 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 		// AllowDuplicateName enrolls a second node under a name that is already
 		// in use. It exists so the refusal below is a speed bump for the common
 		// mistake rather than a wall, and it is recorded in the audit trail.
-		AllowDuplicateName bool `json:"allow_duplicate_name"`
+		AllowDuplicateName bool   `json:"allow_duplicate_name"`
+		StepUpGrant        string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -3177,6 +3179,9 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 			Reason:   "node id outside token server allowlist",
 		})
 		writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "node id outside token allowlist"))
+		return
+	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "node.enroll", Scope: "node:admin", NodeID: req.NodeID}) {
 		return
 	}
 	if req.Name == "" {
@@ -3587,7 +3592,8 @@ func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	var req struct {
-		NodeID string `json:"node_id"`
+		NodeID      string `json:"node_id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -3596,7 +3602,8 @@ func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, errors.New("node_id is required"))
 		return
 	}
-	if !s.requireNodeScope(w, p, "node:admin", req.NodeID) {
+	if !s.requireNodeScope(w, p, "node:admin", req.NodeID) ||
+		!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "node.token.rotate", Scope: "node:admin"}) {
 		return
 	}
 	token, err := auth.NewRandomToken(32)
@@ -3835,7 +3842,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 			// a free-text script "is" a sing-box script, so an operator declaring
 			// one is making a promise about their own intent, which is safe to
 			// honour as a restriction and worthless as a grant.
-			Capability string `json:"capability,omitempty"`
+			Capability  string `json:"capability,omitempty"`
+			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -3844,7 +3852,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusBadRequest, errors.New("targets and script are required"))
 			return
 		}
-		if !s.requireAllNodeScopes(w, p, "task:run", req.Targets) {
+		if !s.requireAllNodeScopes(w, p, "task:run", req.Targets) ||
+			!s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "task.create", Scope: "task:run"}) {
 			return
 		}
 		req.Capability = strings.TrimSpace(req.Capability)
@@ -3993,8 +4002,9 @@ func (s *Server) handleRerunTask(w http.ResponseWriter, r *http.Request, p princ
 		return
 	}
 	var req struct {
-		ID     string `json:"id"`
-		NodeID string `json:"node_id"`
+		ID          string `json:"id"`
+		NodeID      string `json:"node_id"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -4024,6 +4034,9 @@ func (s *Server) handleRerunTask(w http.ResponseWriter, r *http.Request, p princ
 		}
 		targets = []string{rerunOfNode}
 	} else if !s.requireAllNodeScopes(w, p, "task:run", targets) {
+		return
+	}
+	if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "task.rerun", Scope: "task:run", Metadata: map[string]string{"rerun_of": src.ID}}) {
 		return
 	}
 	if s.store.TaskUsesLineChainProtocol(src.ID) {
@@ -7198,7 +7211,8 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 			TTLHours        int      `json:"ttl_hours,omitempty"`
 			Scopes          []string `json:"scopes"`
 			ServerAllowlist []string `json:"server_allowlist"`
-			// StepUpGrant is required to grant secrets:reveal or mint break_glass tokens.
+			// StepUpGrant covers any token for orderStepUpTTL; granting
+			// secrets:reveal or minting break_glass needs a fresh one.
 			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
@@ -7250,6 +7264,9 @@ func (s *Server) handleTokens(w http.ResponseWriter, r *http.Request, p principa
 		}
 		if !serverAllowlistSubset(p.ServerAllowlist, req.ServerAllowlist) {
 			writeError(w, http.StatusForbidden, errors.New("cannot grant server allowlist beyond your own"))
+			return
+		}
+		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{Action: "token.create", Scope: "token:admin"}) {
 			return
 		}
 		secret, err := auth.NewRandomToken(32)
@@ -8907,7 +8924,8 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 		// changed between review and approval is rejected (TOCTOU / plan-swap
 		// defense). The client computes it over the Plan text it received from
 		// /api/network/approvals.
-		PlanSHA256 string `json:"plan_sha256,omitempty"`
+		PlanSHA256  string `json:"plan_sha256,omitempty"`
+		StepUpGrant string `json:"step_up_grant"`
 	}
 	if !decodeClientJSON(w, r, &req) {
 		return
@@ -8919,6 +8937,10 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 		return
 	}
 	if !s.requireApprovalDecisionScopes(w, p, approval) {
+		return
+	}
+	if req.QueueApply && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
+		Scope: approvalDecisionAuditScope(approval), Metadata: map[string]string{"approval_id": approval.ID}}) {
 		return
 	}
 	updated, err := s.approveApprovalCore(r.Context(), p, approval, req.QueueApply, req.PlanSHA256)

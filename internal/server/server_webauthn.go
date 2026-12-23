@@ -666,7 +666,7 @@ func (s *Server) handleWebAuthnStepUpFinish(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "security.step_up", Decision: "allow", Reason: "webauthn"})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": grant, "expires_at": expiresAt})
+	writeStepUpGrant(w, grant, expiresAt)
 }
 
 // storeWebAuthnChallenge serialises the ceremony session data and persists a

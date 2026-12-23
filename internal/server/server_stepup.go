@@ -13,13 +13,15 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/id"
 )
 
+// stepUpGrantTTL is how long a grant reveals secrets and covers destructive
+// single actions; orderStepUpTTL is how long the same grant covers orders.
 const stepUpGrantTTL = time.Minute
 
 type stepUpGrant struct {
 	ID        string
 	ActorID   string
 	SessionID string
-	ExpiresAt time.Time
+	IssuedAt  time.Time
 }
 
 func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p principal) {
@@ -51,7 +53,7 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p 
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "security.step_up", Decision: "allow", Reason: "totp"})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": grant, "expires_at": expiresAt})
+	writeStepUpGrant(w, grant, expiresAt)
 }
 
 // requireSessionCode checks a second-factor code sent from inside a session. A
@@ -149,30 +151,43 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request, p prin
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// writeStepUpGrant answers a completed step-up: the grant, until when it
+// reveals secrets, and until when it covers orders.
+func writeStepUpGrant(w http.ResponseWriter, grant string, expiresAt time.Time) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "grant": grant, "expires_at": expiresAt,
+		"order_expires_at": expiresAt.Add(orderStepUpTTL - stepUpGrantTTL),
+	})
+}
+
 func (s *Server) issueStepUpGrant(p principal) (string, time.Time, error) {
 	token, err := auth.NewRandomToken(32)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	expiresAt := s.now().UTC().Add(stepUpGrantTTL)
+	now := s.now().UTC()
 	s.stepUpMu.Lock()
 	if s.stepUpGrants == nil {
 		s.stepUpGrants = map[string]stepUpGrant{}
 	}
-	now := s.now().UTC()
-	for k, grant := range s.stepUpGrants {
-		if !grant.ExpiresAt.After(now) {
-			delete(s.stepUpGrants, k)
-		}
-	}
+	s.pruneStepUpGrantsLocked(now)
 	s.stepUpGrants[token] = stepUpGrant{
 		ID:        token,
 		ActorID:   p.ActorID,
 		SessionID: p.sessionID,
-		ExpiresAt: expiresAt,
+		IssuedAt:  now,
 	}
 	s.stepUpMu.Unlock()
-	return token, expiresAt, nil
+	return token, now.Add(stepUpGrantTTL), nil
+}
+
+// pruneStepUpGrantsLocked drops grants too old for any use.
+func (s *Server) pruneStepUpGrantsLocked(now time.Time) {
+	for k, grant := range s.stepUpGrants {
+		if now.Sub(grant.IssuedAt) >= orderStepUpTTL {
+			delete(s.stepUpGrants, k)
+		}
+	}
 }
 
 func (s *Server) requireStepUpGrant(w http.ResponseWriter, p principal, grantID, action string) bool {
@@ -192,21 +207,23 @@ func (s *Server) requireStepUpGrant(w http.ResponseWriter, p principal, grantID,
 	return true
 }
 
-// stepUpGrantHeld reports whether grantID is an unexpired step-up grant
-// issued to this principal's actor in this session. A grant is reusable until
-// it expires; it is never valid for another session or a bearer token.
+// stepUpGrantHeld reports whether grantID is a step-up grant fresh enough to
+// reveal a secret.
 func (s *Server) stepUpGrantHeld(p principal, grantID string) bool {
+	return s.stepUpGrantCovers(p, grantID, stepUpGrantTTL)
+}
+
+// stepUpGrantCovers reports whether grantID was issued to this principal's
+// actor in this session less than ttl ago. A grant is reusable until then; it
+// is never valid for another session or a bearer token.
+func (s *Server) stepUpGrantCovers(p principal, grantID string, ttl time.Duration) bool {
 	if p.viaBearer || p.ActorID == "" || p.sessionID == "" || grantID == "" {
 		return false
 	}
 	now := s.now().UTC()
 	s.stepUpMu.Lock()
 	defer s.stepUpMu.Unlock()
-	for k, grant := range s.stepUpGrants {
-		if !grant.ExpiresAt.After(now) {
-			delete(s.stepUpGrants, k)
-		}
-	}
+	s.pruneStepUpGrantsLocked(now)
 	grant, ok := s.stepUpGrants[grantID]
-	return ok && grant.ActorID == p.ActorID && grant.SessionID == p.sessionID && grant.ExpiresAt.After(now)
+	return ok && grant.ActorID == p.ActorID && grant.SessionID == p.sessionID && now.Sub(grant.IssuedAt) < ttl
 }

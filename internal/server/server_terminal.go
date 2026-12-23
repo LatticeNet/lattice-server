@@ -613,10 +613,11 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": visible})
 	case http.MethodPost:
 		var req struct {
-			NodeID string `json:"node_id"`
-			Shell  string `json:"shell,omitempty"`
-			Cols   int    `json:"cols,omitempty"`
-			Rows   int    `json:"rows,omitempty"`
+			NodeID      string `json:"node_id"`
+			Shell       string `json:"shell,omitempty"`
+			Cols        int    `json:"cols,omitempty"`
+			Rows        int    `json:"rows,omitempty"`
+			StepUpGrant string `json:"step_up_grant"`
 		}
 		if !decodeClientJSON(w, r, &req) {
 			return
@@ -631,6 +632,9 @@ func (s *Server) handleTerminalSessions(w http.ResponseWriter, r *http.Request, 
 		}
 		if _, ok := s.store.Node(req.NodeID); !ok {
 			writeError(w, http.StatusNotFound, errors.New("node not found"))
+			return
+		}
+		if !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: req.NodeID, Action: "terminal.open", Scope: "terminal:open"}) {
 			return
 		}
 		session, err := s.terminalBroker.create(req.NodeID, p.ActorID, p.TokenID, req.Shell, req.Cols, req.Rows, s.now())

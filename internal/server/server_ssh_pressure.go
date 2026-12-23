@@ -167,7 +167,7 @@ func (s *Server) handleSSHPressure(nodeID string, payload *sshPressurePayload) {
 		metadata["top_source"] = payload.TopSources[0].Address
 		metadata["top_source_failures"] = fmt.Sprintf("%d", payload.TopSources[0].Failures)
 	}
-	s.recordAudit(model.AuditEvent{
+	s.recordNodeReport(model.AuditEvent{
 		ID: id.New("audit"), NodeID: nodeID, Action: EventSSHPressureWindow,
 		Decision: "observe", Metadata: metadata,
 	})
@@ -176,7 +176,7 @@ func (s *Server) handleSSHPressure(nodeID string, payload *sshPressurePayload) {
 	// deciding whether a host was taken over needs the address and the account,
 	// and a window summary carrying five of them buries all five.
 	for _, suspect := range payload.SuspectSuccess {
-		s.recordAudit(model.AuditEvent{
+		s.recordNodeReport(model.AuditEvent{
 			ID: id.New("audit"), NodeID: nodeID, Action: EventSSHCompromiseSuspected,
 			Decision: "observe",
 			Metadata: map[string]string{

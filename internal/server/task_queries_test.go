@@ -339,9 +339,14 @@ func TestTaskListShapeUnchanged(t *testing.T) {
 	if len(bare) != 17 {
 		t.Fatalf("bare list = %d rows, want 17", len(bare))
 	}
-	// Counting skips the script digest; every row a list returns carries it.
+	// Counting skips the script digest; a row a list returns carries it unless
+	// the script belongs to another surface, as that of ap-1's plugin does.
 	for _, v := range append(bare, admin.tasks(t, "status=failed").Tasks...) {
-		if v.ScriptSHA256 != scriptSHA256("echo "+v.ID) {
+		want := scriptSHA256("echo " + v.ID)
+		if v.ID == "t-finished" {
+			want = ""
+		}
+		if v.ScriptSHA256 != want {
 			t.Fatalf("row %s script_sha256 = %q", v.ID, v.ScriptSHA256)
 		}
 	}

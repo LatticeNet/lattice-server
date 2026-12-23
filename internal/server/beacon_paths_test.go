@@ -170,7 +170,7 @@ func TestBeaconPortLintAndAddresses(t *testing.T) {
 	}{
 		{"a sing-box inbound's port", model.BeaconPlanRequest{Port: 1443}, http.StatusOK, ""},
 		{"port 443 is the vless inbound", model.BeaconPlanRequest{Port: 443}, http.StatusBadRequest, "port must be 1024"},
-		{"the WireGuard port", model.BeaconPlanRequest{Port: 51820}, http.StatusConflict, model.BeaconLintPortWireGuard},
+		{"the WireGuard port", model.BeaconPlanRequest{Port: 51820}, http.StatusConflict, beaconLintPortTaken},
 		{"a bind inside WireGuard", model.BeaconPlanRequest{Bind: "10.66.0.30"}, http.StatusConflict, model.BeaconLintBindWireGuard},
 		{"the wildcard bind", model.BeaconPlanRequest{Bind: "0.0.0.0"}, http.StatusBadRequest, "refused"},
 		{"a loopback bind", model.BeaconPlanRequest{Bind: "127.0.0.1"}, http.StatusBadRequest, "refused"},
@@ -194,7 +194,7 @@ func TestBeaconPortLintAndAddresses(t *testing.T) {
 	inv.Nodes = append(inv.Nodes, model.SingBoxNode{Name: "hy2", Protocol: "hysteria2", Port: "45123", ListenHost: "::"})
 	srv.singboxInv["node-t"] = inv
 	srv.singboxInvMu.Unlock()
-	if code, _, raw := planBeacon(t, handler, model.BeaconPlanRequest{NodeID: "node-t", Action: model.BeaconActionEnable, Port: 45123}); code != http.StatusConflict || !strings.Contains(raw, model.BeaconLintPortSingBox) {
+	if code, _, raw := planBeacon(t, handler, model.BeaconPlanRequest{NodeID: "node-t", Action: model.BeaconActionEnable, Port: 45123}); code != http.StatusConflict || !strings.Contains(raw, beaconLintPortTaken) {
 		t.Fatalf("a sing-box port: %d %s", code, raw)
 	}
 	// An endpoint on someone else's address is refused: sources are never

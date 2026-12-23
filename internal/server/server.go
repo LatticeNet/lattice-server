@@ -1870,8 +1870,8 @@ func staticCacheControl(name string) string {
 	}
 }
 
-// withAgentLimit applies per-source rate limiting to the unauthenticated-facing
-// agent endpoints so a flood cannot exhaust CPU on token verification.
+// withAgentLimit limits the agent endpoints per source address, so a flood
+// cannot exhaust CPU on token verification, and per node token.
 func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -1879,7 +1879,7 @@ func (s *Server) withAgentLimit(next http.HandlerFunc) http.HandlerFunc {
 		defer func() {
 			telemetry.ObserveAgentRequest(r.URL.Path, lw.status, time.Since(start))
 		}()
-		if !s.agentLimiter.Allow(s.clientIP(r)) {
+		if !s.allowAgentRequest(r) {
 			writeError(lw, http.StatusTooManyRequests, errors.New("rate limited"))
 			return
 		}
@@ -4372,7 +4372,7 @@ type taskTargetView struct {
 // existed.
 func (s *Server) toTaskView(t model.Task) taskView {
 	view := s.taskStateView(t)
-	view.ScriptSHA256 = scriptSHA256(t.Script)
+	view.ScriptSHA256 = s.shownScriptSHA256(t)
 	return view
 }
 
@@ -4452,6 +4452,15 @@ func (s *Server) taskProgressIfLeased(t model.Task, status string) (store.TaskPr
 		return store.TaskProgress{}, false
 	}
 	return s.store.TaskProgress(t.ID, s.now())
+}
+
+// shownScriptSHA256 is the digest a task view carries. It is empty for a script
+// with a credential in it, which only the reveal endpoint answers for.
+func (s *Server) shownScriptSHA256(t model.Task) string {
+	if len(s.taskScriptOwners(t)) > 0 {
+		return ""
+	}
+	return scriptSHA256(t.Script)
 }
 
 func scriptSHA256(script string) string {
@@ -9486,6 +9495,7 @@ func (s *Server) handleAgentHello(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	req.Version = clampPrintable(req.Version, maxAgentVersion)
 	oldV4, oldV6 := n.PublicIP, n.PublicIPv6
 	n, err := s.takeAgentLevel(n, &req)
 	if err != nil {
@@ -9588,6 +9598,7 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	req.Version = clampPrintable(req.Version, maxAgentVersion)
 	current, err := s.takeAgentLevel(old, &req.agentAuthRequest)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -10488,6 +10499,10 @@ func (s *Server) recordRequestAudit(r *http.Request, ev model.AuditEvent) {
 	}
 	if _, ok := ev.Metadata["source_ip"]; !ok && !s.withholdsSource(r, ev.NodeID) {
 		ev.Metadata["source_ip"] = s.clientIP(r)
+	}
+	if isNodeReport(r, ev) {
+		s.recordNodeReport(ev)
+		return
 	}
 	s.recordAudit(ev)
 }

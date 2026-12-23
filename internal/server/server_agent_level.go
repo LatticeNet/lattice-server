@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -186,4 +187,22 @@ func (s *Server) withheldIncidentClosing(inc store.Incident, n model.Node) (inci
 		detail: fmt.Sprintf("%s withheld %s by its own setting, so this is closed without a recovery.", nodeLabel(n), item),
 		line:   inc.Subject + ": no longer reported",
 	}, true
+}
+
+// maxAgentVersion is how much of a reported agent version is kept.
+const maxAgentVersion = 64
+
+// allowAgentRequest takes one request from the budget of the source address and
+// one from that of the node token. The token stands for the node whatever
+// address it calls from, and nobody without it can use up the node's budget.
+func (s *Server) allowAgentRequest(r *http.Request) bool {
+	if !s.agentLimiter.Allow(s.clientIP(r)) {
+		return false
+	}
+	token := bearerToken(r)
+	if token == "" {
+		return true
+	}
+	sum := sha256.Sum256([]byte(token))
+	return s.agentLimiter.Allow("token:" + string(sum[:]))
 }

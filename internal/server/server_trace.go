@@ -1208,7 +1208,7 @@ func (s *Server) noteTraceCoreGeneration(nodeID string, batch model.TraceBatch) 
 		// First sighting is not a restart, it is the agent introducing itself.
 		return
 	}
-	s.recordAudit(model.AuditEvent{
+	s.recordNodeReport(model.AuditEvent{
 		ID:     id.New("audit"),
 		NodeID: nodeID,
 		Action: "trace.core.restart",

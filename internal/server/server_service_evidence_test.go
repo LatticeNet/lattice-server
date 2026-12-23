@@ -54,63 +54,20 @@ func (f *attentionFixture) adopt(service string) model.WorkloadUnit {
 	return out
 }
 
-// oldRecords stores records as the previous server left them: they are there
-// when this one starts for the first time.
-func (f *attentionFixture) oldRecords(records ...model.WorkloadUnit) {
-	f.t.Helper()
-	for _, w := range records {
-		if _, err := f.store.UpsertWorkloadUnit(w); err != nil {
-			f.t.Fatal(err)
-		}
-		time.Sleep(time.Millisecond) // the store stamps the creation, and the older record wins
-	}
-	if err := f.store.UpdateServiceLedger(func(l *store.ServiceLedger) error { *l = store.ServiceLedger{}; return nil }); err != nil {
-		f.t.Fatal(err)
-	}
-	f.restart()
-}
-
 func TestTheAdoptEndpointNeverSigns(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
-	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}))
-	f.units("node-a", listening("web.service", "tcp/127.0.0.1:80"), listening("api.service", "tcp/127.0.0.1:81"))
-	f.containers("node-a")
-	f.minutes(3)
-	if d, _ := f.declared("node-a/systemd/web.service"); d.SignedBy != services.MigratedBy {
-		t.Fatalf("the old record did not migrate: %+v", d)
-	}
-	f.call(http.MethodPost, "/api/services/undeclare", map[string]string{"id": "service:node-a/systemd/web.service"}, nil)
-	f.units("node-a", listening("web.service", "tcp/*:4444"), listening("api.service", "tcp/127.0.0.1:81"))
+	f.units("node-a", listening("api.service", "tcp/127.0.0.1:81"))
 	f.minutes(2)
-	if got := f.adopt("web.service"); got.ID != "wl_web" {
-		t.Errorf("adopting it again made another record: %+v", got)
-	}
-	f.minutes(4)
-	if d, ok := f.declared("node-a/systemd/web.service"); ok {
-		t.Errorf("a retry signed what nobody looked at: %+v", d)
-	}
-
-	// A record made now is kept and named, and a person signs the service.
 	adopted := f.adopt("api.service")
+	if again := f.adopt("api.service"); again.ID != adopted.ID {
+		t.Errorf("a retry made another record: %+v", again)
+	}
 	f.minutes(4)
 	if d, ok := f.declared("node-a/systemd/api.service"); ok {
 		t.Fatalf("adopting signed: %+v", d)
 	}
-	if p := f.ledger("").Pending; len(p) != 1 || p[0].WorkloadID != adopted.ID || p[0].Reason != "needs_signature" {
+	if p := f.ledger("").Pending; len(p) != 1 || p[0].RecordID != adopted.ID || p[0].Reason != services.PendingSignature {
 		t.Errorf("pending = %+v", p)
-	}
-	f.sign("node-a/systemd/api.service")
-	if s := f.wire("node-a/systemd/api.service"); s["workload_id"] != adopted.ID || len(f.ledger("").Pending) != 0 {
-		t.Errorf("signed: %v, pending %+v", s["workload_id"], f.ledger("").Pending)
-	}
-	// Nor does a record that somebody edits after the migration.
-	record := workloadRecord("wl_other", "Other", "node-a", "web.service", time.Time{})
-	if _, err := f.store.UpsertWorkloadUnit(record); err != nil {
-		t.Fatal(err)
-	}
-	f.minutes(4)
-	if d, ok := f.declared("node-a/systemd/web.service"); ok {
-		t.Errorf("an edited record signed: %+v", d)
 	}
 }
 
@@ -129,7 +86,7 @@ func TestSigningReplacesOnlyWhatWasSeen(t *testing.T) {
 	f.sent("switched off", f.minutes(2), "ledger.drift: ftp.service on name-node-a differs from its declaration")
 	s := f.wire("node-a/systemd/ftp.service")
 	want := map[string]any{"supervisor": "systemd", "origin": "local", "enabled": "disabled", "exe": "worker", "listen": []any{"tcp/*:21"},
-		"carried_over": []any{"exe", "listen"}, "replaces": map[string]any{"state": "declared", "version": 1.0}}
+		"carried_over": []any{"exe", "listen"}, "replaces": map[string]any{"state": "declared", "version": 1.0, "revision": 1.0}}
 	if !reflect.DeepEqual(s["proposed"], want) {
 		t.Errorf("proposed = %v, want %v", s["proposed"], want)
 	}
@@ -244,23 +201,6 @@ func TestAReportIsNewByItsCaptureTime(t *testing.T) {
 	send("two after it", f.clock.now().Add(time.Minute), intruder, "exposure.unexpected: 0/nc on name-node-a listens on an undeclared port")
 }
 
-func TestTheMigrationNeedsTwoCaptures(t *testing.T) {
-	f := newAttentionFixture(t, "node-a")
-	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}))
-	f.containers("node-a")
-	b := f.batch("node-a", "units", listening("web.service", "tcp/*:80"))
-	b.Hash, b.ObservedAt = "h", f.clock.now()
-	for range 4 {
-		f.clock.advance(time.Minute)
-		f.reportAll()
-		f.deliver(b)
-		f.sweep()
-	}
-	if d, ok := f.declared("node-a/systemd/web.service"); ok {
-		t.Fatalf("one capture delivered four times was signed: %+v", d)
-	}
-}
-
 func TestACutListProvesNothingAboutWhatIsOnIt(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	web, changed := listening("web.service", "tcp/*:80"), listening("web.service", "tcp/*:80", "tcp/*:81")
@@ -319,71 +259,6 @@ func TestARetiredServiceIsJudgedByWholeEvidence(t *testing.T) {
 	f.sent("whole", f.minutes(4), "ledger.drift: web.service on name-node-a runs although it is retired")
 }
 
-func TestOnlyAdoptedRecordsMigrate(t *testing.T) {
-	f := newAttentionFixture(t, "node-a")
-	planned := workloadRecord("wl_plan", "Planned", "node-a", "web.service", time.Time{})
-	planned.Origin = model.WorkloadOriginDeclared
-	f.oldRecords(planned, workloadRecord("wl_api", "API", "node-a", "api.service", time.Time{}))
-	f.units("node-a", running("web.service"), running("api.service"))
-	f.containers("node-a")
-	f.minutes(4)
-	if _, ok := f.declared("node-a/systemd/web.service"); ok {
-		t.Error("a record that nobody adopted was signed")
-	}
-	if _, ok := f.declared("node-a/systemd/api.service"); !ok {
-		t.Error("the adopted record was not")
-	}
-	if p := f.ledger("").Pending; len(p) != 0 {
-		t.Errorf("pending = %+v", p)
-	}
-}
-
-func TestAStoppedServiceDoesNotMigrate(t *testing.T) {
-	f := newAttentionFixture(t, "node-a")
-	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}))
-	f.units("node-a", with(listening("web.service"), `{"active":"inactive","sub":"dead"}`))
-	f.containers("node-a")
-	f.minutes(4)
-	if d, ok := f.declared("node-a/systemd/web.service"); ok {
-		t.Fatalf("signed without its ports: %+v", d)
-	}
-	if p := f.ledger("").Pending; len(p) != 1 || p[0].Reason != "not_running" {
-		t.Errorf("pending = %+v", p)
-	}
-	f.units("node-a", listening("web.service", "tcp/127.0.0.1:80"))
-	f.sent("it starts", f.minutes(5))
-	f.balance("it starts", "node-a/systemd/web.service", services.BalanceOK)
-}
-
-func TestARecordDoesNotSignForTheNextMachine(t *testing.T) {
-	f := newAttentionFixture(t, "node-a")
-	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}), workloadRecord("wl_api", "API", "node-a", "api.service", time.Time{}))
-	f.units("node-a", listening("web.service", "tcp/127.0.0.1:80"))
-	f.containers("node-a")
-	f.minutes(3)
-	if _, ok := f.declared("node-a/systemd/web.service"); !ok {
-		t.Fatal("the record did not migrate")
-	}
-	if _, _, err := f.store.DeleteNode("node-a"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.graph.DeleteNodeCascade(t.Context(), "node-a"); err != nil {
-		t.Fatal(err)
-	}
-	f.cookies, f.csrf = loginSession(t, f.handler)
-	f.tokens["node-a"] = enrollNamedNodeToken(t, f.handler, f.cookies, f.csrf, "node-a", "name-node-a")
-	f.units("node-a", listening("web.service", "tcp/*:4444"), listening("api.service", "tcp/*:4445"))
-	f.minutes(5)
-	if l := f.store.ServiceLedger(); len(l.Declarations) != 0 {
-		t.Fatalf("old records signed for a new machine: %+v", l.Declarations)
-	}
-	f.restart()
-	f.minutes(4)
-	if l := f.store.ServiceLedger(); len(l.Declarations) != 0 {
-		t.Fatalf("after a restart: %+v", l.Declarations)
-	}
-}
-
 func TestAnOldBaselineOfferDoesNotUndoARetirement(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("web.service"), running("api.service"))
@@ -412,6 +287,57 @@ func TestAnOldBaselineOfferDoesNotUndoARetirement(t *testing.T) {
 	f.retire("node-a/systemd/web.service", "moved for good")
 	if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": "service:node-a/systemd/web.service", "observed_hash": hash}}}, nil); status != http.StatusConflict {
 		t.Errorf("declaring over a retirement nobody was shown = %d", status)
+	}
+}
+
+// A declaration that is removed and signed again starts at version 1 again. What
+// was offered before is refused all the same.
+func TestAnOfferIsForOneStateOfTheLedgerOnly(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	const id = "service:node-a/systemd/web.service"
+	f.units("node-a", running("web.service"), running("api.service"))
+	f.containers("node-a")
+	f.minutes(2)
+	offer := func() (baseline, row string) {
+		return f.ledger("").Baselines[0].Hash, f.row("node-a/systemd/web.service").ObservedHash
+	}
+	refused := func(when, baseline, row string) {
+		t.Helper()
+		before := string(mustJSON(t, f.store.ServiceLedger()))
+		if status := f.call(http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a", "hash": baseline}, nil); status != http.StatusConflict {
+			t.Errorf("%s: the old baseline offer = %d", when, status)
+		}
+		if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": id, "observed_hash": row}}}, nil); status != http.StatusConflict {
+			t.Errorf("%s: the old hash = %d", when, status)
+		}
+		if after := string(mustJSON(t, f.store.ServiceLedger())); after != before {
+			t.Fatalf("%s: the ledger changed to %s", when, after)
+		}
+	}
+	undeclare := func() {
+		t.Helper()
+		if status := f.call(http.MethodPost, "/api/services/undeclare", map[string]string{"id": id}, nil); status != http.StatusOK {
+			t.Fatalf("undeclare = %d", status)
+		}
+	}
+
+	neverSigned, neverSignedRow := offer()
+	f.sign("node-a/systemd/web.service")
+	undeclare()
+	refused("undeclared", neverSigned, neverSignedRow)
+	if got := dig(f.wire("node-a/systemd/web.service"), "proposed", "replaces"); !reflect.DeepEqual(got, map[string]any{"state": "undeclared", "revision": 2.0}) {
+		t.Errorf("replaces = %v", got)
+	}
+
+	f.sign("node-a/systemd/web.service")
+	f.retire("node-a/systemd/web.service", "moved away")
+	shown, shownRow := offer()
+	undeclare()
+	f.sign("node-a/systemd/web.service")
+	f.retire("node-a/systemd/web.service", "another reason")
+	refused("retired twice", shown, shownRow)
+	if d, _ := f.declared("node-a/systemd/web.service"); d.State != store.ServiceRetired || d.Note != "another reason" || d.Version != 2 {
+		t.Errorf("declaration = %+v", d)
 	}
 }
 
@@ -495,6 +421,7 @@ func TestAChangeWithoutASyncedDirectoryIsAnsweredAsStored(t *testing.T) {
 	if status := post("/api/services/undeclare", map[string]string{"id": id}); status != http.StatusOK {
 		t.Errorf("undeclare = %d", status)
 	}
+	decodeOK(t, doJSON(t, f.handler, http.MethodGet, "/api/services", "", cookies, csrf), "services", &report)
 	if status := post("/api/services/baseline", map[string]string{"node_id": "node-a", "hash": report.Baselines[0].Hash}); status != http.StatusOK {
 		t.Errorf("baseline = %d", status)
 	}

@@ -16,14 +16,20 @@ type Proposal struct {
 	// CarriedOver names the fields that could not be seen, because the service does
 	// not run, and keep the value that was signed before.
 	CarriedOver []string `json:"carried_over,omitempty"`
-	// Replaces is the declaration that is there now.
+	// Replaces is the declaration that is there now, or the removal of the last
+	// one.
 	Replaces *Replaced `json:"replaces,omitempty"`
 }
 
-// Replaced names one version of a declaration.
+// StateUndeclared is Replaced.State of a declaration that was removed.
+const StateUndeclared = "undeclared"
+
+// Replaced names one state of the ledger about a service. Its Revision never
+// comes back, also not when the service is undeclared and signed again.
 type Replaced struct {
-	State   string `json:"state"`
-	Version int64  `json:"version"`
+	State    string `json:"state"`
+	Version  int64  `json:"version,omitempty"`
+	Revision int64  `json:"revision"`
 }
 
 func (p Proposal) hash() string { return hashOf(p) }
@@ -54,9 +60,12 @@ func (s *Service) propose(ledger store.ServiceLedger) Proposal {
 	}}
 	prior, ok := ledger.Declarations[LedgerKey(s.ID)]
 	if !ok {
+		if revision := ledger.Undeclared[LedgerKey(s.ID)]; revision != 0 {
+			p.Replaces = &Replaced{State: StateUndeclared, Revision: revision}
+		}
 		return p
 	}
-	p.Replaces = &Replaced{State: prior.State, Version: prior.Version}
+	p.Replaces = &Replaced{State: prior.State, Version: prior.Version, Revision: prior.Revision}
 	if p.Exe == "" && prior.Snapshot.Exe != "" {
 		p.Exe, p.CarriedOver = prior.Snapshot.Exe, append(p.CarriedOver, FieldExe)
 	}

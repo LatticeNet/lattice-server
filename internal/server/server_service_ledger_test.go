@@ -14,6 +14,7 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
+	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 // call sends an operator's request with a session that has not expired.
@@ -547,72 +548,86 @@ func workloadRecord(id, name, node, service string, at time.Time) model.Workload
 		Placement: model.PlacementSpec{Mode: model.PlacementPinned, NodeID: node}, CreatedAt: at, Enabled: true}
 }
 
-func TestMigrationOfOldRecords(t *testing.T) {
+// An old adopted record is listed until an operator decides about its service.
+// Nothing is ever signed from it.
+func TestAnOldRecordIsListedAndNeverSigned(t *testing.T) {
 	f := newAttentionFixture(t, "node-a", "node-b")
-	f.oldRecords(
+	for _, w := range []model.WorkloadUnit{
 		workloadRecord("wl_web", "Shop front", "node-a", "web", time.Time{}),
 		workloadRecord("wl_again", "The same", "node-a", "web.service", time.Time{}),
+		workloadRecord("wl_api", "API", "node-a", "api.service", time.Time{}),
+		workloadRecord("wl_off", "Off", "node-a", "off.service", time.Time{}),
 		workloadRecord("wl_absent", "Gone", "node-a", "absent.service", time.Time{}),
 		workloadRecord("wl_silent", "Silent", "node-b", "api.service", time.Time{}),
 		workloadRecord("wl_nowhere", "Nowhere", "node-x", "api.service", time.Time{}),
-	)
+	} {
+		if _, err := f.store.UpsertWorkloadUnit(w); err != nil {
+			t.Fatal(err)
+		}
+	}
 	records := f.store.WorkloadUnits()
 	pending := func(when string, want map[string]string) {
 		t.Helper()
 		got := map[string]string{}
 		for _, p := range f.ledger("").Pending {
-			got[p.WorkloadID] = p.Reason
+			got[p.RecordID] = strings.TrimSpace(p.Reason + " " + strings.TrimPrefix(p.ServiceID, "service:"))
+			if p.NodeID == "" || p.Name == "" {
+				t.Errorf("%s: %+v", when, p)
+			}
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: pending = %v, want %v", when, got, want)
 		}
 	}
-	f.sent("before any report", f.minutes(2))
-	pending("before any report", map[string]string{"wl_web": "no_current_evidence", "wl_again": "no_current_evidence", "wl_absent": "no_current_evidence",
-		"wl_silent": "no_current_evidence", "wl_nowhere": "node_missing"})
+	want := map[string]string{"wl_web": "no_match", "wl_again": "no_match", "wl_api": "no_match", "wl_off": "no_match", "wl_absent": "no_match", "wl_silent": "no_match", "wl_nowhere": "no_match"}
+	pending("before any report", want)
 
+	off := with(running("off.service"), `{"active":"inactive","sub":"dead"}`)
+	f.units("node-a", listening("web.service", "tcp/127.0.0.1:7001"), listening("api.service", "tcp/127.0.0.1:7002"), off)
 	f.containers("node-a")
-	// The first report falls into a restart, and its snapshot would be wrong.
-	f.units("node-a", with(listening("web.service"), `{"active":"inactive","sub":"dead"}`), running("other.service"))
-	f.minutes(3)
+	f.sent("many reports", f.minutes(6))
+	want["wl_web"], want["wl_again"] = "needs_signature node-a/systemd/web.service", "needs_signature node-a/systemd/web.service"
+	want["wl_api"], want["wl_off"] = "needs_signature node-a/systemd/api.service", "not_running node-a/systemd/off.service"
+	pending("reported", want)
 	if n := len(f.store.ServiceLedger().Declarations); n != 0 {
-		t.Fatalf("%d declarations of a service that does not run", n)
-	}
-	f.units("node-a", listening("web.service", "tcp/127.0.0.1:7001"), running("other.service"))
-	f.minute()
-	pending("one report like this", map[string]string{"wl_web": "waits_for_second_report", "wl_again": "declared_by_another_record", "wl_absent": "no_match",
-		"wl_silent": "no_current_evidence", "wl_nowhere": "node_missing"})
-	f.sent("the migration sends nothing", f.minutes(5))
-	want := map[string]string{"wl_again": "declared_by_another_record", "wl_absent": "no_match", "wl_silent": "no_current_evidence", "wl_nowhere": "node_missing"}
-	pending("migrated", want)
-	s := f.row("node-a/systemd/web.service")
-	if s.Balance != services.BalanceOK || s.WorkloadID != "wl_web" || s.Declaration.Name != "Shop front" || s.Declaration.SignedBy != services.MigratedBy {
-		t.Fatalf("row = %+v %+v", s, s.Declaration)
+		t.Fatalf("%d declarations that nobody signed", n)
 	}
 
-	ledger := f.store.ServiceLedger()
-	f.restart()
-	f.sent("again after a restart", f.minutes(5))
-	if got := f.store.ServiceLedger(); string(mustJSON(t, got)) != string(mustJSON(t, ledger)) {
-		t.Fatalf("running it twice changed the ledger: %+v", got)
-	}
-	if got := f.store.WorkloadUnits(); !reflect.DeepEqual(got, records) {
-		t.Fatalf("the old records changed: %+v", got)
+	f.sign("node-a/systemd/web.service", "node-a/systemd/api.service")
+	delete(want, "wl_web")
+	delete(want, "wl_again")
+	delete(want, "wl_api")
+	pending("signed", want)
+	if s := f.row("node-a/systemd/web.service"); s.WorkloadID != "wl_web" {
+		t.Errorf("the row names record %q", s.WorkloadID)
 	}
 	f.call(http.MethodPost, "/api/services/undeclare", map[string]string{"id": "service:node-a/systemd/web.service"}, nil)
+	f.retire("node-a/systemd/api.service", "replaced")
+	f.units("node-a", listening("web.service", "tcp/*:4444"), listening("api.service", "tcp/127.0.0.1:7002"), off)
 	f.minutes(4)
+	f.restart()
+	f.minutes(3)
+	pending("undeclared, retired, changed and restarted", want)
 	f.balance("undeclared stays undeclared", "node-a/systemd/web.service", services.BalanceUndeclared)
 
-	f.units("node-b", listening("api.service", "tcp/127.0.0.1:1"))
-	f.containers("node-b")
-	f.minutes(3)
-	delete(want, "wl_silent")
-	pending("the silent node came back", want)
+	// One that is adopted for a service that is signed already waits for nobody,
+	// also after that service is undeclared.
+	f.sign("node-a/systemd/off.service")
+	delete(want, "wl_off")
+	if _, err := f.store.UpsertWorkloadUnit(workloadRecord("wl_late", "Late", "node-a", "off.service", time.Time{})); err != nil {
+		t.Fatal(err)
+	}
+	pending("of a signed service", want)
+	f.call(http.MethodPost, "/api/services/undeclare", map[string]string{"id": "service:node-a/systemd/off.service"}, nil)
+	pending("and undeclared", want)
+	if got := f.store.WorkloadUnits(); len(got) != len(records)+1 {
+		t.Fatalf("%d records", len(got))
+	}
 }
 
-// The server before this one drops the ledger and keeps the records, also those
-// that it makes itself.
-func TestTheLedgerAfterThePreviousServerRan(t *testing.T) {
+// An older server that knows nothing of the ledger drops it. Nothing is signed in
+// its place, and what was told about it ends.
+func TestTheLedgerAfterAnOldServerRan(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", listening("web.service", "tcp/*:80"), listening("api.service", "tcp/*:81"))
 	f.containers("node-a")
@@ -622,14 +637,13 @@ func TestTheLedgerAfterThePreviousServerRan(t *testing.T) {
 	f.units("node-a", listening("web.service", "tcp/*:80"), listening("api.service", "tcp/*:82"), looseProcess("nc", "tcp/*:4444"))
 	f.sent("open", f.minutes(2), "exposure.unexpected: 2 services listen on an undeclared port")
 
-	f.oldRecords()
-	f.sent("handed back", f.minutes(5), "exposure.closed: 2 services with an undeclared port retired")
-	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceOK || s.Declaration.SignedBy != services.MigratedBy {
-		t.Fatalf("the adopted service: %+v", s)
+	if err := f.store.UpdateServiceLedger(func(l *store.ServiceLedger) error { *l = store.ServiceLedger{}; return nil }); err != nil {
+		t.Fatal(err)
 	}
-	f.balance("signed without a record", "node-a/systemd/api.service", services.BalanceUndeclared)
-	if b := f.ledger("").Baselines[0]; b.SignedAt != nil || b.Hash == "" {
-		t.Fatalf("baseline = %+v", b)
+	f.restart()
+	f.sent("handed back", f.minutes(5), "exposure.closed: 2 services with an undeclared port retired")
+	if r := f.ledger(""); r.Totals.Declared != 0 || len(r.Pending) != 1 || r.Pending[0].Reason != services.PendingSignature {
+		t.Fatalf("totals = %+v, pending = %+v", r.Totals, r.Pending)
 	}
 }
 
@@ -826,13 +840,15 @@ func TestDeclarationsFollowARekeyedNode(t *testing.T) {
 // Everything the console shows comes back from the state and the next reports.
 func TestARebuiltGraphGivesTheSameAnswers(t *testing.T) {
 	f := newAttentionFixture(t, "node-a", "node-b")
-	f.oldRecords(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{}))
+	if _, err := f.store.UpsertWorkloadUnit(workloadRecord("wl_web", "Front", "node-a", "web.service", time.Time{})); err != nil {
+		t.Fatal(err)
+	}
 	f.units("node-a", listening("web.service", "tcp/*:80"), running("api.service"), running("off.service"))
 	f.containers("node-a", composeService("shop", "web", "example/web:1", "active", "running"))
 	f.units("node-b", running("web.service"))
 	f.containers("node-b")
 	f.minutes(3)
-	f.sign("node-a/systemd/api.service", "node-a/systemd/off.service", "node-b/systemd/web.service")
+	f.sign("node-a/systemd/web.service", "node-a/systemd/api.service", "node-a/systemd/off.service", "node-b/systemd/web.service")
 	f.units("node-a", listening("web.service", "tcp/*:81"), running("off.service"))
 	f.retire("node-a/systemd/off.service", "")
 	f.minutes(2)

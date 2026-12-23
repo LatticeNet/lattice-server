@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	sdkid "github.com/LatticeNet/lattice-sdk/id"
@@ -382,7 +381,7 @@ func (s *Server) handleServiceRetire(w http.ResponseWriter, r *http.Request, p p
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	d, err := services.Retire(s.serviceHost(), s.serviceSigner(p), req.ID, req.Note)
+	d, err := services.Retire(r.Context(), s.serviceHost(), s.serviceSigner(p), req.ID, req.Note)
 	if err != nil {
 		writeLedgerError(w, err)
 		return
@@ -406,7 +405,7 @@ func (s *Server) handleServiceUndeclare(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return
 	}
-	if err := services.Undeclare(s.serviceHost(), req.ID); err != nil {
+	if err := services.Undeclare(r.Context(), s.serviceHost(), req.ID); err != nil {
 		writeLedgerError(w, err)
 		return
 	}
@@ -483,22 +482,4 @@ func (s *Server) handleServiceBaseline(w http.ResponseWriter, r *http.Request, p
 	audited("service.baseline.sign", map[string]string{"hash": offer.Hash, "services": strconv.Itoa(len(offer.Services)), "signed": strconv.Itoa(len(signed))})
 	writeJSON(w, http.StatusOK, map[string]any{"node_id": nodeID, "hash": offer.Hash, "signed_by": signer.Name, "signed_at": signer.Now,
 		"services": len(offer.Services), "signed": len(signed)})
-}
-
-// migrateWorkloads stores the declarations that old records have become.
-func (s *Server) migrateWorkloads(ready []services.Migrated, now time.Time) {
-	if len(ready) == 0 {
-		return
-	}
-	var signed []store.ServiceDeclaration
-	err := s.serviceHost().UpdateServiceLedger(func(l *store.ServiceLedger) error {
-		signed = services.Migrate(l, ready, services.MigratedBy, now.UTC())
-		return nil
-	})
-	if err != nil {
-		s.logger.Printf("services: migrate %d workload(s): %v", len(ready), err)
-		return
-	}
-	s.logger.Printf("services: %d workload(s) became %d declaration(s)", len(ready), len(signed))
-	s.auditSigned(principal{Principal: rbac.Principal{ActorID: services.MigratedBy}}, signed, services.MigratedBy)
 }

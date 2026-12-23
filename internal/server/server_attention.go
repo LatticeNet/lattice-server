@@ -85,9 +85,7 @@ func (s *Server) evaluateAttention(now time.Time) {
 		Controls: s.attentionControls(nodes, now),
 		Active:   s.store.ActiveIncidents(),
 		Ledger:   ledger, Networks: s.meshAddresses(nodes, ledger),
-		Records: s.store.WorkloadUnits(), ResolveNodeID: s.store.ResolveNodeID,
 	})
-	s.migrateWorkloads(out.Migrated, now)
 	for _, e := range out.Endings {
 		msg := incidentMessage{title: e.Title, detail: e.Detail, line: e.Line}
 		switch {

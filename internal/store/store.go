@@ -534,7 +534,6 @@ func openWithCipher(path string, cph secret.Cipher, syncParentDir func(string) e
 		cipher:             cph,
 		syncParentDir:      syncParentDir,
 	}
-	s.beginServiceLedger()
 	if path == "" {
 		// No file, no WAL, nothing to verify. Recording that explicitly keeps
 		// "there is nothing to check" distinct from "the check never ran".
@@ -616,7 +615,7 @@ func openWithCipher(path string, cph secret.Cipher, syncParentDir func(string) e
 			s.loadedLastSeen[nodeID] = n.LastSeen
 		}
 	}
-	s.beginServiceLedger()
+	s.settleServiceLedger()
 	s.confirmParentDirDurability()
 	return s, nil
 }

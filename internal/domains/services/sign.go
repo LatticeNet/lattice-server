@@ -136,6 +136,7 @@ func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, na
 				continue
 			}
 			res.Declaration = by.view(sign(l, s, proposal.ServiceSnapshot, name, note, by.Name, by.Now))
+			r.decide(l, LedgerKey(s.ID))
 			res.Status, signed = http.StatusOK, true
 		}
 		if !signed {
@@ -171,8 +172,7 @@ func sign(l *store.ServiceLedger, s *Service, snapshot store.ServiceSnapshot, na
 	if d.Name == "" {
 		d.Name = s.LocalName
 	}
-	l.Declarations[key] = d
-	return d
+	return l.Put(d)
 }
 
 // ErrNotDeclared answers a change of a declaration that does not exist.
@@ -180,28 +180,42 @@ var ErrNotDeclared = errors.New("the service is not declared")
 
 // Retire says that a declared service should be gone. It needs no evidence, for
 // the service may be gone already.
-func Retire(host SignHost, by Signer, id, note string) (*Declaration, error) {
+func Retire(ctx context.Context, host SignHost, by Signer, id, note string) (*Declaration, error) {
+	r, err := readNodeOf(ctx, host, id)
+	if err != nil {
+		return nil, err
+	}
 	var out *Declaration
-	err := host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
+	err = host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
 		d, ok := l.Declarations[LedgerKey(id)]
 		if !ok {
 			return ErrNotDeclared
 		}
 		d.State, d.Note, d.Version, d.SignedBy, d.SignedAt = store.ServiceRetired, note, d.Version+1, by.Name, by.Now
-		l.Declarations[LedgerKey(id)] = d
-		out = by.view(d)
+		out = by.view(l.Put(d))
+		r.decide(l, LedgerKey(id))
 		return nil
 	})
 	return out, err
 }
 
+func readNodeOf(ctx context.Context, host Host, id string) (roster, error) {
+	of, _, _ := SplitID(id)
+	return read(ctx, host, visibleNodes(host, func(nodeID string) bool { return nodeID == of }))
+}
+
 // Undeclare removes a declaration.
-func Undeclare(host SignHost, id string) error {
+func Undeclare(ctx context.Context, host SignHost, id string) error {
+	r, err := readNodeOf(ctx, host, id)
+	if err != nil {
+		return err
+	}
 	return host.UpdateServiceLedger(func(l *store.ServiceLedger) error {
 		if _, ok := l.Declarations[LedgerKey(id)]; !ok {
 			return ErrNotDeclared
 		}
-		delete(l.Declarations, LedgerKey(id))
+		l.Remove(LedgerKey(id))
+		r.decide(l, LedgerKey(id))
 		return nil
 	})
 }
@@ -346,6 +360,7 @@ func SignBaseline(ctx context.Context, host SignHost, by Signer, nodeID, hash st
 			return errNothingSigned
 		}
 		for _, item := range offer.Services {
+			r.decide(l, LedgerKey(item.ID))
 			if item.Action != ActionKeep {
 				signed = append(signed, sign(l, item.service, item.snapshot, nil, nil, by.Name, by.Now))
 			}

@@ -73,8 +73,8 @@ type Service struct {
 	Name     string `json:"name"`
 	// LocalName is what an operator calls the service on its node: the unit,
 	// the compose project and service, or the container or process name.
-	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, by which the
-	// migration finds the service.
+	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, by which
+	// matchRecords finds the service again.
 	LocalName      string     `json:"local_name"`
 	Title          string     `json:"title"`
 	Kind           string     `json:"kind"`
@@ -183,7 +183,7 @@ type Report struct {
 	Totals   Totals     `json:"totals"`
 	// Baselines has an entry for every node.
 	Baselines []Baseline `json:"baselines"`
-	// Pending are the WorkloadUnits that are not declarations yet.
+	// Pending are the adopted records that wait for an operator.
 	Pending []PendingRecord `json:"pending"`
 }
 
@@ -257,6 +257,7 @@ type roster struct {
 	all     []Service
 	absent  []Service // declared and on no list
 	pending []PendingRecord
+	records map[string][]string // ids of the adopted records that name a service, by LedgerKey
 }
 
 func read(ctx context.Context, host Host, nodes []model.Node) (roster, error) {
@@ -270,7 +271,7 @@ func read(ctx context.Context, host Host, nodes []model.Node) (roster, error) {
 	}
 	r := roster{snap: snap, ledger: host.ServiceLedger(), all: FromSnapshot(nodes, snap)}
 	r.absent = Weigh(nodes, snap, r.all, r.ledger)
-	r.pending = nameRecords(nodes, r, host)
+	r.nameRecords(nodes, host)
 	return r, nil
 }
 

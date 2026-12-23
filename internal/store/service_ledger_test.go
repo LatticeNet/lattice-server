@@ -35,9 +35,10 @@ func openWithLedger(t *testing.T) (path string, s *Store) {
 	err = s.UpdateServiceLedger(func(l *ServiceLedger) error {
 		for _, nodeID := range []string{"old-node", "other-node"} {
 			d := signed(nodeID, "systemd/nginx.service")
-			l.Declarations[d.Key()] = d
+			l.Put(d)
 			l.Baselines[nodeID] = ServiceBaseline{NodeID: nodeID, SignedBy: "admin", SystemListen: map[string][]string{"systemd/rpcbind.service": {"tcp/*:111"}}}
-			l.Migrated["wl_"+nodeID] = d.Key()
+			l.Undeclared[nodeID+"/systemd/old.service"] = 7
+			l.DecidedRecords["wl_"+nodeID] = true
 		}
 		return nil
 	})
@@ -54,7 +55,7 @@ func TestServiceLedgerFollowsItsNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) || got.RecordsUntil.IsZero() {
+	if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) || got.Revision != 2 {
 		t.Fatalf("after a restart: %+v", got)
 	}
 
@@ -64,15 +65,15 @@ func TestServiceLedgerFollowsItsNode(t *testing.T) {
 	}
 	l := s.ServiceLedger()
 	d := l.Declarations[newID+"/systemd/nginx.service"]
-	if d.NodeID != newID || d.SignedBy != "admin" || l.Baselines[newID].NodeID != newID || l.Migrated["wl_old-node"] != d.Key() ||
-		len(l.Declarations) != 2 || len(l.Baselines) != 2 || l.Migrated["wl_other-node"] != "other-node/systemd/nginx.service" {
+	if d.NodeID != newID || d.SignedBy != "admin" || l.Baselines[newID].NodeID != newID || l.Undeclared[newID+"/systemd/old.service"] != 7 ||
+		len(l.Declarations) != 2 || len(l.Baselines) != 2 || len(l.Undeclared) != 2 || l.Revision != 2 {
 		t.Fatalf("after the rekey: %+v", l)
 	}
 
 	if _, _, err := s.DeleteNode(newID); err != nil {
 		t.Fatal(err)
 	}
-	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Migrated) != 2 || l.Migrated["wl_old-node"] != "" {
+	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Undeclared) != 1 || len(l.DecidedRecords) != 2 || l.Revision != 2 {
 		t.Fatalf("a deleted node left something: %+v", l)
 	}
 }
@@ -122,7 +123,7 @@ func TestAStateWithoutTheLedgerIsAnEmptyLedger(t *testing.T) {
 	if s, err = Open(path); err != nil {
 		t.Fatal(err)
 	}
-	if l := s.ServiceLedger(); len(l.Declarations)+len(l.Baselines)+len(l.Migrated) != 0 {
+	if l := s.ServiceLedger(); !l.empty() {
 		t.Fatalf("ledger = %+v", l)
 	}
 	if err := s.UpdateServiceLedger(func(l *ServiceLedger) error {
@@ -141,7 +142,8 @@ func TestARefusedChangeOfNestedValuesChangesNothing(t *testing.T) {
 		b := l.Baselines["old-node"]
 		b.SystemListen["systemd/rpcbind.service"][0] = "tcp/*:2"
 		b.SystemListen["x"] = nil
-		l.Migrated["x"] = "y"
+		l.DecidedRecords["x"] = true
+		l.Undeclared["x"] = 1
 		return errors.New("refused")
 	})
 	if after := string(ledgerJSON(t, s)); after != before {
@@ -190,5 +192,67 @@ func TestTheLedgerIsEncryptedAtRest(t *testing.T) {
 	}
 	if _, err := OpenWithCipher(path, secret.Disabled()); err == nil {
 		t.Error("opened without the key")
+	}
+}
+
+// The release before this one keeps the fields of the ledger as they are when it
+// writes the state. What it does to the nodes meanwhile, the ledger follows.
+func TestAStateThatThePreviousServerCarriedOpensWithItsLedger(t *testing.T) {
+	path, s := openWithLedger(t)
+	want := s.ServiceLedger()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rewrite := func(change func(state map[string]json.RawMessage)) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &state); err != nil {
+			t.Fatal(err)
+		}
+		change(state)
+		if raw, err = json.MarshalIndent(state, "", "  "); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rewrite(func(map[string]json.RawMessage) {})
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ServiceLedger(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("carried: %+v, want %+v", got, want)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	const newID = "node_0123456789abcdef0123456789abcdef"
+	rewrite(func(state map[string]json.RawMessage) { // one node got a new id, the other was deleted
+		var nodes map[string]map[string]any
+		if err := json.Unmarshal(state["nodes"], &nodes); err != nil {
+			t.Fatal(err)
+		}
+		n := nodes["old-node"]
+		n["id"] = newID
+		state["nodes"], _ = json.Marshal(map[string]any{newID: n})
+		state["node_aliases"] = json.RawMessage(`{"old-node":"` + newID + `"}`)
+	})
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	l := s.ServiceLedger()
+	if d := l.Declarations[newID+"/systemd/nginx.service"]; len(l.Declarations) != 1 || d.NodeID != newID || d.Revision == 0 ||
+		len(l.Baselines) != 1 || l.Baselines[newID].NodeID != newID || l.Undeclared[newID+"/systemd/old.service"] != 7 || l.Revision != want.Revision {
+		t.Fatalf("after the nodes changed: %+v", l)
+	}
+	if err := s.UpdateServiceLedger(func(l *ServiceLedger) error { l.Remove(newID + "/systemd/nginx.service"); return nil }); err != nil {
+		t.Fatalf("a change after it: %v", err)
 	}
 }

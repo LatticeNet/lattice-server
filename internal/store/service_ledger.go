@@ -20,26 +20,37 @@ const (
 
 // ServiceLedger is what an operator signed about the services of the nodes
 // (design 35). It is the only store of that intent.
-//
-// A server without it drops it with its first write of the state. What comes
-// back then is what Migrated records: the declarations made from WorkloadUnits,
-// which that server keeps.
 type ServiceLedger struct {
 	// Declarations is keyed "<node>/<service>", which is the entity id of the
 	// service without "service:".
 	Declarations map[string]ServiceDeclaration `json:"declarations,omitempty"`
 	// Baselines is keyed by node id.
 	Baselines map[string]ServiceBaseline `json:"baselines,omitempty"`
-	// Migrated leads from the id of a WorkloadUnit to the declaration it became.
-	// An entry is never removed: without it, a service whose declaration was
-	// removed would be declared again from the old record. It is empty when the
-	// node of the record was deleted, for the next machine under that id is
-	// another one.
-	Migrated map[string]string `json:"migrated,omitempty"`
-	// RecordsUntil is when the ledger began. Only a WorkloadUnit that nobody
-	// touched since then becomes a declaration by itself; for a later one the
-	// operator signs what the console shows.
-	RecordsUntil time.Time `json:"records_until,omitzero"`
+	// Revision counts the changes of declarations. It never goes back, so that
+	// what was shown before a change cannot be taken for what is there after it.
+	Revision int64 `json:"revision,omitempty"`
+	// Undeclared holds, by the key of a removed declaration, the revision at which
+	// it was removed.
+	Undeclared map[string]int64 `json:"undeclared,omitempty"`
+	// DecidedRecords holds the ids of the adopted WorkloadUnits about whose service
+	// an operator decided. An entry is never removed.
+	DecidedRecords map[string]bool `json:"decided_records,omitempty"`
+}
+
+// Put stores a declaration under the next revision.
+func (l *ServiceLedger) Put(d ServiceDeclaration) ServiceDeclaration {
+	l.Revision++
+	d.Revision = l.Revision
+	l.Declarations[d.Key()] = d
+	delete(l.Undeclared, d.Key())
+	return d
+}
+
+// Remove takes a declaration away.
+func (l *ServiceLedger) Remove(key string) {
+	l.Revision++
+	delete(l.Declarations, key)
+	l.Undeclared[key] = l.Revision
 }
 
 // ErrServiceLedgerDurabilityDegraded means that a change of the ledger is stored
@@ -56,6 +67,7 @@ type ServiceDeclaration struct {
 	Note     string          `json:"note,omitempty"`
 	State    string          `json:"state"`
 	Version  int64           `json:"version"`
+	Revision int64           `json:"revision"` // of the ledger; unlike Version it never repeats
 	SignedBy string          `json:"signed_by"`
 	SignedAt time.Time       `json:"signed_at"`
 	Snapshot ServiceSnapshot `json:"snapshot"`
@@ -90,10 +102,11 @@ type ServiceBaseline struct {
 // refused half-way leaves nothing behind in the one that is in use.
 func (l ServiceLedger) clone() ServiceLedger {
 	out := ServiceLedger{
-		Declarations: maps.Clone(l.Declarations),
-		Baselines:    maps.Clone(l.Baselines),
-		Migrated:     maps.Clone(l.Migrated),
-		RecordsUntil: l.RecordsUntil,
+		Declarations:   maps.Clone(l.Declarations),
+		Baselines:      maps.Clone(l.Baselines),
+		Revision:       l.Revision,
+		Undeclared:     maps.Clone(l.Undeclared),
+		DecidedRecords: maps.Clone(l.DecidedRecords),
 	}
 	for key, d := range out.Declarations {
 		d.Snapshot.Listen = slices.Clone(d.Snapshot.Listen)
@@ -112,8 +125,11 @@ func (l ServiceLedger) clone() ServiceLedger {
 	if out.Baselines == nil {
 		out.Baselines = map[string]ServiceBaseline{}
 	}
-	if out.Migrated == nil {
-		out.Migrated = map[string]string{}
+	if out.Undeclared == nil {
+		out.Undeclared = map[string]int64{}
+	}
+	if out.DecidedRecords == nil {
+		out.DecidedRecords = map[string]bool{}
 	}
 	return out
 }
@@ -161,9 +177,8 @@ func (s *Store) UpdateServiceLedger(change func(*ServiceLedger) error) error {
 	return nil
 }
 
-// empty reports a ledger that holds nothing but when it began.
 func (l ServiceLedger) empty() bool {
-	return len(l.Declarations)+len(l.Baselines)+len(l.Migrated) == 0
+	return len(l.Declarations)+len(l.Baselines)+len(l.Undeclared)+len(l.DecidedRecords) == 0 && l.Revision == 0
 }
 
 // sealServiceLedger encrypts the ledger as a whole. It says where every service
@@ -192,14 +207,6 @@ func openServiceLedger(sealed string, c secret.Cipher) (ServiceLedger, error) {
 	return l, nil
 }
 
-// beginServiceLedger notes when a state without a ledger got one. It is stored
-// with the next write of the state, which any new record is.
-func (s *Store) beginServiceLedger() {
-	if s.state.ServiceLedger.RecordsUntil.IsZero() {
-		s.state.ServiceLedger.RecordsUntil = time.Now().UTC()
-	}
-}
-
 // rekeyNode moves everything the ledger holds about a node to its new id.
 func (l ServiceLedger) rekeyNode(oldID, newID string) ServiceLedger {
 	out := l.clone()
@@ -215,28 +222,49 @@ func (l ServiceLedger) rekeyNode(oldID, newID string) ServiceLedger {
 		b.NodeID = newID
 		out.Baselines[newID] = b
 	}
-	for id, key := range l.Migrated {
+	for key, revision := range l.Undeclared {
 		if service, ok := strings.CutPrefix(key, oldID+"/"); ok {
-			out.Migrated[id] = newID + "/" + service
+			delete(out.Undeclared, key)
+			out.Undeclared[newID+"/"+service] = revision
 		}
 	}
 	return out
 }
 
-// withoutNode drops everything the ledger holds about a node. records are the
-// WorkloadUnits of the node; none of them may sign for the next machine that
-// enrolls under the same id.
-func (l ServiceLedger) withoutNode(nodeID string, records []string) ServiceLedger {
+// settleServiceLedger makes the ledger follow what happened to its nodes under a
+// server that only carried it along: a node can have a new id or be deleted. A
+// node that is not there would make every later change fail.
+func (s *Store) settleServiceLedger() {
+	l := s.state.ServiceLedger
+	nodes := map[string]bool{}
+	for _, d := range l.Declarations {
+		nodes[d.NodeID] = true
+	}
+	for nodeID := range l.Baselines {
+		nodes[nodeID] = true
+	}
+	for key := range l.Undeclared {
+		nodeID, _, _ := strings.Cut(key, "/")
+		nodes[nodeID] = true
+	}
+	for nodeID := range nodes {
+		if _, ok := s.state.Nodes[nodeID]; ok {
+			continue
+		}
+		if current := s.resolveNodeIDLocked(nodeID); current != nodeID {
+			l = l.rekeyNode(nodeID, current)
+		} else {
+			l = l.withoutNode(nodeID)
+		}
+	}
+	s.state.ServiceLedger = l
+}
+
+// withoutNode drops everything the ledger holds about a node.
+func (l ServiceLedger) withoutNode(nodeID string) ServiceLedger {
 	out := l.clone()
 	maps.DeleteFunc(out.Declarations, func(_ string, d ServiceDeclaration) bool { return d.NodeID == nodeID })
 	delete(out.Baselines, nodeID)
-	for id, key := range l.Migrated {
-		if strings.HasPrefix(key, nodeID+"/") {
-			out.Migrated[id] = ""
-		}
-	}
-	for _, id := range records {
-		out.Migrated[id] = ""
-	}
+	maps.DeleteFunc(out.Undeclared, func(key string, _ int64) bool { return strings.HasPrefix(key, nodeID+"/") })
 	return out
 }

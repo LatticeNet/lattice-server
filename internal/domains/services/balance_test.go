@@ -1,6 +1,7 @@
 package services
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -232,65 +233,36 @@ func TestMatchRecords(t *testing.T) {
 		record("w-stale", "n1", "stale.service"),
 		record("w-job", "n1", "renew.service"),
 		record("w-off", "n1", "off.service"),
-		record("w-cached", "n1", "cache.service"), // used up by another record
+		record("w-cached", "n1", "cache.service"),
 		record("w-zz-second", "n1", "nginx.service"),
 		record("w-empty", "n1", " "), record("w-nowhere", "n9", "nginx"),
 	}
-	ledger := store.ServiceLedger{Migrated: map[string]string{"w-done": "n1/systemd/cache.service"}}
 	resolve := func(id string) string {
 		if id == "alias-of-n1" {
 			return "n1"
 		}
 		return id
 	}
-	check := func(when string, status string, want map[string]string) {
-		t.Helper()
-		nodes, snap := node(status)
-		got := map[string]string{}
-		for _, m := range matchRecords(nodes, snap, roster(), ledger, records, resolve) {
-			got[m.record.ID] = m.reason
-			if m.reason == "" {
-				got[m.record.ID] = m.service.localKey()
-			}
-		}
-		for id, w := range want {
-			if got[id] != w {
-				t.Errorf("%s: %s = %q, want %q", when, id, got[id], w)
-			}
-		}
-		if len(got) != len(records) {
-			t.Errorf("%s: %d of %d records answered", when, len(got), len(records))
+	want := map[string]string{
+		"w-nginx": "systemd/nginx.service", "w-bark": "systemd/push.service", "w-web": "compose/shop/web",
+		"w-cache": "container/cache", "w-sync": "systemd-user/1000/sync.service", "w-stale": "systemd/stale.service",
+		"w-job": "systemd/renew.service", "w-off": "systemd/off.service", "w-cached": "systemd/cache.service", "w-zz-second": "systemd/nginx.service",
+		"w-realm": "", "w-xray": "", "w-empty": "", "w-nowhere": "", // several, and none
+	}
+	list := roster()
+	all := make([]*Service, len(list))
+	for i := range list {
+		all[i] = &list[i]
+	}
+	got := map[string]string{}
+	for _, m := range matchRecords(all, records, resolve) {
+		got[m.record.ID] = ""
+		if m.service != nil {
+			got[m.record.ID] = m.service.localKey()
 		}
 	}
-	check("whole lists", graph.StatusFresh, map[string]string{
-		"w-nginx": "systemd/nginx.service", "w-bark": "systemd/push.service", "w-realm": PendingAmbiguous, "w-web": "compose/shop/web",
-		"w-cache": "container/cache", "w-sync": "systemd-user/1000/sync.service", "w-xray": PendingNoMatch, "w-stale": PendingNotFresh,
-		"w-job": PendingJob, "w-off": PendingNotRunning, "w-zz-second": PendingDuplicate, "w-empty": PendingNoName, "w-nowhere": PendingNoNode,
-	})
-	// "nginx" may name something that is not on the lists right now.
-	check("lists that prove nothing", graph.StatusUnknown, map[string]string{"w-nginx": PendingNotFresh, "w-xray": PendingNotFresh, "w-web": "compose/shop/web"})
-}
-
-func TestOnlyUntouchedAdoptedRecordsMigrate(t *testing.T) {
-	ledger := store.ServiceLedger{RecordsUntil: testNow, Migrated: map[string]string{"used": "n1/systemd/web.service", "its-node-is-gone": ""}}
-	record := func(id, origin string, updated time.Time) model.WorkloadUnit {
-		return model.WorkloadUnit{ID: id, Origin: origin, UpdatedAt: updated}
-	}
-	for _, tc := range []struct {
-		w    model.WorkloadUnit
-		want bool
-	}{
-		{record("old", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), true},
-		{record("at that moment", model.WorkloadOriginAdopted, testNow), true},
-		{record("newer", model.WorkloadOriginAdopted, testNow.Add(time.Nanosecond)), false},
-		{record("planned", model.WorkloadOriginDeclared, testNow.Add(-time.Hour)), false},
-		{record("no origin", "", testNow.Add(-time.Hour)), false},
-		{record("used", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), false},
-		{record("its-node-is-gone", model.WorkloadOriginAdopted, testNow.Add(-time.Hour)), false},
-	} {
-		if got := migrates(tc.w, ledger); got != tc.want {
-			t.Errorf("%s: %v", tc.w.ID, got)
-		}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

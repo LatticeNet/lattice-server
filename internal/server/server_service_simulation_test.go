@@ -511,7 +511,7 @@ func TestADayWithFiveChangesSendsFiveMessages(t *testing.T) {
 		sim.run(map[int]func(){
 			simSetup: func() { // signed as gone on the first day, and removed
 				yes := func(string) bool { return true }
-				if _, err := services.Retire(sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-01/systemd/old.service", "replaced"); err != nil {
+				if _, err := services.Retire(t.Context(), sim.srv.serviceHost(), services.Signer{Name: "admin", May: yes, MayRead: yes, Now: sim.clock.now()}, "service:node-01/systemd/old.service", "replaced"); err != nil {
 					t.Fatal(err)
 				}
 				old.hidden = true

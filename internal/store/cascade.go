@@ -700,13 +700,7 @@ func (s *Store) buildNodeCascadeLocked(nodeID string, mutate bool) (NodeCascadeR
 	// enrolled again under the same id would be judged by the machine before it.
 	// Not counted either.
 	if mutate {
-		var records []string
-		for id, w := range s.state.WorkloadUnits {
-			if s.resolveNodeIDLocked(w.Placement.NodeID) == nodeID {
-				records = append(records, id)
-			}
-		}
-		s.state.ServiceLedger = s.state.ServiceLedger.withoutNode(nodeID, records)
+		s.state.ServiceLedger = s.state.ServiceLedger.withoutNode(nodeID)
 	}
 
 	// Step 17e: the node's line client templates. They outlive a silent node

@@ -444,6 +444,12 @@ func knockInstructions(p Profile) string {
 		fmt.Fprintf(&b, "```sh\n%s\n```\n\n", c.Command)
 	}
 
+	b.WriteString("A firewall outside the node, such as a cloud provider's, must let these UDP\n")
+	b.WriteString("ports in. Lattice cannot see or change it. When it drops them, knockd logs\n")
+	b.WriteString("nothing and the port stays shut. Knock from an address that is not on the\n")
+	b.WriteString("list above before you confirm: a login from a listed address also lets the\n")
+	b.WriteString("confirm through, and proves nothing about the knock.\n\n")
+
 	b.WriteString("The knock and the login must leave from the same address. The gate opens\n")
 	b.WriteString("for the source the knock arrived from, so sending one through a proxy and\n")
 	b.WriteString("the other direct opens a door you are not standing at.\n")

@@ -71,7 +71,8 @@ func TestMetricsRequiresConfiguredBearerToken(t *testing.T) {
 
 func TestReadyzReportsStoreAndAuditWALStatus(t *testing.T) {
 	handler, _, _ := newObservabilityTestServer(t, "")
-	resp := doJSON(t, handler, http.MethodGet, "/readyz", "", nil, "")
+	cookies, _ := loginSession(t, handler)
+	resp := doJSON(t, handler, http.MethodGet, "/readyz", "", cookies, "")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("readyz failed: %d", resp.StatusCode)

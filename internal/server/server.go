@@ -1766,16 +1766,6 @@ func normalizeBuildInfo(info BuildInfo) BuildInfo {
 	return info
 }
 
-func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	build := s.build
-	_, build.TaskExecutionDisabled = s.cutoff.Fleet()
-	writeJSON(w, http.StatusOK, build)
-}
-
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -1800,43 +1790,6 @@ func constantTokenEqual(got, want string) bool {
 	gotHash := sha256.Sum256([]byte(got))
 	wantHash := sha256.Sum256([]byte(want))
 	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
-}
-
-func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	status := "ok"
-	code := http.StatusOK
-	checks := map[string]string{}
-	if err := s.store.ReadyCheck(); err != nil {
-		status = "error"
-		code = http.StatusServiceUnavailable
-		checks["store"] = err.Error()
-	} else {
-		checks["store"] = "ok"
-	}
-	// Readiness reports what the last chain walk found. It used to run its own,
-	// which meant every probe read the whole append-only log, holding the store
-	// lock for six seconds on a million records. The walk now happens on a
-	// timer; a probe that outran it, or a verifier that has stopped running,
-	// says so instead of reporting a stale "ok".
-	if walCheck, ok := s.auditWALReadiness(s.now()); !ok {
-		status = "error"
-		code = http.StatusServiceUnavailable
-		checks["audit_wal"] = walCheck
-	} else {
-		checks["audit_wal"] = walCheck
-	}
-	respBody := map[string]any{"status": status, "checks": checks}
-	if lease := s.activeWitnessMaintenanceLease(s.now()); lease != nil {
-		respBody["witness_lease"] = lease
-		if raw, err := json.Marshal(lease); err == nil {
-			w.Header().Set("X-Lattice-Witness-Lease", base64.StdEncoding.EncodeToString(raw))
-		}
-	}
-	writeJSON(w, code, respBody)
 }
 
 // auditWALReadiness turns the last chain walk into a readiness line, and says

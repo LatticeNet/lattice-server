@@ -134,7 +134,9 @@ func TestVersionEndpointExposesBuildInfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := doJSON(t, srv.Handler(), http.MethodGet, "/api/version", "", nil, "")
+	handler := srv.Handler()
+	cookies, _ := loginSession(t, handler)
+	res := doJSON(t, handler, http.MethodGet, "/api/version", "", cookies, "")
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("version endpoint failed: %d", res.StatusCode)

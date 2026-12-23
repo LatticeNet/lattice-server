@@ -761,7 +761,7 @@ func (bs *BoltStateStore) importState(st State, subscriptionAuthorityInitialized
 		if err := putBoltTokenAccess(tx, persist.TokenAccess); err != nil {
 			return err
 		}
-		if err := putBoltNewerState(tx, persist.newerState); err != nil {
+		if err := putBoltServiceLedger(tx, persist); err != nil {
 			return err
 		}
 		if err := putBoltCutoff(tx, persist.Cutoff); err != nil {
@@ -1108,7 +1108,9 @@ func (bs *BoltStateStore) exportState(migrate, includeAudit bool) (State, error)
 		if st.TokenAccess, err = readBoltTokenAccess(tx); err != nil {
 			return err
 		}
-		st.newerState = readBoltNewerState(tx)
+		if err := readBoltServiceLedger(tx, &st); err != nil {
+			return err
+		}
 		if st.Cutoff, err = readBoltCutoff(tx); err != nil {
 			return err
 		}

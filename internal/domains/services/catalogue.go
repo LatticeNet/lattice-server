@@ -26,6 +26,12 @@ type catalogueEntry struct {
 	Exe        []string `json:"exe"`
 	Image      []string `json:"image"`    // repository without tag; docker.io/library/ is implied
 	Provides   string   `json:"provides"` // what the machine loses without it
+	// Expect names the ports on which such a service listens beyond loopback
+	// wherever it is installed, over TCP or UDP. On a node with a baseline any
+	// other one is a message, so a port that is merely common does not belong here.
+	Expect struct {
+		Public []int `json:"public"`
+	} `json:"expect"`
 }
 
 const categoryOther = "other"
@@ -40,6 +46,11 @@ func mustParseCatalogue(raw []byte) []catalogueEntry {
 		panic(fmt.Sprintf("services catalogue: %v", err))
 	}
 	for _, e := range entries {
+		for _, port := range e.Expect.Public {
+			if port < 1 || port > 65535 {
+				panic(fmt.Sprintf("services catalogue: %s: bad port %d", e.Kind, port))
+			}
+		}
 		for _, globs := range [][]string{e.Unit, e.Exe, e.Image} {
 			for _, glob := range globs {
 				if _, err := path.Match(glob, ""); err != nil || glob == "" || glob != strings.ToLower(glob) {

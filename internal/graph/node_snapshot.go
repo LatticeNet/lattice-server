@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -10,11 +11,19 @@ import (
 // SourceRecord is the last report the server accepted from one collector of
 // one node. Status is "unknown" once that report has expired.
 type SourceRecord struct {
+	Count
 	NodeID     string
 	Collector  string
 	Status     string
-	ObservedAt time.Time
+	ObservedAt time.Time // when it arrived
 	ExpiresAt  time.Time
+	// CapturedAt is when the agent looked, by its own clock, to compare with other
+	// times of that clock. It is zero for an agent that does not say, and when such
+	// a report came after this one.
+	CapturedAt time.Time
+	// PreviousAt is when the report arrived that FactRecord.Previous comes from. It
+	// is zero when there is none.
+	PreviousAt time.Time
 }
 
 // NodeSnapshot is everything the graph holds about some kinds of entity on a
@@ -54,9 +63,14 @@ FROM entity WHERE id >= ? AND id < ? ORDER BY id, source`, from, to); err != nil
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot entities of %s: %w", nodeID, err)
 			}
 			if out.Facts, err = appendRows(ctx, tx, out.Facts, func(rows *sql.Rows) (FactRecord, error) {
-				return scanFact(rows, nowUnix)
+				var previous string
+				f, err := scanFact(rows, nowUnix, &previous)
+				if previous != "" && f.Status == StatusFresh {
+					f.Previous = json.RawMessage(previous)
+				}
+				return f, err
 			}, `
-SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at
+SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at, previous_json
 FROM fact_current WHERE entity >= ? AND entity < ? ORDER BY entity, fact_key, origin, source`, from, to); err != nil {
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot facts of %s: %w", nodeID, err)
 			}
@@ -66,15 +80,50 @@ FROM edge WHERE from_id >= ? AND from_id < ? ORDER BY from_id, rel, seq, to_id`,
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot edges of %s: %w", nodeID, err)
 			}
 		}
+		from := len(out.Sources)
 		if out.Sources, err = appendRows(ctx, tx, out.Sources, func(rows *sql.Rows) (SourceRecord, error) {
 			return scanSource(rows, nowUnix)
 		}, `
-SELECT node_id, collector, observed_at, expires_at
+SELECT node_id, collector, observed_at, expires_at, captured_at, previous_at
 FROM collector_state WHERE node_id = ? ORDER BY collector`, nodeID); err != nil {
 			return NodeSnapshot{}, fmt.Errorf("graph: snapshot sources of %s: %w", nodeID, err)
 		}
+		for i := range out.Sources[from:] {
+			src := &out.Sources[from+i]
+			order, err := readCaptureOrder(ctx, tx, nodeID, src.Collector)
+			if err != nil {
+				return NodeSnapshot{}, err
+			}
+			src.Count = order.Count
+		}
 	}
+	out.dropPrevious()
 	return out, nil
+}
+
+// StartRow says that the last report of a source stands alone, whatever came
+// before it.
+func (n *NodeSnapshot) StartRow(alone func(SourceRecord) bool) {
+	for i := range n.Sources {
+		if n.Sources[i].Row > 1 && alone(n.Sources[i]) {
+			n.Sources[i].Row = 1
+		}
+	}
+	n.dropPrevious()
+}
+
+// dropPrevious keeps FactRecord.Previous only where Row says that there is a
+// report before the last one, so that the two can never disagree.
+func (n *NodeSnapshot) dropPrevious() {
+	follows := map[string]bool{}
+	for _, src := range n.Sources {
+		follows["agent:"+src.NodeID+"/"+src.Collector] = src.Row >= 2
+	}
+	for i := range n.Facts {
+		if !follows[n.Facts[i].Source] {
+			n.Facts[i].Previous = nil
+		}
+	}
 }
 
 func appendRows[T any](ctx context.Context, tx *sql.Tx, out []T, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
@@ -95,14 +144,20 @@ func appendRows[T any](ctx context.Context, tx *sql.Tx, out []T, scan func(*sql.
 
 func scanSource(rows *sql.Rows, nowUnix int64) (SourceRecord, error) {
 	var (
-		rec              SourceRecord
-		obsUnix, expUnix int64
+		rec                                  SourceRecord
+		obsUnix, expUnix, captured, previous int64
 	)
-	if err := rows.Scan(&rec.NodeID, &rec.Collector, &obsUnix, &expUnix); err != nil {
+	if err := rows.Scan(&rec.NodeID, &rec.Collector, &obsUnix, &expUnix, &captured, &previous); err != nil {
 		return SourceRecord{}, err
 	}
 	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
 	rec.ExpiresAt = time.Unix(expUnix, 0).UTC()
+	if captured != 0 {
+		rec.CapturedAt = time.UnixMilli(captured).UTC()
+	}
+	if previous != 0 {
+		rec.PreviousAt = time.Unix(previous, 0).UTC()
+	}
 	rec.Status = StatusFresh
 	if nowUnix > expUnix {
 		rec.Status = StatusUnknown

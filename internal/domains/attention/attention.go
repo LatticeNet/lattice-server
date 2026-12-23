@@ -27,6 +27,10 @@ const (
 	KindControlRestored    = "control.restored"
 	KindCertRenewalFailing = "cert.renewal_failing"
 	KindCertRenewed        = "cert.renewed"
+	KindLedgerDrift        = "ledger.drift"
+	KindLedgerBalanced     = "ledger.balanced"
+	KindExposureUnexpected = "exposure.unexpected"
+	KindExposureClosed     = "exposure.closed"
 )
 
 const (
@@ -44,6 +48,10 @@ const (
 	AdviceRenewalFailed       = "renewal_failed"
 	AdviceRenewalNotScheduled = "renewal_not_scheduled"
 	AdviceRenewalOverdue      = "renewal_overdue"
+	AdviceDrifted             = "drifted"
+	AdviceServiceGone         = "service_gone"
+	AdviceServiceReturned     = "service_returned"
+	AdvicePortUnexpected      = "port_unexpected"
 )
 
 // EntityKinds are the graph entities a snapshot has to hold.
@@ -72,19 +80,27 @@ type Problem struct {
 }
 
 // Ending closes an open incident. Retired says that its subject was removed,
-// switched off or given up, not that it works again.
+// switched off or given up, not that it works again. Silent says that another
+// incident took its place, so nobody is told that it ended.
 type Ending struct {
 	Key     string
 	Retired bool
+	Silent  bool
 	Text
 }
 
 type Input struct {
 	Now      time.Time
-	Nodes    []model.Node // without the disabled ones
+	Nodes    []model.Node    // without the disabled ones and those in Withheld
+	Withheld map[string]bool // nodes that do not report their services
 	Snapshot graph.NodeSnapshot
 	Controls []Control
 	Active   []store.Incident
+	// Ledger is what was signed about the services.
+	Ledger store.ServiceLedger
+	// Networks names, by node, the addresses that belong to a tailnet or a
+	// WireGuard interface.
+	Networks map[string]map[string]string
 }
 
 type Outcome struct {
@@ -113,7 +129,15 @@ type Watch struct {
 	jobs   map[string]bool
 	uses   map[string]certUse // certificate
 	misses map[string]miss    // control subject
+
+	standings map[string]*standing  // declared service
+	ports     map[string]*listening // service on a node with a baseline
+	starts    map[string]start      // service, declared or not, so that signing one loses nothing
 }
+
+// openIncidents are the open incidents of the kinds this package decides, by
+// subject id. One service can have one of each group at a time.
+type openIncidents struct{ other, drift, exposure map[string]*store.Incident }
 
 // apart reports that two reports are too far from each other to count as in a
 // row. Nobody knows what happened during a silence of twice the time for which a
@@ -125,17 +149,24 @@ func apart(earlier, later time.Time, ttl time.Duration) bool { return later.Sub(
 // and closes nothing.
 func (w *Watch) Evaluate(in Input) Outcome {
 	l := newLedger(in.Now, in.Nodes, in.Snapshot)
+	l.absent = services.Weigh(in.Nodes, in.Snapshot, l.services, in.Ledger)
 	w.observe(l)
 	w.observeUses(l)
 
 	open := map[string]*store.Incident{} // by subject id
+	signed := openIncidents{other: open, drift: map[string]*store.Incident{}, exposure: map[string]*store.Incident{}}
 	for i, inc := range in.Active {
 		switch inc.Kind {
 		case KindServiceFailed, KindServiceCrashLoop, KindControlLost, KindCertRenewalFailing:
 			open[subjectIDOf(inc)] = &in.Active[i]
+		case KindLedgerDrift:
+			signed.drift[subjectIDOf(inc)] = &in.Active[i]
+		case KindExposureUnexpected:
+			signed.exposure[subjectIDOf(inc)] = &in.Active[i]
 		}
 	}
 	out := Outcome{Cores: coreStates(l)}
+	l.decided(in, signed, &out)
 	// A failing certbot is one cause, told once per node: by the certificate it
 	// does not renew, or by its unit when no certificate is due.
 	told, unitTold := map[string]bool{}, map[string]bool{}
@@ -157,23 +188,47 @@ func (w *Watch) Evaluate(in Input) Outcome {
 			told[c.nodeID] = true
 		}
 	}
+	failing := map[string]bool{}
 	for i := range l.services {
 		s := &l.services[i]
+		if s.Ownership == services.OwnershipRetired {
+			// Nobody expects it to work.
+			if inc := open[s.ID]; inc != nil {
+				out.add(nil, retired(inc, "It was declared as gone."))
+			}
+			continue
+		}
 		// Without the whole list nobody can say which of the two it is.
 		if open[s.ID] == nil && s.Kind == kindCertbot &&
 			(told[s.NodeID] || l.holdsCertbot(s.NodeID) || !l.whole[[2]string{s.NodeID, sourceCerts}]) {
+			failing[s.ID] = s.Health == services.HealthFailed
 			continue
 		}
-		out.add(w.service(l, s, open[s.ID]))
+		problem, ending := w.service(l, s, open[s.ID])
+		out.add(problem, ending)
+		if problem != nil || open[s.ID] != nil && ending == nil {
+			failing[s.ID] = true
+		}
+	}
+	w.weigh(l, in, &out, signed, failing)
+	for _, group := range []map[string]*store.Incident{open, signed.drift, signed.exposure} {
+		for _, inc := range group {
+			// Nodes leaves out the disabled ones and those that withhold their
+			// services, and a deleted node takes its incidents with it. What an
+			// operator signed holds on while a node withholds: it was not kept, and
+			// nobody knows whether it is now.
+			withheld := in.Withheld[inc.NodeID] && (inc.Kind == KindLedgerDrift || inc.Kind == KindExposureUnexpected)
+			if !l.watches(inc) && !withheld {
+				out.Endings = append(out.Endings, *retired(inc, "Its node is disabled or withholds its services."))
+			}
+		}
+	}
+	missed := map[string]bool{} // declared, so that its absence is an incident
+	for i := range l.absent {
+		missed[l.absent[i].ID] = l.absent[i].Balance == services.BalanceGone
 	}
 	for id, inc := range open {
-		// Nodes leaves the disabled ones out, and a deleted node takes its
-		// incidents with it.
-		if _, watched := l.nodeNames[inc.NodeID]; !watched {
-			out.Endings = append(out.Endings, *retired(inc, "Its node is disabled or withholds its services."))
-			continue
-		}
-		if !l.gone(id, inc) {
+		if !l.watches(inc) || missed[id] || !l.gone(id, inc) {
 			continue
 		}
 		ending := retired(inc, "The node no longer lists it.")
@@ -218,6 +273,7 @@ type ledger struct {
 	nodeNames map[string]string
 	services  []services.Service
 	byID      map[string]*services.Service
+	absent    []services.Service // declared, and not in services
 	certs     []certificate
 	certByID  map[string]*certificate
 	links     []graph.EdgeRecord // between services and to certificates, current ones only
@@ -225,8 +281,8 @@ type ledger struct {
 	// whole holds the sources whose last list is current and complete, so that
 	// what is not on it does not exist. Keyed by node and collector.
 	whole map[[2]string]bool
-	// certReports holds the last certificate report of a node while it is
-	// current.
+	// certReports holds the last certificate report of a node while it is current
+	// and says when it was captured.
 	certReports map[string]graph.SourceRecord
 }
 
@@ -244,8 +300,11 @@ func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledg
 	for i := range l.services {
 		l.byID[l.services[i].ID] = &l.services[i]
 	}
-	for _, c := range services.CoverageOf(nodes, snap) {
-		l.whole[[2]string{c.NodeID, c.Source}] = c.Status == services.CoverageFresh
+	lists := services.ListsOf(nodes, snap)
+	for _, n := range nodes {
+		for _, source := range []string{services.SourceUnits, services.SourceContainers} {
+			l.whole[[2]string{n.ID, source}] = lists.Whole(n.ID, source)
+		}
 	}
 	for _, e := range snap.Edges {
 		if e.Rel == "runs_on" || (e.ExpiresAt != nil && now.After(*e.ExpiresAt)) {
@@ -261,6 +320,12 @@ func (l *ledger) link(e graph.EdgeRecord) {
 	l.linksOf[e.From] = append(l.linksOf[e.From], len(l.links))
 	l.linksOf[e.To] = append(l.linksOf[e.To], len(l.links))
 	l.links = append(l.links, e)
+}
+
+// watches reports that the node of an incident is not disabled.
+func (l *ledger) watches(inc *store.Incident) bool {
+	_, watched := l.nodeNames[inc.NodeID]
+	return watched
 }
 
 // gone reports that a complete list no longer has the unit, container or

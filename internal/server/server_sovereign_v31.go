@@ -410,6 +410,10 @@ func (s *Server) handleNodeAssessment(w http.ResponseWriter, r *http.Request, p 
 	}
 }
 
+// handleCloudAdopt keeps a record that names a service. It signs nothing: that
+// takes the hash of what the operator was shown (/api/services/declare), and
+// until then the record is listed as pending. A record that exists is returned
+// as it is.
 func (s *Server) handleCloudAdopt(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))

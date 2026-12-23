@@ -699,6 +699,13 @@ func (s *Store) buildNodeCascadeLocked(nodeID string, mutate bool) (NodeCascadeR
 		delete(s.state.SSHGuardRetirements, nodeID)
 	}
 
+	// Step 17d3: what was signed about its services. Left behind, a node
+	// enrolled again under the same id would be judged by the machine before it.
+	// Not counted either.
+	if mutate {
+		s.state.ServiceLedger = s.state.ServiceLedger.withoutNode(nodeID)
+	}
+
 	// Step 17e: the node's line client templates. They outlive a silent node
 	// on purpose, so nothing else removes them; left behind, a subscription
 	// could still offer a deleted node's endpoint. Not counted: they are a

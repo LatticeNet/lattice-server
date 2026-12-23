@@ -56,7 +56,7 @@ func TestCoreStateIsWhatTheListProves(t *testing.T) {
 		if tc.stale {
 			expires, status = now.Add(-time.Minute), graph.StatusUnknown
 		}
-		snap := graph.NodeSnapshot{Sources: []graph.SourceRecord{{NodeID: "n", Collector: "units", Status: status, ObservedAt: now, ExpiresAt: expires}}}
+		snap := graph.NodeSnapshot{Sources: []graph.SourceRecord{{Count: graph.Count{Seq: 1, Row: 1}, NodeID: "n", Collector: "units", Status: status, ObservedAt: now, CapturedAt: now, ExpiresAt: expires}}}
 		for _, r := range tc.rows {
 			id := "service:n/" + r.path
 			labels := map[string]string{"supervisor": r.supervisor, "exe": "sing-box"}

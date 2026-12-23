@@ -11,13 +11,15 @@ import (
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
+	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/sshguard"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
 // attentionFleet is a server that watches 44 nodes with 100 services and 5
-// certificates each. Every node has an SSH gate that was armed several times,
+// certificates each. Every service is declared and every node has a baseline.
+// Every node has an SSH gate that was armed several times,
 // because the approvals carry whole plans and are read on every evaluation.
 func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 	tb.Helper()
@@ -70,8 +72,8 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 		}}); err != nil {
 			tb.Fatal(err)
 		}
-		units := model.FactBatch{NodeID: nodeID, Collector: "units", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
-		certs := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400}
+		units := model.FactBatch{NodeID: nodeID, Collector: "units", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now}
+		certs := model.FactBatch{NodeID: nodeID, Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now}
 		for i := range 100 {
 			name := fmt.Sprintf("job-%03d.service", i)
 			id := "service:" + nodeID + "/systemd/" + name
@@ -85,7 +87,7 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 			units.Facts = append(units.Facts,
 				model.GraphFact{Entity: id, Key: "service.state", Value: json.RawMessage(state)},
 				model.GraphFact{Entity: id, Key: "service.spec", Value: json.RawMessage(`{"supervisor":"systemd","origin":"local","enabled":"enabled"}`)},
-				model.GraphFact{Entity: id, Key: "service.listen", Value: json.RawMessage(`{"ports":["tcp/127.0.0.1:7001","tcp/[::1]:7001"]}`)})
+				model.GraphFact{Entity: id, Key: "service.listen", Value: json.RawMessage(`{"ports":["tcp/0.0.0.0:7001","tcp/[::1]:7001"]}`)})
 		}
 		for i := range 5 {
 			id := fmt.Sprintf("cert:%s/lineage/certbot/site-%d.example", nodeID, i)
@@ -94,10 +96,42 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 			certs.Facts = append(certs.Facts, model.GraphFact{Entity: id, Key: "tls.cert", Value: json.RawMessage(
 				fmt.Sprintf(`{"dns_names":["site-%d.example"],"not_before":%q,"not_after":%q}`, i, now.Format(time.RFC3339), now.Add(90*24*time.Hour).Format(time.RFC3339)))})
 		}
+		// Only what two reports agree about can be signed.
+		earlier := units
+		earlier.ObservedAt = now.Add(-time.Minute)
+		ingest(earlier)
 		ingest(units)
 		ingest(certs)
+		ingest(model.FactBatch{NodeID: nodeID, Collector: "containers", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now})
+		signFleetNode(tb, srv, nodeID)
 	}
 	return srv, now
+}
+
+// signFleetNode declares all services of a node, those that do not run included,
+// and signs its baseline.
+func signFleetNode(tb testing.TB, srv *Server, nodeID string) {
+	tb.Helper()
+	host := srv.serviceHost()
+	yes := func(string) bool { return true }
+	signer := services.Signer{Name: "admin", May: yes, MayRead: yes, Now: srv.now()}
+	report, err := services.List(tb.Context(), host, func(id string) bool { return id == nodeID }, services.Query{})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	items := []services.SignItem{}
+	for _, s := range report.Services {
+		items = append(items, services.SignItem{ID: s.ID, ObservedHash: s.ObservedHash})
+	}
+	if _, err := services.Declare(tb.Context(), host, signer, items, nil, nil); err != nil {
+		tb.Fatal(err)
+	}
+	if report, err = services.List(tb.Context(), host, func(id string) bool { return id == nodeID }, services.Query{}); err != nil {
+		tb.Fatal(err)
+	}
+	if _, _, refused, err := services.SignBaseline(tb.Context(), host, signer, nodeID, report.Baselines[0].Hash); refused != "" || err != nil {
+		tb.Fatalf("baseline of %s: %s %v", nodeID, refused, err)
+	}
 }
 
 func (s *Server) evaluateAttentionNow(now time.Time) {
@@ -119,6 +153,9 @@ func TestAttentionEvaluationStaysBelow200ms(t *testing.T) {
 	srv, now := attentionFleet(t)
 	if states := srv.attentionControls(srv.store.Nodes(), now); len(states) != 88 || states[0].State != attention.ControlPresent {
 		t.Fatalf("the gates are not looked at: %+v", states[:1])
+	}
+	if l := srv.store.ServiceLedger(); len(l.Declarations) != 4400 || len(l.Baselines) != 44 {
+		t.Fatalf("%d declarations and %d baselines", len(l.Declarations), len(l.Baselines))
 	}
 	if raceDetector {
 		srv.evaluateAttentionNow(now)

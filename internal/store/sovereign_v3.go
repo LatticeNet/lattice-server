@@ -59,6 +59,10 @@ type RekeyNodeResult struct {
 	NewID       string `json:"new_id"`
 	Slug        string `json:"slug"`
 	DisplayName string `json:"display_name"`
+	// IncidentsErr says that the node has its new id and that its incidents and
+	// maintenance windows could not be stored under it. They are in memory; a restart before the next write
+	// of each reads the old id.
+	IncidentsErr error `json:"-"`
 }
 
 // RekeyNode atomically migrates a node's primary key from oldID to newID across
@@ -182,6 +186,7 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		v.NodeID = newID
 		staged.SSHGuardRetirements[newID] = v
 	}
+	staged.ServiceLedger = staged.ServiceLedger.rekeyNode(oldID, newID)
 	if v, ok := staged.NodeOfflineAlerts[oldID]; ok {
 		delete(staged.NodeOfflineAlerts, oldID)
 		staged.NodeOfflineAlerts[newID] = v
@@ -492,15 +497,17 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		}
 		_ = s.runtimeBoltHot.RekeyNodeHotRecords(oldID, newID, moved)
 	}
+	incidentsErr := s.rekeyIncidentsLocked(oldID, newID)
 	if ts, ok := s.metricsPersistedAt[oldID]; ok {
 		delete(s.metricsPersistedAt, oldID)
 		s.metricsPersistedAt[newID] = ts
 	}
 	return RekeyNodeResult{
-		OldID:       oldID,
-		NewID:       newID,
-		Slug:        moved.Slug,
-		DisplayName: moved.DisplayName,
+		OldID:        oldID,
+		NewID:        newID,
+		Slug:         moved.Slug,
+		DisplayName:  moved.DisplayName,
+		IncidentsErr: incidentsErr,
 	}, nil
 }
 

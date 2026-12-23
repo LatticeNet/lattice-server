@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,10 +177,10 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 	if err := st.UpsertDeclaredFact(ctx, "listener:node-hk/udp/37443", "socket.skmem", json.RawMessage(`{"rb":16777216,"tb":16777216}`), "plan:p1"); err != nil {
 		t.Fatalf("UpsertDeclaredFact: %v", err)
 	}
-	// Missing observed triggers drift(missing_observed).
+	// Nothing observed says nothing.
 	drifts, err := st.QueryDrift(ctx, "")
-	if err != nil || len(drifts) != 1 || drifts[0].Reason != "missing_observed" {
-		t.Fatalf("expected missing_observed drift, got %+v err=%v", drifts, err)
+	if err != nil || len(drifts) != 0 {
+		t.Fatalf("nothing was observed, got %+v err=%v", drifts, err)
 	}
 
 	// Observed differs (212992 instead of 16777216) -> drift(mismatch).
@@ -220,11 +221,19 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 		t.Fatalf("expected zero drift when matched, got %+v err=%v", drifts, err)
 	}
 
-	// Observed expires -> drift(expired).
+	// A value that differed is no drift any more once it has expired.
+	if _, err := st.IngestFactBatch(ctx, model.FactBatch{
+		NodeID: "node-hk", Collector: "sockmem", Schema: model.GraphSchemaV1, Hash: "h-small-again", TTLSec: 60,
+		Facts: []model.GraphFact{{Entity: "listener:node-hk/udp/37443", Key: "socket.skmem", Value: json.RawMessage(`{"rb":1,"tb":1}`)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if drifts, err = st.QueryDrift(ctx, ""); err != nil || len(drifts) != 1 {
+		t.Fatalf("a fresh difference: %+v err=%v", drifts, err)
+	}
 	now = now.Add(90 * time.Second)
-	drifts, err = st.QueryDrift(ctx, "listener:node-hk/udp/37443")
-	if err != nil || len(drifts) != 1 || drifts[0].Reason != "expired" {
-		t.Fatalf("expected expired drift, got %+v err=%v", drifts, err)
+	if drifts, err = st.QueryDrift(ctx, ""); err != nil || len(drifts) != 0 {
+		t.Fatalf("an expired difference: %+v err=%v", drifts, err)
 	}
 
 	// Older month + separate basis must not be summed together with 2026-12 declared.
@@ -288,8 +297,8 @@ func TestDriftDetectionAndCostLines(t *testing.T) {
 	if err != nil || len(noCostSum.CostTotals) != 0 || noCostSum.CostPeriod != "" {
 		t.Fatalf("Summary with includeCosts=false leaked costs: %+v err=%v", noCostSum, err)
 	}
-	if sum.DriftCount != 1 {
-		t.Fatalf("Summary drift count expected 1, got %d", sum.DriftCount)
+	if sum.DriftCount != 0 {
+		t.Fatalf("Summary counts %d differences, and the only observed value has expired", sum.DriftCount)
 	}
 }
 
@@ -343,5 +352,77 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 	}
 	if err := json.Unmarshal(recEnt.Body.Bytes(), &entResp); err != nil || len(entResp.Entities) != 1 {
 		t.Fatalf("unexpected entities response: %s (%v)", recEnt.Body.String(), err)
+	}
+}
+
+func TestAProjectionRefusesAFactKeyNobodyRegistered(t *testing.T) {
+	st := openTestGraph(t, nil)
+	ctx := context.Background()
+	node := []model.GraphEntity{{ID: "node:a", Kind: "node", Name: "a"}}
+	role := model.GraphFact{Entity: "node:a", Key: "node.role", Value: json.RawMessage(`"vps"`)}
+	if err := st.UpsertProjectedEntities(ctx, "projection:test", node, []model.GraphFact{role}); err != nil {
+		t.Fatal(err)
+	}
+	err := st.UpsertProjectedEntities(ctx, "projection:test", nil, []model.GraphFact{role, {Entity: "node:a", Key: "node.mood", Value: json.RawMessage(`"good"`)}})
+	if err == nil || !strings.Contains(err.Error(), "node.mood") {
+		t.Fatalf("err = %v, want one that names the key", err)
+	}
+	entities, err := st.QueryEntities(ctx, "node", "", "", 10)
+	facts, factErr := st.QueryFacts(ctx, "", "", 10)
+	if err != nil || factErr != nil || len(entities) != 1 || len(facts) != 1 {
+		t.Fatalf("the refused projection changed the rows: %+v %+v", entities, facts)
+	}
+}
+
+func TestABatchIsNewByItsCaptureTime(t *testing.T) {
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "graph.db")
+	st, err := Open(path, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The table as the server before this one made it, with a row in it.
+	for _, column := range []string{"captured_at", "previous_at"} {
+		if _, err := st.db.Exec(`ALTER TABLE collector_state DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.Exec(`INSERT INTO collector_state VALUES ('agent:n/units', 'n', 'units', 's', 'h0', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if st, err = Open(path, func() time.Time { return now }); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	start := now
+	for _, tc := range []struct {
+		name             string
+		arrives, capture time.Duration
+		hash             string
+		hashOnly         bool
+		taken            bool
+	}{
+		{name: "the first", capture: 0, hash: "a", taken: true},
+		{name: "again", arrives: time.Minute, capture: 0, hash: "a"},
+		{name: "again, by its hash", arrives: time.Minute, capture: 0, hash: "a", hashOnly: true},
+		{name: "older, with something else", arrives: time.Minute, capture: -time.Second, hash: "b"},
+		{name: "newer and unchanged", arrives: 2 * time.Minute, capture: time.Minute, hash: "a", hashOnly: true, taken: true},
+		{name: "the stored one has not expired", arrives: 7 * time.Minute, capture: 0, hash: "b"},
+		{name: "a clock set back", arrives: 7*time.Minute + time.Second, capture: -time.Hour, hash: "b", taken: true},
+		{name: "and it goes on", arrives: 8 * time.Minute, capture: -59 * time.Minute, hash: "c", taken: true},
+	} {
+		now = start.Add(tc.arrives)
+		b := model.FactBatch{NodeID: "n", Collector: "units", Schema: model.GraphSchemaV1, Hash: tc.hash, HashOnly: tc.hashOnly, TTLSec: 300, ObservedAt: start.Add(tc.capture)}
+		if _, err := st.IngestFactBatch(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st.NodeSnapshot(t.Context(), []string{"n"})
+		if err != nil || len(snap.Sources) != 1 {
+			t.Fatalf("%s: %+v %v", tc.name, snap.Sources, err)
+		}
+		if got := snap.Sources[0]; (got.ObservedAt.Equal(now) && got.CapturedAt.Equal(b.ObservedAt)) != tc.taken {
+			t.Errorf("%s: arrived %s captured %s, taken should be %v", tc.name, got.ObservedAt, got.CapturedAt, tc.taken)
+		}
 	}
 }

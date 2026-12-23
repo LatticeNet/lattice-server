@@ -104,7 +104,7 @@ func (s *Server) incidentVisibleTo(p principal, inc store.Incident) bool {
 func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store.Incident {
 	scopes := []string{"node:read"}
 	switch inc.Kind {
-	case EventServiceFailed, EventServiceCrashLoop, EventCertRenewalFailing, EventServiceDown:
+	case EventServiceFailed, EventServiceCrashLoop, EventCertRenewalFailing, EventServiceDown, EventLedgerDrift, EventExposureUnexpected:
 	case EventControlLost:
 		scopes = []string{"sshguard:read", "network:plan"}
 		if !strings.HasSuffix(inc.Key, "/"+attentionKnockGate) {

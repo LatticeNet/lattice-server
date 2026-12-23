@@ -459,7 +459,8 @@ func (s *Store) PutIncidents(rows ...Incident) error {
 // rekeyIncidentsLocked moves the incidents of a node to its new id, the resolved
 // ones too: a problem that is back within the flap window is found by its key.
 // What the phone was told, who acknowledged it and what is owed stay as they
-// are, so the new id is no news. As in PutIncidents, memory has the change also
+// are, so the new id is no news. The maintenance windows that name the node move in
+// the same write, or what they hold would be sent. As in PutIncidents, memory has the change also
 // when the disk write fails.
 func (s *Store) rekeyIncidentsLocked(oldID, newID string) error {
 	b := s.incidentBookLocked()
@@ -467,6 +468,13 @@ func (s *Store) rekeyIncidentsLocked(oldID, newID string) error {
 	for _, inc := range b.incidents {
 		if inc.NodeID == oldID {
 			w.putIncidents = append(w.putIncidents, rekeyedIncident(cloneIncident(inc), oldID, newID))
+		}
+	}
+	for _, mw := range b.windows {
+		if i := slices.Index(mw.NodeIDs, oldID); i >= 0 {
+			mw = cloneMaintenanceWindow(mw)
+			mw.NodeIDs[i] = newID
+			w.putWindows = append(w.putWindows, mw)
 		}
 	}
 	err := s.commitIncidentsLocked(w)

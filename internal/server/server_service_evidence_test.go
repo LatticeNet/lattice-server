@@ -382,6 +382,41 @@ func TestARekeyCarriesOpenIncidents(t *testing.T) {
 
 // A state file whose directory cannot be synced has the change: a restart reads
 // it. The caller is told so, and the audit has it.
+// A node that gets its new id during maintenance is still under maintenance.
+func TestARekeyKeepsTheNodeUnderMaintenance(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", listening("web.service", "tcp/*:80"))
+	f.containers("node-a")
+	f.minutes(2)
+	f.signBaseline("node-a")
+	now := f.clock.now()
+	window := store.MaintenanceWindow{ID: "mw_1", Name: "move", NodeIDs: []string{"node-b", "node-a"}, StartsAt: now, EndsAt: now.Add(2 * time.Hour), CreatedAt: now, UpdatedAt: now}
+	if err := f.store.PutMaintenanceWindow(window, now); err != nil {
+		t.Fatal(err)
+	}
+	f.units("node-a", listening("web.service", "tcp/*:80", "tcp/*:81"))
+	f.sent("held", f.minutes(3))
+	if len(f.active()) != 1 {
+		t.Fatalf("incidents = %v", f.active())
+	}
+	var out struct {
+		Remapped map[string]string `json:"remapped"`
+	}
+	if status := f.call(http.MethodPost, "/api/nodes/rekey", map[string]string{"old_id": "node-a"}, &out); status != http.StatusOK {
+		t.Fatalf("rekey = %d", status)
+	}
+	f.sent("held under the new id", f.minutes(5))
+	f.restart()
+	f.sent("and after a restart", f.minutes(5))
+	if got, _ := f.store.MaintenanceWindow("mw_1"); !slices.Equal(got.NodeIDs, []string{"node-b", out.Remapped["node-a"]}) {
+		t.Errorf("window = %+v", got)
+	}
+	f.clock.advance(2 * time.Hour)
+	if got := f.minutes(2); len(got) != 1 || !strings.HasPrefix(got[0], "exposure.unexpected: ") {
+		t.Errorf("after the window: %q", got)
+	}
+}
+
 func TestAChangeWithoutASyncedDirectoryIsAnsweredAsStored(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root can open any directory")

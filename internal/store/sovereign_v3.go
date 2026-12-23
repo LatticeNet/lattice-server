@@ -59,8 +59,8 @@ type RekeyNodeResult struct {
 	NewID       string `json:"new_id"`
 	Slug        string `json:"slug"`
 	DisplayName string `json:"display_name"`
-	// IncidentsErr says that the node has its new id and that its incidents could
-	// not be stored under it. They are in memory; a restart before the next write
+	// IncidentsErr says that the node has its new id and that its incidents and
+	// maintenance windows could not be stored under it. They are in memory; a restart before the next write
 	// of each reads the old id.
 	IncidentsErr error `json:"-"`
 }

@@ -77,3 +77,24 @@ func TestConcurrentAccessIsSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRefundAndRetryAfter(t *testing.T) {
+	now := time.Unix(0, 0)
+	l := New(Config{Rate: 0.1, Burst: 2, Now: func() time.Time { return now }})
+	if l.RetryAfter("u") != 0 {
+		t.Fatal("an unknown key may proceed now")
+	}
+	l.Allow("u")
+	l.Refund("u")
+	l.Refund("u")
+	if !l.Allow("u") || !l.Allow("u") || l.Allow("u") {
+		t.Fatal("a refund returns one token and never more than the burst")
+	}
+	if got := l.RetryAfter("u"); got != 10*time.Second {
+		t.Fatalf("RetryAfter = %s, want 10s", got)
+	}
+	now = now.Add(10 * time.Second)
+	if l.RetryAfter("u") != 0 || !l.Allow("u") {
+		t.Fatal("a token should be back after RetryAfter")
+	}
+}

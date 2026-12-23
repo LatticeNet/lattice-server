@@ -156,7 +156,9 @@ func TestTwoFactorFullLifecycle(t *testing.T) {
 	res.Body.Close()
 
 	// --- disable 2FA with a valid code ---
-	code, _ = auth.TOTPCodeAt(enroll.Secret, time.Now().UTC())
+	// The login above spent this step's code, so the next step's is used; the
+	// skew window accepts it early.
+	code, _ = auth.TOTPCodeAt(enroll.Secret, time.Now().UTC().Add(30*time.Second))
 	res = doJSON(t, handler, http.MethodPost, "/api/2fa/totp/disable", `{"code":"`+code+`"}`, cookies, csrf)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("disable: %d", res.StatusCode)

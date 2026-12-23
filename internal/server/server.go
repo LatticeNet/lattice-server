@@ -781,7 +781,7 @@ func New(opts Options) (*Server, error) {
 		webhookFireLimiter: ratelimit.New(ratelimit.Config{Rate: 10.0 / 60.0, Burst: 10}),
 		// Second-factor guesses are throttled PER USER (keyed on user id, not IP)
 		// so the guess budget cannot be widened by rotating source addresses.
-		totpLimiter: ratelimit.New(ratelimit.Config{Rate: 5.0 / 3600.0, Burst: 5}),
+		totpLimiter: ratelimit.New(ratelimit.Config{Rate: 5.0 / 3600.0, Burst: 5, TTL: time.Hour}),
 		// Agents poll on an interval; allow generous but bounded throughput.
 		agentLimiter: ratelimit.New(ratelimit.Config{Rate: 10, Burst: 40}),
 		// Per-source failures dedup within a 1-minute window; a shared global
@@ -2680,57 +2680,6 @@ func (s *Server) handle2FAActivate(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "2fa.activate", Decision: "allow"})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// handle2FADisable turns 2FA off after verifying a current code or recovery code,
-// wiping the secret and recovery hashes.
-func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request, p principal) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
-		return
-	}
-	if p.viaBearer {
-		writeError(w, http.StatusForbidden, errors.New("2fa management requires an interactive session"))
-		return
-	}
-	var req struct {
-		Code string `json:"code"`
-	}
-	if !decodeClientJSON(w, r, &req) {
-		return
-	}
-	user, ok := s.store.User(p.ActorID)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, errors.New("unknown user"))
-		return
-	}
-	if !user.TOTPEnabled {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-		return
-	}
-	verified := auth.ValidateTOTP(user.TOTPSecret, req.Code, time.Now().UTC())
-	if !verified {
-		consumed, err := s.store.ConsumeRecoveryCode(user.ID, req.Code)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		verified = consumed
-	}
-	if !verified {
-		writeError(w, http.StatusUnauthorized, errors.New("invalid code"))
-		return
-	}
-	user.TOTPEnabled = false
-	user.TOTPSecret = ""
-	user.RecoveryCodeHashes = nil
-	user.SecurityEpoch++
-	if err := s.store.UpsertUser(user); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "2fa.disable", Decision: "allow"})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

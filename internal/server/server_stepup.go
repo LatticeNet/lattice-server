@@ -2,7 +2,10 @@ package server
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -39,20 +42,7 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p 
 		writeError(w, http.StatusForbidden, errors.New("an authenticator passcode must be enabled before passcode step-up"))
 		return
 	}
-	step, ok := auth.ValidateTOTPStep(user.TOTPSecret, req.Code, s.now())
-	if !ok {
-		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "security.step_up", Decision: "deny", Reason: "invalid second factor"})
-		writeError(w, http.StatusUnauthorized, errors.New("invalid second factor"))
-		return
-	}
-	advanced, err := s.store.AdvanceTOTPStep(user.ID, step)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !advanced {
-		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "security.step_up", Decision: "deny", Reason: "replayed second factor"})
-		writeError(w, http.StatusUnauthorized, errors.New("invalid second factor"))
+	if !s.requireSessionCode(w, r, p, user, req.Code, "security.step_up", false) {
 		return
 	}
 	grant, expiresAt, err := s.issueStepUpGrant(p)
@@ -62,6 +52,101 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request, p 
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "security.step_up", Decision: "allow", Reason: "totp"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grant": grant, "expires_at": expiresAt})
+}
+
+// requireSessionCode checks a second-factor code sent from inside a session. A
+// passcode works once: its time step is advanced as at login. A recovery code
+// is accepted only where the caller says so. Failures share the per-user budget
+// of the login path; once it is spent every code answers 429 with Retry-After,
+// the right one included, and the operator gets one message an hour. Login with
+// a right code and passkey step-up do not draw on the budget, so neither closes.
+func (s *Server) requireSessionCode(w http.ResponseWriter, r *http.Request, p principal, user model.User, code, action string, allowRecovery bool) bool {
+	key := "totp:" + user.ID
+	deny := func(status int, reason, message string) bool {
+		if emit, suppressed, _ := s.authFailAuditThrottle.Allow("session-code|"+action+"|"+reason+"|"+user.ID, s.now()); emit {
+			ev := model.AuditEvent{ID: id.New("audit"), Action: action, Decision: "deny", Reason: reason, Metadata: map[string]string{"source_ip": s.clientIP(r)}}
+			if suppressed > 0 {
+				ev.Metadata["suppressed_repeats"] = strconv.Itoa(suppressed)
+			}
+			s.recordPrincipalAudit(p, ev)
+		}
+		if status == http.StatusTooManyRequests {
+			wait := int(math.Ceil(s.totpLimiter.RetryAfter(key).Seconds()))
+			w.Header().Set("Retry-After", strconv.Itoa(max(wait, 1)))
+		}
+		writeError(w, status, errors.New(message))
+		return false
+	}
+	if !s.totpLimiter.Allow(key) {
+		return deny(http.StatusTooManyRequests, "second factor attempt limit exceeded", "too many second factor attempts; try again later")
+	}
+	ok := false
+	if step, valid := auth.ValidateTOTPStep(user.TOTPSecret, code, s.now()); valid {
+		advanced, err := s.store.AdvanceTOTPStep(user.ID, step)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return false
+		}
+		ok = advanced
+	} else if allowRecovery {
+		consumed, err := s.store.ConsumeRecoveryCode(user.ID, code)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return false
+		}
+		ok = consumed
+	}
+	if ok {
+		s.totpLimiter.Refund(key)
+		return true
+	}
+	// The failure that spends the last attempt sends the message. Its own key
+	// takes the whole hourly budget at once, which makes it one an hour.
+	if s.totpLimiter.RetryAfter(key) > 0 && s.totpLimiter.AllowN("totp-notice:"+user.ID, 5) {
+		s.emitNotify("🔐 2FA attempt limit", fmt.Sprintf("user %s hit the 2FA attempt limit in a signed-in session (last attempt from %s)", user.Username, s.clientIP(r)))
+	}
+	return deny(http.StatusUnauthorized, "invalid second factor", "invalid second factor")
+}
+
+// handle2FADisable turns 2FA off after verifying a current code or recovery code,
+// wiping the secret and recovery hashes.
+func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	if p.viaBearer {
+		writeError(w, http.StatusForbidden, errors.New("2fa management requires an interactive session"))
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	user, ok := s.store.User(p.ActorID)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, errors.New("unknown user"))
+		return
+	}
+	if !user.TOTPEnabled {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if !s.requireSessionCode(w, r, p, user, req.Code, "2fa.disable", true) {
+		return
+	}
+	user.TOTPEnabled = false
+	user.TOTPSecret = ""
+	user.RecoveryCodeHashes = nil
+	user.SecurityEpoch++
+	if err := s.store.UpsertUser(user); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "2fa.disable", Decision: "allow"})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) issueStepUpGrant(p principal) (string, time.Time, error) {

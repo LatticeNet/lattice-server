@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -16,7 +17,7 @@ type SourceRecord struct {
 	ObservedAt time.Time // when it arrived
 	ExpiresAt  time.Time
 	// CapturedAt is when the agent looked, by its own clock. It is zero for an
-	// agent that does not say.
+	// agent that does not say, and when such a report came after this one.
 	CapturedAt time.Time
 }
 
@@ -57,9 +58,14 @@ FROM entity WHERE id >= ? AND id < ? ORDER BY id, source`, from, to); err != nil
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot entities of %s: %w", nodeID, err)
 			}
 			if out.Facts, err = appendRows(ctx, tx, out.Facts, func(rows *sql.Rows) (FactRecord, error) {
-				return scanFact(rows, nowUnix)
+				var previous string
+				f, err := scanFact(rows, nowUnix, &previous)
+				if previous != "" && f.Status == StatusFresh {
+					f.Previous = json.RawMessage(previous)
+				}
+				return f, err
 			}, `
-SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at
+SELECT entity, fact_key, origin, source, value_json, observed_at, expires_at, previous_json
 FROM fact_current WHERE entity >= ? AND entity < ? ORDER BY entity, fact_key, origin, source`, from, to); err != nil {
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot facts of %s: %w", nodeID, err)
 			}

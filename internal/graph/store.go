@@ -178,6 +178,9 @@ type FactRecord struct {
 	Value      json.RawMessage `json:"value,omitempty"`
 	ObservedAt time.Time       `json:"observed_at"`
 	ExpiresAt  *time.Time      `json:"expires_at,omitempty"`
+	// Previous is the value in the report before, when that one was in a row with
+	// this one. Only NodeSnapshot reads it, and only for keptFacts.
+	Previous json.RawMessage `json:"-"`
 }
 
 // DriftRecord is an entity/key pair whose fresh observed value differs from the
@@ -282,8 +285,10 @@ func (s *Store) DeleteNodeCascade(ctx context.Context, nodeID string) error {
 	srcPrefix := "agent:" + nodeID + "/%"
 	likeSubtree := "%:" + nodeID + "/%"
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM collector_state WHERE node_id = ?`, nodeID); err != nil {
-		return err
+	for _, stmt := range []string{`DELETE FROM collector_state WHERE node_id = ?`, `DELETE FROM capture_order WHERE node_id = ?`} {
+		if _, err := tx.ExecContext(ctx, stmt, nodeID); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM fact_current WHERE entity = ? OR entity LIKE ? OR source LIKE ?`, nodeEntity, likeSubtree, srcPrefix); err != nil {
 		return err
@@ -327,6 +332,15 @@ CREATE TABLE IF NOT EXISTS collector_state (
 );
 CREATE INDEX IF NOT EXISTS idx_collector_node ON collector_state(node_id, collector);
 
+CREATE TABLE IF NOT EXISTS capture_order (
+	node_id      TEXT NOT NULL,
+	collector    TEXT NOT NULL,
+	known        INTEGER NOT NULL,
+	candidate    INTEGER NOT NULL,
+	candidate_at INTEGER NOT NULL,
+	PRIMARY KEY (node_id, collector)
+);
+
 CREATE TABLE IF NOT EXISTS entity (
 	id          TEXT NOT NULL,
 	source      TEXT NOT NULL,
@@ -368,6 +382,7 @@ CREATE TABLE IF NOT EXISTS fact_current (
 	value_json  TEXT NOT NULL,
 	observed_at INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL,
+	previous_json TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (entity, fact_key, origin, source)
 );
 CREATE INDEX IF NOT EXISTS idx_fact_entity ON fact_current(entity);
@@ -390,17 +405,7 @@ CREATE INDEX IF NOT EXISTS idx_cost_period ON cost_line(period, currency);
 	if err != nil {
 		return fmt.Errorf("graph: migrate: %w", err)
 	}
-	// A server without the column leaves it alone and at its default.
-	var has int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('collector_state') WHERE name = 'captured_at'`).Scan(&has); err != nil {
-		return fmt.Errorf("graph: read columns: %w", err)
-	}
-	if has == 0 {
-		if _, err := db.Exec(`ALTER TABLE collector_state ADD COLUMN captured_at INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("graph: add captured_at: %w", err)
-		}
-	}
-	return nil
+	return addColumns(db)
 }
 
 // entityBelongsToNode enforces node isolation on agent-originated writes: a
@@ -544,11 +549,9 @@ func ValidateFactBatch(batch model.FactBatch) error {
 // Ack.Skipped=true. A hash-only batch against a missing or mismatched stored
 // hash returns Ack.NeedsFull=true so the agent resends the full snapshot.
 //
-// What identifies a report is when the agent captured it, not when it arrived. A
-// batch that is captured no later than the stored one was delivered twice or
-// held up on the way: it changes nothing, its expiry included. An older one is
-// taken again once the stored one has expired, because then the clock of the
-// node was set back.
+// What identifies a report is when the agent captured it, not when it arrived;
+// see captureOrder.place for one that is not the latest. A batch that changes
+// nothing does not extend the expiry either.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
 	if err := ValidateFactBatch(batch); err != nil {
 		return model.FactBatchAck{}, err
@@ -566,11 +569,11 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		storedHash                    string
-		storedExpires, storedCaptured int64
+		storedHash                     string
+		storedObserved, storedCaptured int64
 	)
-	err = tx.QueryRowContext(ctx, `SELECT last_hash, expires_at, captured_at FROM collector_state WHERE source = ?`, source).
-		Scan(&storedHash, &storedExpires, &storedCaptured)
+	err = tx.QueryRowContext(ctx, `SELECT last_hash, observed_at, captured_at FROM collector_state WHERE source = ?`, source).
+		Scan(&storedHash, &storedObserved, &storedCaptured)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
@@ -583,19 +586,49 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		}, nil
 	}
 
-	captured := int64(0)
+	replaced := ""
+	if other, ok := replacedCollectors[batch.Collector]; ok {
+		replaced = fmt.Sprintf("agent:%s/%s", batch.NodeID, other)
+	}
+	var valid int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM collector_state WHERE source IN (?, ?) AND expires_at >= ?`, source, replaced, now.Unix()).Scan(&valid); err != nil {
+		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
+	}
+	order, err := readCaptureOrder(ctx, tx, batch.NodeID, batch.Collector)
+	if err != nil {
+		return model.FactBatchAck{}, err
+	}
+	captured, ttl := int64(0), time.Duration(ttlSec)*time.Second
 	if !batch.ObservedAt.IsZero() {
 		captured = batch.ObservedAt.UnixMilli()
-		if captured == storedCaptured || captured < storedCaptured && now.Unix() <= storedExpires {
-			return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
-		}
 	}
+	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0)
+	if err := order.store(ctx, tx, batch.NodeID, batch.Collector); err != nil {
+		return model.FactBatchAck{}, err
+	}
+	switch place {
+	case placeInterrupt:
+		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET captured_at = 0 WHERE source IN (?, ?)`, source, replaced); err != nil {
+			return model.FactBatchAck{}, err
+		}
+		fallthrough
+	case placeSkip:
+		if err := tx.Commit(); err != nil {
+			return model.FactBatchAck{}, err
+		}
+		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
+	case placeDoubt:
+		expires = observed.Add(-time.Second)
+	}
+	// The stored report is the one before this one, and not long before it.
+	follows := place == placeInOrder && captured != 0 && storedCaptured != 0 &&
+		captured-storedCaptured <= 2*ttl.Milliseconds() && now.Sub(time.Unix(storedObserved, 0)) <= 2*ttl
 
 	// Before the unchanged-hash shortcut: an agent that was rolled back and
 	// upgraded again may resend the snapshot the server already holds.
-	if other, ok := replacedCollectors[batch.Collector]; ok {
-		if err := deleteSource(ctx, tx, fmt.Sprintf("agent:%s/%s", batch.NodeID, other)); err != nil {
-			return model.FactBatchAck{}, fmt.Errorf("graph: retire collector %s: %w", other, err)
+	if replaced != "" {
+		if err := deleteSource(ctx, tx, replaced); err != nil {
+			return model.FactBatchAck{}, fmt.Errorf("graph: retire %s: %w", replaced, err)
 		}
 	}
 
@@ -612,7 +645,10 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		if _, err := tx.ExecContext(ctx, `UPDATE edge SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
 			return model.FactBatchAck{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE fact_current SET observed_at = ?, expires_at = ? WHERE source = ? AND origin = ?`, obsUnix, expUnix, source, OriginObserved); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE fact_current SET observed_at = ?, expires_at = ?,
+	previous_json = CASE WHEN ? AND fact_key IN `+keptFacts+` THEN value_json ELSE '' END
+WHERE source = ? AND origin = ?`, obsUnix, expUnix, follows, source, OriginObserved); err != nil {
 			return model.FactBatchAck{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -623,6 +659,13 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 			Skipped:    true,
 			StoredHash: storedHash,
 		}, nil
+	}
+
+	previous := map[factID]string{}
+	if follows {
+		if previous, err = readKeptFacts(ctx, tx, source); err != nil {
+			return model.FactBatchAck{}, err
+		}
 	}
 
 	// Replace this collector's owned slice cleanly so vanished listeners or edges disappear.
@@ -691,15 +734,15 @@ ON CONFLICT(from_id, rel, to_id, seq, source) DO UPDATE SET
 
 	for _, f := range batch.Facts {
 		expUnix := defaultExpUnix
-		if f.TTLSec > 0 {
+		if f.TTLSec > 0 && place != placeDoubt {
 			expUnix = observed.Add(time.Duration(clampTTLSec(f.TTLSec)) * time.Second).Unix()
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at, previous_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(entity, fact_key, origin, source) DO UPDATE SET
-	value_json=excluded.value_json, observed_at=excluded.observed_at, expires_at=excluded.expires_at
-`, f.Entity, f.Key, OriginObserved, source, string(f.Value), obsUnix, expUnix); err != nil {
+	value_json=excluded.value_json, observed_at=excluded.observed_at, expires_at=excluded.expires_at, previous_json=excluded.previous_json
+`, f.Entity, f.Key, OriginObserved, source, string(f.Value), obsUnix, expUnix, previous[factID{f.Entity, f.Key}]); err != nil {
 			return model.FactBatchAck{}, err
 		}
 	}
@@ -1038,14 +1081,14 @@ LIMIT ?`
 	return out, rows.Err()
 }
 
-func scanFact(rows *sql.Rows, nowUnix int64) (FactRecord, error) {
+func scanFact(rows *sql.Rows, nowUnix int64, more ...any) (FactRecord, error) {
 	var (
 		rec     FactRecord
 		valJSON string
 		obsUnix int64
 		expUnix int64
 	)
-	if err := rows.Scan(&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix); err != nil {
+	if err := rows.Scan(append([]any{&rec.Entity, &rec.Key, &rec.Origin, &rec.Source, &valJSON, &obsUnix, &expUnix}, more...)...); err != nil {
 		return FactRecord{}, err
 	}
 	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()

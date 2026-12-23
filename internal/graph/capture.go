@@ -1,0 +1,144 @@
+package graph
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// A batch is identified by when the agent captured it, by the clock of the node.
+// That clock can be set back, and a batch can be held up on its way, and one old
+// capture alone looks the same in both cases. Two of them tell: after a clock was
+// set back every batch is old, and they rise as they arrive.
+
+// captureOrder is what is known about the captures of one node and collector.
+// It outlives the rows of the collector, and collectors that replace each other
+// share it.
+type captureOrder struct {
+	known int64 // the last capture that counted, in milliseconds
+	// candidate is an older capture that arrived since then, at candidateAt. The
+	// next one that rises with it starts a new order.
+	candidate, candidateAt int64
+}
+
+// placement is what becomes of a batch.
+type placement int
+
+const (
+	placeSkip    placement = iota // it changes nothing
+	placeInOrder                  // it is the latest
+	placeRestart                  // the latest of a new order
+	// placeDoubt: it is shown, because nothing better is there, and stored as
+	// expired, so that every reader takes it for unknown.
+	placeDoubt
+	// placeInterrupt: it does not say when it was captured. The rows stay, and
+	// whoever counts reports in a row starts again.
+	placeInterrupt
+)
+
+// place decides about a batch that arrives now. ttl is how long it is valid, and
+// current says that the stored one still is. All times are in milliseconds.
+func (o *captureOrder) place(captured, now, ttl int64, current bool) placement {
+	switch {
+	case captured == 0 && o.known == 0:
+		return placeInOrder // an agent that never says when
+	case captured == 0 && current:
+		return placeInterrupt
+	case captured == 0:
+		return placeDoubt
+	case captured > o.known:
+		*o = captureOrder{known: captured}
+		return placeInOrder
+	case captured == o.known, captured == o.candidate:
+		return placeSkip
+	}
+	// A clock runs as fast as its batches arrive. Those that were held up do not
+	// keep their distance: they arrive together, or long after each other.
+	rise, gap := captured-o.candidate, now-o.candidateAt
+	if o.candidate != 0 && rise > 0 && gap <= 2*rise && rise <= 2*gap && gap <= 2*ttl {
+		*o = captureOrder{known: captured}
+		return placeRestart
+	}
+	o.candidate, o.candidateAt = captured, now
+	if current {
+		return placeSkip
+	}
+	return placeDoubt
+}
+
+// captureFamily names a collector and the one it replaces alike.
+func captureFamily(collector string) string {
+	if other, ok := replacedCollectors[collector]; ok {
+		return min(collector, other)
+	}
+	return collector
+}
+
+func readCaptureOrder(ctx context.Context, tx *sql.Tx, nodeID, collector string) (captureOrder, error) {
+	var o captureOrder
+	err := tx.QueryRowContext(ctx, `SELECT known, candidate, candidate_at FROM capture_order WHERE node_id = ? AND collector = ?`,
+		nodeID, captureFamily(collector)).Scan(&o.known, &o.candidate, &o.candidateAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return o, fmt.Errorf("graph: read capture order: %w", err)
+	}
+	return o, nil
+}
+
+func (o captureOrder) store(ctx context.Context, tx *sql.Tx, nodeID, collector string) error {
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO capture_order (node_id, collector, known, candidate, candidate_at) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(node_id, collector) DO UPDATE SET
+	known=excluded.known, candidate=excluded.candidate, candidate_at=excluded.candidate_at
+`, nodeID, captureFamily(collector), o.known, o.candidate, o.candidateAt)
+	if err != nil {
+		return fmt.Errorf("graph: store capture order: %w", err)
+	}
+	return nil
+}
+
+// keptFacts are the facts whose value in the report before the last one is kept,
+// for what has to hold twice.
+const keptFacts = `('service.listen', 'service.state')`
+
+type factID struct{ entity, key string }
+
+func readKeptFacts(ctx context.Context, tx *sql.Tx, source string) (map[factID]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT entity, fact_key, value_json FROM fact_current WHERE source = ? AND origin = ? AND fact_key IN `+keptFacts, source, OriginObserved)
+	if err != nil {
+		return nil, fmt.Errorf("graph: read the last report: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[factID]string{}
+	for rows.Next() {
+		var id factID
+		var value string
+		if err := rows.Scan(&id.entity, &id.key, &value); err != nil {
+			return nil, err
+		}
+		out[id] = value
+	}
+	return out, rows.Err()
+}
+
+// addColumns brings the tables of an older server up to date. A server that does
+// not know the columns leaves them alone and at their default.
+func addColumns(db *sql.DB) error {
+	for _, c := range []struct{ table, name, definition string }{
+		{"collector_state", "captured_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"fact_current", "previous_json", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var has int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.name).Scan(&has); err != nil {
+			return fmt.Errorf("graph: read columns: %w", err)
+		}
+		if has > 0 {
+			continue
+		}
+		if _, err := db.Exec(strings.Join([]string{"ALTER TABLE", c.table, "ADD COLUMN", c.name, c.definition}, " ")); err != nil {
+			return fmt.Errorf("graph: add %s: %w", c.name, err)
+		}
+	}
+	return nil
+}

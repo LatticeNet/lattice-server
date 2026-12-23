@@ -322,7 +322,8 @@ CREATE TABLE IF NOT EXISTS collector_state (
 	schema_ver  TEXT NOT NULL,
 	last_hash   TEXT NOT NULL,
 	observed_at INTEGER NOT NULL,
-	expires_at  INTEGER NOT NULL
+	expires_at  INTEGER NOT NULL,
+	captured_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_collector_node ON collector_state(node_id, collector);
 
@@ -388,6 +389,16 @@ CREATE INDEX IF NOT EXISTS idx_cost_period ON cost_line(period, currency);
 	_, err := db.Exec(ddl)
 	if err != nil {
 		return fmt.Errorf("graph: migrate: %w", err)
+	}
+	// A server without the column leaves it alone and at its default.
+	var has int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('collector_state') WHERE name = 'captured_at'`).Scan(&has); err != nil {
+		return fmt.Errorf("graph: read columns: %w", err)
+	}
+	if has == 0 {
+		if _, err := db.Exec(`ALTER TABLE collector_state ADD COLUMN captured_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("graph: add captured_at: %w", err)
+		}
 	}
 	return nil
 }
@@ -532,6 +543,12 @@ func ValidateFactBatch(batch model.FactBatch) error {
 // refreshes expiry timestamps without rewriting entity/edge/fact rows and sets
 // Ack.Skipped=true. A hash-only batch against a missing or mismatched stored
 // hash returns Ack.NeedsFull=true so the agent resends the full snapshot.
+//
+// What identifies a report is when the agent captured it, not when it arrived. A
+// batch that is captured no later than the stored one was delivered twice or
+// held up on the way: it changes nothing, its expiry included. An older one is
+// taken again once the stored one has expired, because then the clock of the
+// node was set back.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
 	if err := ValidateFactBatch(batch); err != nil {
 		return model.FactBatchAck{}, err
@@ -548,8 +565,12 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var storedHash string
-	err = tx.QueryRowContext(ctx, `SELECT last_hash FROM collector_state WHERE source = ?`, source).Scan(&storedHash)
+	var (
+		storedHash                    string
+		storedExpires, storedCaptured int64
+	)
+	err = tx.QueryRowContext(ctx, `SELECT last_hash, expires_at, captured_at FROM collector_state WHERE source = ?`, source).
+		Scan(&storedHash, &storedExpires, &storedCaptured)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
@@ -560,6 +581,14 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 			NeedsFull:  true,
 			StoredHash: storedHash,
 		}, nil
+	}
+
+	captured := int64(0)
+	if !batch.ObservedAt.IsZero() {
+		captured = batch.ObservedAt.UnixMilli()
+		if captured == storedCaptured || captured < storedCaptured && now.Unix() <= storedExpires {
+			return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
+		}
 	}
 
 	// Before the unchanged-hash shortcut: an agent that was rolled back and
@@ -574,7 +603,7 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		// Unchanged snapshot: refresh timestamps only, avoid full row churn.
 		obsUnix := observed.Unix()
 		expUnix := expires.Unix()
-		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE collector_state SET observed_at = ?, expires_at = ?, captured_at = ? WHERE source = ?`, obsUnix, expUnix, captured, source); err != nil {
 			return model.FactBatchAck{}, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE entity SET observed_at = ?, expires_at = ? WHERE source = ?`, obsUnix, expUnix, source); err != nil {
@@ -676,12 +705,12 @@ ON CONFLICT(entity, fact_key, origin, source) DO UPDATE SET
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO collector_state (source, node_id, collector, schema_ver, last_hash, observed_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO collector_state (source, node_id, collector, schema_ver, last_hash, observed_at, expires_at, captured_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(source) DO UPDATE SET
 	schema_ver=excluded.schema_ver, last_hash=excluded.last_hash,
-	observed_at=excluded.observed_at, expires_at=excluded.expires_at
-`, source, batch.NodeID, batch.Collector, batch.Schema, batch.Hash, obsUnix, defaultExpUnix); err != nil {
+	observed_at=excluded.observed_at, expires_at=excluded.expires_at, captured_at=excluded.captured_at
+`, source, batch.NodeID, batch.Collector, batch.Schema, batch.Hash, obsUnix, defaultExpUnix, captured); err != nil {
 		return model.FactBatchAck{}, err
 	}
 

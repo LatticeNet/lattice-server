@@ -373,3 +373,54 @@ func TestAProjectionRefusesAFactKeyNobodyRegistered(t *testing.T) {
 		t.Fatalf("the refused projection changed the rows: %+v %+v", entities, facts)
 	}
 }
+
+func TestABatchIsNewByItsCaptureTime(t *testing.T) {
+	now := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "graph.db")
+	st, err := Open(path, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The table as the server before this one made it, with a row in it.
+	if _, err := st.db.Exec(`ALTER TABLE collector_state DROP COLUMN captured_at`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO collector_state VALUES ('agent:n/units', 'n', 'units', 's', 'h0', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if st, err = Open(path, func() time.Time { return now }); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	start := now
+	for _, tc := range []struct {
+		name             string
+		arrives, capture time.Duration
+		hash             string
+		hashOnly         bool
+		taken            bool
+	}{
+		{name: "the first", capture: 0, hash: "a", taken: true},
+		{name: "again", arrives: time.Minute, capture: 0, hash: "a"},
+		{name: "again, by its hash", arrives: time.Minute, capture: 0, hash: "a", hashOnly: true},
+		{name: "older, with something else", arrives: time.Minute, capture: -time.Second, hash: "b"},
+		{name: "newer and unchanged", arrives: 2 * time.Minute, capture: time.Minute, hash: "a", hashOnly: true, taken: true},
+		{name: "the stored one has not expired", arrives: 7 * time.Minute, capture: 0, hash: "b"},
+		{name: "a clock set back", arrives: 7*time.Minute + time.Second, capture: -time.Hour, hash: "b", taken: true},
+		{name: "and it goes on", arrives: 8 * time.Minute, capture: -59 * time.Minute, hash: "c", taken: true},
+	} {
+		now = start.Add(tc.arrives)
+		b := model.FactBatch{NodeID: "n", Collector: "units", Schema: model.GraphSchemaV1, Hash: tc.hash, HashOnly: tc.hashOnly, TTLSec: 300, ObservedAt: start.Add(tc.capture)}
+		if _, err := st.IngestFactBatch(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st.NodeSnapshot(t.Context(), []string{"n"})
+		if err != nil || len(snap.Sources) != 1 {
+			t.Fatalf("%s: %+v %v", tc.name, snap.Sources, err)
+		}
+		if got := snap.Sources[0]; (got.ObservedAt.Equal(now) && got.CapturedAt.Equal(b.ObservedAt)) != tc.taken {
+			t.Errorf("%s: arrived %s captured %s, taken should be %v", tc.name, got.ObservedAt, got.CapturedAt, tc.taken)
+		}
+	}
+}

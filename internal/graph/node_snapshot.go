@@ -13,8 +13,11 @@ type SourceRecord struct {
 	NodeID     string
 	Collector  string
 	Status     string
-	ObservedAt time.Time
+	ObservedAt time.Time // when it arrived
 	ExpiresAt  time.Time
+	// CapturedAt is when the agent looked, by its own clock. It is zero for an
+	// agent that does not say.
+	CapturedAt time.Time
 }
 
 // NodeSnapshot is everything the graph holds about some kinds of entity on a
@@ -69,7 +72,7 @@ FROM edge WHERE from_id >= ? AND from_id < ? ORDER BY from_id, rel, seq, to_id`,
 		if out.Sources, err = appendRows(ctx, tx, out.Sources, func(rows *sql.Rows) (SourceRecord, error) {
 			return scanSource(rows, nowUnix)
 		}, `
-SELECT node_id, collector, observed_at, expires_at
+SELECT node_id, collector, observed_at, expires_at, captured_at
 FROM collector_state WHERE node_id = ? ORDER BY collector`, nodeID); err != nil {
 			return NodeSnapshot{}, fmt.Errorf("graph: snapshot sources of %s: %w", nodeID, err)
 		}
@@ -95,14 +98,17 @@ func appendRows[T any](ctx context.Context, tx *sql.Tx, out []T, scan func(*sql.
 
 func scanSource(rows *sql.Rows, nowUnix int64) (SourceRecord, error) {
 	var (
-		rec              SourceRecord
-		obsUnix, expUnix int64
+		rec                        SourceRecord
+		obsUnix, expUnix, captured int64
 	)
-	if err := rows.Scan(&rec.NodeID, &rec.Collector, &obsUnix, &expUnix); err != nil {
+	if err := rows.Scan(&rec.NodeID, &rec.Collector, &obsUnix, &expUnix, &captured); err != nil {
 		return SourceRecord{}, err
 	}
 	rec.ObservedAt = time.Unix(obsUnix, 0).UTC()
 	rec.ExpiresAt = time.Unix(expUnix, 0).UTC()
+	if captured != 0 {
+		rec.CapturedAt = time.UnixMilli(captured).UTC()
+	}
 	rec.Status = StatusFresh
 	if nowUnix > expUnix {
 		rec.Status = StatusUnknown

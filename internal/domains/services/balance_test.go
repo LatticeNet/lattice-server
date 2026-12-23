@@ -85,7 +85,7 @@ func TestBalance(t *testing.T) {
 func node(status string) (nodes []model.Node, snap graph.NodeSnapshot) {
 	nodes = []model.Node{{ID: "n1", Name: "n1"}}
 	for _, collector := range []string{SourceUnits, SourceContainers} {
-		snap.Sources = append(snap.Sources, graph.SourceRecord{NodeID: "n1", Collector: collector, Status: status, ObservedAt: testNow, CapturedAt: testNow, ExpiresAt: testNow.Add(5 * time.Minute)})
+		snap.Sources = append(snap.Sources, graph.SourceRecord{Count: graph.Count{Seq: 2, Row: 2}, NodeID: "n1", Collector: collector, Status: status, ObservedAt: testNow, CapturedAt: testNow, ExpiresAt: testNow.Add(5 * time.Minute)})
 	}
 	snap.Entities = []graph.EntityRecord{{ID: "service:n1/systemd/lattice-agent.service", Kind: EntityKind, Source: "agent:n1/units", Labels: map[string]string{"supervisor": "systemd"}}}
 	return nodes, snap
@@ -263,33 +263,6 @@ func TestMatchRecords(t *testing.T) {
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
-	}
-}
-
-func TestWhichReportsFollowEachOther(t *testing.T) {
-	scan := func(captured, arrived time.Duration) Scan {
-		return Scan{Captured: testNow.Add(captured), Arrived: testNow.Add(arrived), Expires: testNow.Add(arrived + 5*time.Minute)}
-	}
-	first := scan(0, 0)
-	for _, tc := range []struct {
-		name          string
-		next          Scan
-		isNew, inARow bool
-	}{
-		{"the next minute", scan(time.Minute, time.Minute), true, true},
-		{"the same capture later", scan(0, time.Minute), false, false},
-		{"no capture time", Scan{Arrived: testNow.Add(time.Minute), Expires: testNow.Add(6 * time.Minute)}, false, false},
-		{"after a long silence", scan(11*time.Minute, 11*time.Minute), true, false},
-		{"captured in a row, held up on the way", scan(time.Minute, 11*time.Minute), true, false},
-		{"a clock set back", scan(-time.Hour, 6*time.Minute), true, false},
-		{"a clock set forward", scan(time.Hour, time.Minute), true, false},
-	} {
-		if isNew, inARow := tc.next.Follows(first); isNew != tc.isNew || inARow != tc.inARow {
-			t.Errorf("%s: new %v in a row %v", tc.name, isNew, inARow)
-		}
-	}
-	if isNew, inARow := first.Follows(Scan{}); !isNew || inARow {
-		t.Errorf("the first one: new %v in a row %v", isNew, inARow)
 	}
 }
 

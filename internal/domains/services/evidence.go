@@ -37,25 +37,12 @@ const (
 // need minutes.
 const StartGrace = 5 * time.Minute
 
-// Scan identifies one report of a collector. Two deliveries of one capture are
-// one report.
+// Scan is one report of a collector. Its Count says how it follows others.
 type Scan struct {
-	Captured time.Time // by the clock of the node; zero when the agent does not say
+	graph.Count
+	Captured time.Time // by the clock of the node, for JustStarted; zero when the agent does not say
 	Arrived  time.Time
 	Expires  time.Time
-}
-
-// Follows compares a report with the last one that was counted. isNew is false
-// for the same capture, and for a report that does not say when it was captured:
-// it cannot be told from a repeated one, so it is shown and proves nothing.
-// inARow is false when so much time lies between the two that nobody knows what
-// happened, or when the clock of the node went back.
-func (r Scan) Follows(prev Scan) (isNew, inARow bool) {
-	if r.Captured.IsZero() || r.Captured.Equal(prev.Captured) {
-		return false, false
-	}
-	limit := 2 * r.Expires.Sub(r.Arrived)
-	return true, r.Captured.After(prev.Captured) && r.Captured.Sub(prev.Captured) <= limit && r.Arrived.Sub(prev.Arrived) <= limit
 }
 
 type nodeSource struct{ nodeID, source string }
@@ -83,7 +70,7 @@ func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
 		}
 	}
 	for _, r := range snap.Sources {
-		l.scans[nodeSource{r.NodeID, r.Collector}] = Scan{Captured: r.CapturedAt, Arrived: r.ObservedAt, Expires: r.ExpiresAt}
+		l.scans[nodeSource{r.NodeID, r.Collector}] = Scan{Count: r.Count, Captured: r.CapturedAt, Arrived: r.ObservedAt, Expires: r.ExpiresAt}
 	}
 	for _, e := range snap.Entities {
 		if e.Kind != EntityKind {

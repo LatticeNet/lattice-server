@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -64,8 +65,8 @@ const (
 
 // standing is how the last reports compared one service with its declaration.
 type standing struct {
-	scan     services.Scan // the last one that was counted
-	signedAt time.Time     // of the declaration the rows belong to
+	scan     graph.Count // the last report that was looked at
+	signedAt time.Time   // of the declaration the rows belong to
 	differs  map[string]run
 	// lost and gained are the ports that are declared and not there, and the other
 	// way round.
@@ -105,15 +106,11 @@ func (t *standing) observe(s *services.Service, justStarted bool) {
 	if !t.signedAt.Equal(s.Declaration.SignedAt) {
 		*t = standing{scan: t.scan, signedAt: s.Declaration.SignedAt}
 	}
-	if s.Scan.Captured.IsZero() {
-		*t = standing{scan: t.scan, signedAt: t.signedAt} // it breaks a row, whatever it says
-		return
-	}
-	isNew, inARow := s.Scan.Follows(t.scan)
+	isNew, inARow := s.Scan.After(t.scan)
 	if !isNew {
 		return
 	}
-	t.scan = s.Scan
+	t.scan = s.Scan.Count
 	if !inARow || s.Balance == services.BalanceUnknown {
 		*t = standing{scan: t.scan, signedAt: t.signedAt}
 	}
@@ -163,14 +160,14 @@ func (t *standing) confirmed(name string) bool { return t.differs[name].reports 
 // listening is where the last reports found a service on ports that nothing
 // names.
 type listening struct {
-	scan   services.Scan
+	scan   graph.Count // the last report that was looked at
 	open   ranges
 	closed int // reports in a row without the ports of the incident
 }
 
 // observe takes a report whose evidence is complete, interrupt one whose is not.
 func (t *listening) observe(ports []string, scan services.Scan) {
-	isNew, inARow := scan.Follows(t.scan)
+	isNew, inARow := scan.After(t.scan)
 	if !isNew {
 		// The same report can read differently after a signature.
 		t.open.last, t.open.stayed = services.Common(t.open.last, ports), services.Common(t.open.stayed, ports)
@@ -179,7 +176,7 @@ func (t *listening) observe(ports []string, scan services.Scan) {
 	if !inARow {
 		*t = listening{}
 	}
-	t.scan = scan
+	t.scan = scan.Count
 	t.open.observe(ports, scan.Arrived)
 	t.closed++
 	if !t.open.clear {
@@ -188,10 +185,8 @@ func (t *listening) observe(ports []string, scan services.Scan) {
 }
 
 func (t *listening) interrupt(scan services.Scan) {
-	if scan.Captured.IsZero() {
-		*t = listening{scan: t.scan}
-	} else if isNew, _ := scan.Follows(t.scan); isNew {
-		*t = listening{scan: scan}
+	if isNew, _ := scan.After(t.scan); isNew {
+		*t = listening{scan: scan.Count}
 	}
 }
 

@@ -281,18 +281,28 @@ func TestOneScanEvaluatedTwiceIsStillOneScan(t *testing.T) {
 	f.sent("a second scan", f.minute(), "service.failed: backup.service on name-node-a failed")
 }
 
-func TestEvaluationRunsAtMostOnceAMinute(t *testing.T) {
+// An evaluation that comes less often than twice for each report would miss some
+// as a rule, and what it counts would start again and again.
+func TestEvaluationsOutnumberReports(t *testing.T) {
+	if 2*nodeLivenessSweepInterval > servicesReportedEvery {
+		t.Errorf("a sweep every %s for reports every %s", nodeLivenessSweepInterval, servicesReportedEvery)
+	}
+	if attentionEvery >= nodeLivenessSweepInterval {
+		t.Errorf("a sweep every %s evaluates at most every %s", nodeLivenessSweepInterval, attentionEvery)
+	}
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", failed("backup.service"))
-	f.minute()
-	f.clock.advance(30 * time.Second)
-	f.reportAll()
-	f.sent("half a minute later", f.sweep())
-	f.clock.advance(30 * time.Second)
-	f.reportAll()
-	f.srv.sweepNodeLiveness(f.clock.now(), store.NodeStatusCauseLivenessSweep)
+	for range 2 {
+		f.clock.advance(servicesReportedEvery)
+		f.reportAll()
+		for range 3 {
+			f.srv.sweepNodeLiveness(f.clock.now(), store.NodeStatusCauseLivenessSweep)
+			f.clock.advance(nodeLivenessSweepInterval)
+		}
+		f.clock.advance(-servicesReportedEvery)
+	}
 	if got := f.active(); len(got) != 1 {
-		t.Fatalf("the liveness sweep did not evaluate: %v", got)
+		t.Fatalf("two reports and six sweeps: %v", got)
 	}
 }
 

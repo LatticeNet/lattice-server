@@ -53,15 +53,7 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 	}
 	// Nor does a report from before the node withheld them count as the one before
 	// the first new one.
-	alone := map[string]bool{}
-	for _, r := range snap.Sources {
-		alone[r.NodeID+"/"+r.Collector] = !r.PreviousAt.IsZero() && stale(r.NodeID, r.PreviousAt)
-	}
-	for i := range snap.Facts {
-		if alone[strings.TrimPrefix(snap.Facts[i].Source, "agent:")] {
-			snap.Facts[i].Previous = nil
-		}
-	}
+	snap.StartRow(func(r graph.SourceRecord) bool { return stale(r.NodeID, r.PreviousAt) })
 	snap.Entities = slices.DeleteFunc(snap.Entities, func(e graph.EntityRecord) bool { return stale(entityNodeID(e.ID), e.ObservedAt) })
 	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
 	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })

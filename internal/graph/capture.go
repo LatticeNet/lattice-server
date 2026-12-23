@@ -8,15 +8,35 @@ import (
 	"strings"
 )
 
-// A batch is identified by when the agent captured it, by the clock of the node.
-// That clock can be set, and a batch can be held up on its way, and one capture
-// out of order looks the same in both cases. Two of them tell: after a clock was
-// set they rise as they arrive.
+// This file alone decides which reports follow each other. A batch is identified
+// by when the agent captured it, by the clock of the node. That clock can be set,
+// and a batch can be held up on its way, and one capture out of order looks the
+// same in both cases. Two of them tell: after a clock was set they rise as they
+// arrive.
+
+// Count is the place of a report among those of its collector. Whoever needs two
+// reports in a row goes by it and never by times, or by how often it looked.
+type Count struct {
+	// Seq is one more for every batch that is not just a repetition, also for one
+	// that proves nothing.
+	Seq int64
+	// Row is how many reports up to this one came in a row: 1 for the first one
+	// after anything that breaks a row, and 0 while the stored report is not to be
+	// counted.
+	Row int64
+}
+
+// After compares a report with the last one that was looked at. inARow is false
+// also when one between them was missed.
+func (c Count) After(last Count) (isNew, inARow bool) {
+	return c.Seq != last.Seq, c.Row >= 2 && c.Seq == last.Seq+1
+}
 
 // captureOrder is what is known about the captures of one node and collector.
 // It outlives the rows of the collector, and collectors that replace each other
 // share it.
 type captureOrder struct {
+	Count
 	known, knownAt int64 // the last capture that counted and when it arrived, in milliseconds
 	// candidate is a capture out of order that arrived since then, at candidateAt.
 	// The next one that rises with it starts a new order.
@@ -27,46 +47,55 @@ type captureOrder struct {
 type placement int
 
 const (
-	placeSkip    placement = iota // it changes nothing
-	placeInOrder                  // it is the latest
-	placeRestart                  // the latest of a new order
+	placeSkip  placement = iota // it changes no rows
+	placeStore                  // it is the latest
 	// placeDoubt: it is shown, because nothing better is there, and stored as
 	// expired, so that every reader takes it for unknown.
 	placeDoubt
 	// placeInterrupt: it does not say when it was captured. The rows stay, and
-	// whoever counts reports in a row starts again.
+	// nothing is concluded from them until the next report.
 	placeInterrupt
 )
 
-// place decides about a batch that arrives now. ttl is how long it is valid, and
-// current says that the stored one still is. All times are in milliseconds.
-func (o *captureOrder) place(captured, now, ttl int64, current bool) placement {
-	switch {
-	case captured == 0 && o.known == 0:
-		return placeInOrder // an agent that never says when
-	case captured == 0 && current:
-		return placeInterrupt
-	case captured == 0:
-		return placeDoubt
+// place decides about a batch that arrives now and counts it. ttl is how long it
+// is valid, current says that the stored one still is, and same that the stored
+// one is of the same collector and not of one that this one replaces. All times
+// are in milliseconds.
+func (o *captureOrder) place(captured, now, ttl int64, current, same bool) placement {
+	if captured != 0 && (captured == o.known || captured == o.candidate) {
+		return placeSkip // a repetition, whatever became of it the first time
+	}
+	o.Seq++
+	take := func(row int64) placement {
+		*o = captureOrder{Count: Count{o.Seq, row}, known: captured, knownAt: now}
+		return placeStore
+	}
 	// One that is ahead by more than the time that passed was taken by another
 	// clock: the clock was set forward, or it was set back while the batch was on
 	// its way.
-	case o.known == 0, captured > o.known && captured-o.known <= now-o.knownAt+ttl:
-		*o = captureOrder{known: captured, knownAt: now}
-		return placeInOrder
-	case captured == o.known, captured == o.candidate:
-		return placeSkip
+	if captured != 0 && (o.known == 0 || captured > o.known && captured-o.known <= now-o.knownAt+ttl) {
+		if o.known != 0 && same && o.Row > 0 && captured-o.known <= 2*ttl && now-o.knownAt <= 2*ttl {
+			return take(o.Row + 1)
+		}
+		return take(1) // the first one, or nobody knows what happened since the last
 	}
 	// A clock runs as fast as its batches arrive. Those that were held up do not
 	// keep their distance: they arrive together, or long after each other.
 	rise, gap := captured-o.candidate, now-o.candidateAt
-	if o.candidate != 0 && rise > 0 && gap <= 2*rise && rise <= 2*gap && gap <= 2*ttl {
-		*o = captureOrder{known: captured, knownAt: now}
-		return placeRestart
+	if captured != 0 && o.candidate != 0 && rise > 0 && gap <= 2*rise && rise <= 2*gap && gap <= 2*ttl {
+		return take(1)
 	}
-	o.candidate, o.candidateAt = captured, now
-	if current {
-		return placeSkip
+	o.Row = 0
+	switch {
+	case captured == 0 && o.known == 0:
+		return placeStore // an agent that never says when
+	case captured == 0 && current:
+		return placeInterrupt
+	case captured != 0:
+		o.candidate, o.candidateAt = captured, now
+		if current {
+			return placeSkip
+		}
 	}
 	return placeDoubt
 }
@@ -81,8 +110,8 @@ func captureFamily(collector string) string {
 
 func readCaptureOrder(ctx context.Context, tx *sql.Tx, nodeID, collector string) (captureOrder, error) {
 	var o captureOrder
-	err := tx.QueryRowContext(ctx, `SELECT known, known_at, candidate, candidate_at FROM capture_order WHERE node_id = ? AND collector = ?`,
-		nodeID, captureFamily(collector)).Scan(&o.known, &o.knownAt, &o.candidate, &o.candidateAt)
+	err := tx.QueryRowContext(ctx, `SELECT seq, row_count, known, known_at, candidate, candidate_at FROM capture_order WHERE node_id = ? AND collector = ?`,
+		nodeID, captureFamily(collector)).Scan(&o.Seq, &o.Row, &o.known, &o.knownAt, &o.candidate, &o.candidateAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("graph: read capture order: %w", err)
 	}
@@ -91,10 +120,10 @@ func readCaptureOrder(ctx context.Context, tx *sql.Tx, nodeID, collector string)
 
 func (o captureOrder) store(ctx context.Context, tx *sql.Tx, nodeID, collector string) error {
 	_, err := tx.ExecContext(ctx, `
-INSERT INTO capture_order (node_id, collector, known, known_at, candidate, candidate_at) VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO capture_order (node_id, collector, seq, row_count, known, known_at, candidate, candidate_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id, collector) DO UPDATE SET
-	known=excluded.known, known_at=excluded.known_at, candidate=excluded.candidate, candidate_at=excluded.candidate_at
-`, nodeID, captureFamily(collector), o.known, o.knownAt, o.candidate, o.candidateAt)
+	seq=excluded.seq, row_count=excluded.row_count, known=excluded.known, known_at=excluded.known_at, candidate=excluded.candidate, candidate_at=excluded.candidate_at
+`, nodeID, captureFamily(collector), o.Seq, o.Row, o.known, o.knownAt, o.candidate, o.candidateAt)
 	if err != nil {
 		return fmt.Errorf("graph: store capture order: %w", err)
 	}

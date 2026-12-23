@@ -11,13 +11,15 @@ import (
 // SourceRecord is the last report the server accepted from one collector of
 // one node. Status is "unknown" once that report has expired.
 type SourceRecord struct {
+	Count
 	NodeID     string
 	Collector  string
 	Status     string
 	ObservedAt time.Time // when it arrived
 	ExpiresAt  time.Time
-	// CapturedAt is when the agent looked, by its own clock. It is zero for an
-	// agent that does not say, and when such a report came after this one.
+	// CapturedAt is when the agent looked, by its own clock, to compare with other
+	// times of that clock. It is zero for an agent that does not say, and when such
+	// a report came after this one.
 	CapturedAt time.Time
 	// PreviousAt is when the report arrived that FactRecord.Previous comes from. It
 	// is zero when there is none.
@@ -78,6 +80,7 @@ FROM edge WHERE from_id >= ? AND from_id < ? ORDER BY from_id, rel, seq, to_id`,
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot edges of %s: %w", nodeID, err)
 			}
 		}
+		from := len(out.Sources)
 		if out.Sources, err = appendRows(ctx, tx, out.Sources, func(rows *sql.Rows) (SourceRecord, error) {
 			return scanSource(rows, nowUnix)
 		}, `
@@ -85,8 +88,42 @@ SELECT node_id, collector, observed_at, expires_at, captured_at, previous_at
 FROM collector_state WHERE node_id = ? ORDER BY collector`, nodeID); err != nil {
 			return NodeSnapshot{}, fmt.Errorf("graph: snapshot sources of %s: %w", nodeID, err)
 		}
+		for i := range out.Sources[from:] {
+			src := &out.Sources[from+i]
+			order, err := readCaptureOrder(ctx, tx, nodeID, src.Collector)
+			if err != nil {
+				return NodeSnapshot{}, err
+			}
+			src.Count = order.Count
+		}
 	}
+	out.dropPrevious()
 	return out, nil
+}
+
+// StartRow says that the last report of a source stands alone, whatever came
+// before it.
+func (n *NodeSnapshot) StartRow(alone func(SourceRecord) bool) {
+	for i := range n.Sources {
+		if n.Sources[i].Row > 1 && alone(n.Sources[i]) {
+			n.Sources[i].Row = 1
+		}
+	}
+	n.dropPrevious()
+}
+
+// dropPrevious keeps FactRecord.Previous only where Row says that there is a
+// report before the last one, so that the two can never disagree.
+func (n *NodeSnapshot) dropPrevious() {
+	follows := map[string]bool{}
+	for _, src := range n.Sources {
+		follows["agent:"+src.NodeID+"/"+src.Collector] = src.Row >= 2
+	}
+	for i := range n.Facts {
+		if !follows[n.Facts[i].Source] {
+			n.Facts[i].Previous = nil
+		}
+	}
 }
 
 func appendRows[T any](ctx context.Context, tx *sql.Tx, out []T, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {

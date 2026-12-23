@@ -11,29 +11,42 @@ import (
 )
 
 // Each step is a batch, by the minute in which it arrives and the one in which it
-// was captured. A capture of -1 is a batch that does not say.
+// was captured, and what has become of it and of the count. A capture of -1 is a
+// batch that does not say.
 func TestCaptureOrder(t *testing.T) {
 	const minute, ttl = int64(60_000), int64(300_000)
 	type step struct {
 		arrives, captured int64
 		current           bool
 		want              placement
+		seq, row          int64
 	}
 	for name, steps := range map[string][]step{
-		"one after the other":                            {{100, 100, false, placeInOrder}, {101, 101, true, placeInOrder}, {101, 101, true, placeSkip}},
-		"held up while the stored one is valid":          {{100, 100, false, placeInOrder}, {101, 97, true, placeSkip}, {102, 102, true, placeInOrder}, {103, 98, true, placeSkip}},
-		"two that were held up and arrive together":      {{100, 100, false, placeInOrder}, {101, 95, true, placeSkip}, {101, 97, true, placeSkip}, {102, 102, true, placeInOrder}},
-		"hours old after the last one has expired":       {{100, 100, false, placeInOrder}, {110, 40, false, placeDoubt}, {111, 41, false, placeRestart}, {112, 42, true, placeInOrder}},
-		"old ones that do not rise":                      {{100, 100, false, placeInOrder}, {110, 41, false, placeDoubt}, {111, 40, false, placeDoubt}, {112, 40, false, placeSkip}},
-		"old ones that do not keep their distance":       {{100, 100, false, placeInOrder}, {110, 40, false, placeDoubt}, {118, 41, false, placeDoubt}},
-		"old ones hours apart":                           {{100, 100, false, placeInOrder}, {110, 40, false, placeDoubt}, {190, 45, false, placeDoubt}},
-		"a clock set back while the stored one is valid": {{100, 100, false, placeInOrder}, {101, 41, true, placeSkip}, {102, 42, true, placeRestart}, {103, 43, true, placeInOrder}},
-		"a clock set forward":                            {{100, 100, false, placeInOrder}, {101, 161, true, placeSkip}, {102, 162, true, placeRestart}, {103, 163, true, placeInOrder}},
-		"after a silence":                                {{100, 100, false, placeInOrder}, {400, 400, false, placeInOrder}},
-		"held up while the clock was set back": {{160, 100, false, placeInOrder}, {161, 134, true, placeSkip}, {161, 101, true, placeInOrder},
-			{162, 135, true, placeSkip}, {162, 102, true, placeInOrder}},
-		"without a time":    {{100, 100, false, placeInOrder}, {101, -1, true, placeInterrupt}, {102, 99, true, placeSkip}, {110, -1, false, placeDoubt}, {111, 111, false, placeInOrder}},
-		"never with a time": {{100, -1, false, placeInOrder}, {101, -1, true, placeInOrder}, {102, 102, true, placeInOrder}},
+		"one after the other": {{100, 100, false, placeStore, 1, 1}, {101, 101, true, placeStore, 2, 2}, {102, 102, true, placeStore, 3, 3}},
+		"a repetition": {{100, 100, false, placeStore, 1, 1}, {101, 101, true, placeStore, 2, 2}, {101, 101, true, placeSkip, 2, 2},
+			{109, 101, false, placeSkip, 2, 2}},
+		"after a long pause": {{100, 100, false, placeStore, 1, 1}, {101, 101, true, placeStore, 2, 2}, {112, 112, false, placeStore, 3, 1}, {113, 113, true, placeStore, 4, 2}},
+		"held up while the stored one is valid": {{100, 100, false, placeStore, 1, 1}, {101, 97, true, placeSkip, 2, 0}, {102, 102, true, placeStore, 3, 1},
+			{103, 103, true, placeStore, 4, 2}, {104, 98, true, placeSkip, 5, 0}, {105, 98, true, placeSkip, 5, 0}},
+		"two that were held up and arrive together": {{100, 100, false, placeStore, 1, 1}, {101, 95, true, placeSkip, 2, 0}, {101, 97, true, placeSkip, 3, 0},
+			{102, 102, true, placeStore, 4, 1}},
+		"hours old after the last one has expired": {{100, 100, false, placeStore, 1, 1}, {110, 40, false, placeDoubt, 2, 0}, {111, 41, false, placeStore, 3, 1},
+			{112, 42, true, placeStore, 4, 2}},
+		"old ones that do not rise": {{100, 100, false, placeStore, 1, 1}, {110, 41, false, placeDoubt, 2, 0}, {111, 40, false, placeDoubt, 3, 0},
+			{112, 40, false, placeSkip, 3, 0}},
+		"old ones that do not keep their distance": {{100, 100, false, placeStore, 1, 1}, {110, 40, false, placeDoubt, 2, 0}, {118, 41, false, placeDoubt, 3, 0}},
+		"old ones hours apart":                     {{100, 100, false, placeStore, 1, 1}, {110, 40, false, placeDoubt, 2, 0}, {190, 45, false, placeDoubt, 3, 0}},
+		"a clock set back while the stored one is valid": {{100, 100, false, placeStore, 1, 1}, {101, 41, true, placeSkip, 2, 0}, {102, 42, true, placeStore, 3, 1},
+			{103, 43, true, placeStore, 4, 2}},
+		"a clock set forward": {{100, 100, false, placeStore, 1, 1}, {101, 161, true, placeSkip, 2, 0}, {102, 162, true, placeStore, 3, 1}, {103, 163, true, placeStore, 4, 2}},
+		// It is not ahead any more once enough time has passed, and still the same.
+		"a doubted one again and again": {{100, 100, false, placeStore, 1, 1}, {110, 116, false, placeDoubt, 2, 0}, {111, 116, false, placeSkip, 2, 0},
+			{118, 116, false, placeSkip, 2, 0}, {119, 119, false, placeStore, 3, 1}, {120, 120, true, placeStore, 4, 2}},
+		"held up while the clock was set back": {{160, 100, false, placeStore, 1, 1}, {161, 134, true, placeSkip, 2, 0}, {161, 101, true, placeStore, 3, 1},
+			{162, 135, true, placeSkip, 4, 0}, {162, 102, true, placeStore, 5, 1}},
+		"without a time": {{100, 100, false, placeStore, 1, 1}, {101, -1, true, placeInterrupt, 2, 0}, {102, 102, true, placeStore, 3, 1}, {110, -1, false, placeDoubt, 4, 0},
+			{111, 111, false, placeStore, 5, 1}},
+		"never with a time": {{100, -1, false, placeStore, 1, 0}, {101, -1, true, placeStore, 2, 0}, {102, 102, true, placeStore, 3, 1}},
 	} {
 		var o captureOrder
 		for i, s := range steps {
@@ -41,9 +54,29 @@ func TestCaptureOrder(t *testing.T) {
 			if s.captured < 0 {
 				captured = 0
 			}
-			if got := o.place(captured, s.arrives*minute, ttl, s.current); got != s.want {
-				t.Errorf("%s, batch %d: %d, want %d (%+v)", name, i, got, s.want, o)
+			if got := o.place(captured, s.arrives*minute, ttl, s.current, true); got != s.want || o.Count != (Count{s.seq, s.row}) {
+				t.Errorf("%s, batch %d: %d %+v, want %d {%d %d}", name, i, got, o.Count, s.want, s.seq, s.row)
 			}
+		}
+	}
+	// The first report of the collector that replaces another one has none of its
+	// own before it.
+	o := captureOrder{Count: Count{7, 7}, known: 100 * minute, knownAt: 100 * minute}
+	if o.place(101*minute, 101*minute, ttl, true, false); o.Count != (Count{8, 1}) {
+		t.Errorf("another collector: %+v", o.Count)
+	}
+}
+
+func TestAReportComesAfterAnotherOnlyDirectly(t *testing.T) {
+	last := Count{Seq: 5, Row: 3}
+	for _, tc := range []struct {
+		next          Count
+		isNew, inARow bool
+	}{
+		{Count{5, 3}, false, false}, {Count{6, 4}, true, true}, {Count{7, 5}, true, false}, {Count{6, 1}, true, false}, {Count{6, 0}, true, false}, {Count{1, 1}, true, false},
+	} {
+		if isNew, inARow := tc.next.After(last); isNew != tc.isNew || inARow != tc.inARow {
+			t.Errorf("%+v after %+v: %v %v", tc.next, last, isNew, inARow)
 		}
 	}
 }
@@ -87,7 +120,7 @@ func TestABatchOutOfOrderProvesNothing(t *testing.T) {
 	send(2*time.Minute, 2*time.Minute, "units", "b")
 	check("unchanged", `units fresh|fresh "b" after "b"`)
 	send(3*time.Minute, -time.Hour, "services", "old")
-	check("a late one of the older collector", `units fresh|fresh "b" after "b"`)
+	check("a late one of the older collector breaks the row", `units fresh|fresh "b" after `)
 	send(12*time.Minute, -time.Hour+time.Minute, "services", "old")
 	check("again when the last one has expired", `services unknown|unknown  after `)
 	send(13*time.Minute, 13*time.Minute, "units", "c")

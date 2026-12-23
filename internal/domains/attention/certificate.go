@@ -55,10 +55,10 @@ type certificate struct {
 
 // certUse is what the last reports of a node said about one certificate.
 type certUse struct {
-	report    time.Time
-	servedBy  []string // services seen using it, until two reports lack them
-	lacking   int      // reports in a row without a seen use
-	scheduled int      // of those, the last ones in a row with a scheduled renewal
+	report    graph.Count // the last one that was looked at
+	servedBy  []string    // services seen using it, until two reports lack them
+	lacking   int         // reports in a row without a seen use
+	scheduled int         // of those, the last ones in a row with a scheduled renewal
 }
 
 // parseCertID reads "cert:<node>/lineage/<manager>/<name>". Agents before the
@@ -145,8 +145,8 @@ func (w *Watch) observeUses(l *ledger) {
 	for i := range l.certs {
 		c := &l.certs[i]
 		u := w.uses[c.id]
-		if r, ok := l.certReports[c.nodeID]; ok && r.ObservedAt.After(u.report) {
-			u.observe(c, r)
+		if r, ok := l.certReports[c.nodeID]; ok {
+			u.observe(c, r.Count)
 		}
 		next[c.id] = u
 		if c.used() {
@@ -161,11 +161,15 @@ func (w *Watch) observeUses(l *ledger) {
 	w.uses = next
 }
 
-func (u *certUse) observe(c *certificate, r graph.SourceRecord) {
-	if apart(u.report, r.ObservedAt, r.ExpiresAt.Sub(r.ObservedAt)) {
+func (u *certUse) observe(c *certificate, report graph.Count) {
+	isNew, inARow := report.After(u.report)
+	if !isNew {
+		return
+	}
+	if !inARow {
 		u.lacking, u.scheduled = 0, 0
 	}
-	u.report = r.ObservedAt
+	u.report = report
 	if len(c.servedBy) > 0 {
 		u.servedBy, u.lacking, u.scheduled = nil, 0, 0
 		for _, s := range c.servedBy {

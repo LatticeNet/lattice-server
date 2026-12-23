@@ -336,6 +336,8 @@ CREATE INDEX IF NOT EXISTS idx_collector_node ON collector_state(node_id, collec
 CREATE TABLE IF NOT EXISTS capture_order (
 	node_id      TEXT NOT NULL,
 	collector    TEXT NOT NULL,
+	seq          INTEGER NOT NULL,
+	row_count    INTEGER NOT NULL,
 	known        INTEGER NOT NULL,
 	known_at     INTEGER NOT NULL,
 	candidate    INTEGER NOT NULL,
@@ -620,11 +622,11 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		storedHash                     string
-		storedObserved, storedCaptured int64
+		storedHash     string
+		storedObserved int64
 	)
-	err = tx.QueryRowContext(ctx, `SELECT last_hash, observed_at, captured_at FROM collector_state WHERE source = ?`, source).
-		Scan(&storedHash, &storedObserved, &storedCaptured)
+	err = tx.QueryRowContext(ctx, `SELECT last_hash, observed_at FROM collector_state WHERE source = ?`, source).
+		Scan(&storedHash, &storedObserved)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return model.FactBatchAck{}, fmt.Errorf("graph: read collector state: %w", err)
 	}
@@ -653,7 +655,7 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	if !batch.ObservedAt.IsZero() {
 		captured = batch.ObservedAt.UnixMilli()
 	}
-	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0)
+	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
 	if err := order.store(ctx, tx, batch.NodeID, batch.Collector); err != nil {
 		return model.FactBatchAck{}, err
 	}
@@ -671,9 +673,7 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	case placeDoubt:
 		expires = observed.Add(-time.Second)
 	}
-	// The stored report is the one before this one, and not long before it.
-	follows := place == placeInOrder && captured != 0 && storedCaptured != 0 &&
-		captured-storedCaptured <= 2*ttl.Milliseconds() && now.Sub(time.Unix(storedObserved, 0)) <= 2*ttl
+	follows := order.Row >= 2 // so the stored report is the one before this one
 	previousAt := int64(0)
 	if follows {
 		previousAt = storedObserved

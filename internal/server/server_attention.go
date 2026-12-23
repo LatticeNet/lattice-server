@@ -40,8 +40,13 @@ const (
 const attentionKnockGate = attention.ControlKnockGate
 
 const (
-	attentionEvery       = time.Minute
-	attentionReadTimeout = 10 * time.Second
+	// attentionEvery is the shortest time between two evaluations. Each liveness
+	// sweep evaluates, three times for each report of the services: an evaluation
+	// that misses a report has to count from the start.
+	attentionEvery = 15 * time.Second
+	// servicesReportedEvery is how often agents report their units and containers.
+	servicesReportedEvery = time.Minute
+	attentionReadTimeout  = 10 * time.Second
 	// absentCoreAge is how old an incident has to be before the absence of the
 	// core means that it was removed.
 	absentCoreAge = 24 * time.Hour
@@ -58,7 +63,7 @@ type attentionState struct {
 }
 
 // evaluateAttention compares one snapshot of the fleet with the open incidents,
-// at most once a minute. The liveness sweep calls it, never a request.
+// at every liveness sweep. No request calls it.
 func (s *Server) evaluateAttention(now time.Time) {
 	st := &s.attention
 	st.mu.Lock()

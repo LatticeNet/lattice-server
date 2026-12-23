@@ -276,8 +276,8 @@ type ledger struct {
 	// whole holds the sources whose last list is current and complete, so that
 	// what is not on it does not exist. Keyed by node and collector.
 	whole map[[2]string]bool
-	// certReports holds the last certificate report of a node while it is
-	// current.
+	// certReports holds the last certificate report of a node while it is current
+	// and says when it was captured.
 	certReports map[string]graph.SourceRecord
 }
 
@@ -295,8 +295,11 @@ func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledg
 	for i := range l.services {
 		l.byID[l.services[i].ID] = &l.services[i]
 	}
-	for _, c := range services.CoverageOf(nodes, snap) {
-		l.whole[[2]string{c.NodeID, c.Source}] = c.Status == services.CoverageFresh
+	lists := services.ListsOf(nodes, snap)
+	for _, n := range nodes {
+		for _, source := range []string{services.SourceUnits, services.SourceContainers} {
+			l.whole[[2]string{n.ID, source}] = lists.Whole(n.ID, source)
+		}
 	}
 	for _, e := range snap.Edges {
 		if e.Rel == "runs_on" || (e.ExpiresAt != nil && now.After(*e.ExpiresAt)) {

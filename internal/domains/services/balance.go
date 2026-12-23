@@ -34,6 +34,7 @@ const (
 
 const (
 	supervisorSystemd = "systemd"
+	supervisorUser    = "systemd-user"
 	originLocal       = "local"
 	unitEnabled       = "enabled"
 	// socketHolder is the entity under which agents report the sockets that
@@ -190,7 +191,7 @@ func absentRow(d store.ServiceDeclaration, nodeName string, lists Lists) Service
 		Health: HealthUnknown, Exposure: ExposureUnknown, Balance: BalanceUnknown,
 		Declaration: viewOf(d), Ownership: OwnershipDeclared, Ports: []string{}, Links: []Link{},
 	}
-	if supervisor == supervisorSystemd || supervisor == "systemd-user" {
+	if supervisor == supervisorSystemd || supervisor == supervisorUser {
 		s.Unit = s.Name
 	}
 	if supervisor == SupervisorCompose {
@@ -207,6 +208,11 @@ func absentRow(d store.ServiceDeclaration, nodeName string, lists Lists) Service
 		// A packaged unit that is idle and not enabled, such as one that a socket or
 		// a timer starts. It may be there.
 		s.BalanceReason = ReasonNotListedNow
+	}
+	if uid, _, _ := strings.Cut(local, "/"); s.BalanceReason == "" && !retired && supervisor == supervisorUser && !lists.users[d.NodeID+"/"+uid] {
+		// Agents see the units of a user by their processes, and those end with the
+		// last session.
+		s.BalanceReason = ReasonSessionEnded
 	}
 	if s.BalanceReason != "" {
 		return s

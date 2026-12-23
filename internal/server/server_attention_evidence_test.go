@@ -730,7 +730,7 @@ func TestNoUseSeenTakesTwoReportsOfTheAgent(t *testing.T) {
 		hash := f.postCerts("node-a")
 		delete(f.certs, "node-a")
 		f.sent("one report", f.minutes(5))
-		batch := model.FactBatch{NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600, Hash: hash}
+		batch := model.FactBatch{NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, TTLSec: 3600, Hash: hash, ObservedAt: f.clock.now()}
 		if rec := doAgentRaw(t, f.handler, http.MethodPost, "/api/agent/facts", string(mustJSON(t, batch)), f.tokens["node-a"]); !strings.Contains(rec.Body.String(), `"skipped":true`) {
 			t.Fatalf("hash-only report = %s", rec.Body)
 		}

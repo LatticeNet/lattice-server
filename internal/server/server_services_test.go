@@ -25,7 +25,8 @@ type servicesFixture struct {
 	cookies []*http.Cookie
 	csrf    string
 	tokens  map[string]string
-	posted  int // batches so far; no two of them were captured at one instant
+	posted  int           // batches so far; no two of them were captured at one instant
+	skew    time.Duration // of the clocks of the nodes
 }
 
 func newServicesFixture(t *testing.T, nodeIDs ...string) *servicesFixture {
@@ -115,7 +116,7 @@ func (f *servicesFixture) post(b model.FactBatch) (hash string) {
 	f.t.Helper()
 	b.Hash = fmt.Sprintf("%x", sha256.Sum256(mustJSON(f.t, b)))
 	f.posted++
-	b.ObservedAt = f.clock.now().Add(time.Duration(f.posted) * time.Millisecond)
+	b.ObservedAt = f.clock.now().Add(f.skew + time.Duration(f.posted)*time.Millisecond)
 	return f.deliver(b)
 }
 

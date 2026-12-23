@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -121,7 +122,7 @@ func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, na
 				res.refuse(http.StatusNotFound, RefusedNotFound)
 				continue
 			}
-			if reason := s.refusal(); reason != "" {
+			if reason := s.refusal(*l); reason != "" {
 				res.refuse(http.StatusConflict, reason)
 				continue
 			}
@@ -239,8 +240,8 @@ type Baseline struct {
 	LeftOut []LeftOut `json:"left_out,omitempty"`
 }
 
-// LeftOut is a service on whose ports the evidence is not complete. A baseline
-// that covered it would say that its ports are known.
+// LeftOut is a service whose ports are not known, now or yet. A baseline that
+// covered it would say that they are.
 type LeftOut struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
@@ -306,13 +307,18 @@ func offerOf(nodeID string, all []*Service, lists Lists, ledger store.ServiceLed
 			return BaselineOffer{}, reason
 		}
 	}
+	if len(all) > 0 && !slices.ContainsFunc(all, func(s *Service) bool { return s.twice }) {
+		return BaselineOffer{}, ReasonStarting // the first report, or the first after a silence
+	}
 	offer := BaselineOffer{Services: []BaselineItem{}, SystemListen: map[string][]string{}, LeftOut: []LeftOut{}}
 	for _, s := range all {
 		switch {
 		case s.gap != "":
 			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, s.gap})
+		case !s.isJob() && s.starting(declaredPorts(ledger, s)):
+			offer.LeftOut = append(offer.LeftOut, LeftOut{s.ID, ReasonStarting})
 		case s.System || s.isJob():
-			if open := beyondLoopback(portsOf(s.Ports).list()); len(open) > 0 {
+			if open := beyondLoopback(s.stays); len(open) > 0 {
 				offer.SystemListen[s.localKey()] = open
 			}
 		case s.Up():

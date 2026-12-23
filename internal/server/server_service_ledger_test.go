@@ -68,9 +68,20 @@ type declareAnswer struct {
 	Error   *model.APIError       `json:"error"`
 }
 
+// reportAgain lets every node report once more without an evaluation, because
+// only what two reports agree about can be signed.
+func (f *attentionFixture) reportAgain() {
+	f.t.Helper()
+	f.clock.advance(time.Minute)
+	f.reportAll()
+}
+
 // sign declares services as the list shows them.
 func (f *attentionFixture) sign(paths ...string) {
 	f.t.Helper()
+	if slices.ContainsFunc(paths, func(path string) bool { return f.row(path).SignableReason == services.ReasonStarting }) {
+		f.reportAgain()
+	}
 	items := []services.SignItem{}
 	for _, path := range paths {
 		items = append(items, services.SignItem{ID: "service:" + path, ObservedHash: f.row(path).ObservedHash})
@@ -91,6 +102,10 @@ func (f *attentionFixture) retire(path, note string) {
 func (f *attentionFixture) signBaseline(nodeID string) {
 	f.t.Helper()
 	b := f.ledger("?node_id=" + nodeID).Baselines[0]
+	if b.Reason == services.ReasonStarting || len(b.LeftOut) > 0 && b.LeftOut[0].Reason == services.ReasonStarting {
+		f.reportAgain()
+		b = f.ledger("?node_id=" + nodeID).Baselines[0]
+	}
 	if status := f.call(http.MethodPost, "/api/services/baseline", map[string]string{"node_id": nodeID, "hash": b.Hash}, nil); status != http.StatusOK {
 		f.t.Fatalf("baseline of %s (%+v) = %d", nodeID, b, status)
 	}
@@ -653,7 +668,7 @@ func TestDeclareAnswersEachItem(t *testing.T) {
 	job.labels["origin"], job.typ = "package", "oneshot"
 	f.units("node-a", listening("web.service", "tcp/*:80"), running("api.service"), job)
 	f.units("node-b", listening("web.service", "tcp/*:80"))
-	f.minute()
+	f.minutes(2)
 	f.silence("node-b")
 	hash := map[string]string{}
 	for _, s := range f.ledger("").Services {
@@ -674,7 +689,7 @@ func TestDeclareAnswersEachItem(t *testing.T) {
 		t.Fatalf("%d declarations after a refusal", n)
 	}
 
-	f.clock.advance(10 * time.Minute)
+	f.clock.advance(8 * time.Minute)
 	f.reportAll()
 	audits := func() (n int) {
 		for _, ev := range f.store.AuditEvents() {
@@ -722,7 +737,7 @@ func TestSigningKeepsToTheNodesOfTheToken(t *testing.T) {
 		f.units(id, running("web.service"))
 		f.containers(id)
 	}
-	f.minute()
+	f.minutes(2)
 	report := f.ledger("")
 	item := func(node string) map[string]string {
 		i := slices.IndexFunc(report.Services, func(s services.Service) bool { return s.NodeID == node })
@@ -793,7 +808,7 @@ func TestSigningKeepsToTheNodesOfTheToken(t *testing.T) {
 func TestABaselineIsSignedOnlyAsShown(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", listening("web.service", "tcp/*:80"))
-	f.minute()
+	f.minutes(2)
 	if b := f.ledger("").Baselines[0]; b.Hash != "" || b.Reason != "source_silent" {
 		t.Fatalf("without the containers: %+v", b)
 	}
@@ -801,7 +816,7 @@ func TestABaselineIsSignedOnlyAsShown(t *testing.T) {
 	f.minute()
 	shown := f.ledger("").Baselines[0]
 	f.units("node-a", listening("web.service", "tcp/*:80"), looseProcess("nc", "tcp/*:4444"))
-	f.minute()
+	f.minutes(2)
 	var refusal struct {
 		Error    model.APIError         `json:"error"`
 		Observed services.BaselineOffer `json:"observed"`
@@ -881,7 +896,9 @@ func TestARebuiltGraphGivesTheSameAnswers(t *testing.T) {
 		_ = os.Remove(filepath.Join(f.dir, "graph.db"+suffix))
 	}
 	f.open()
+	f.clock.advance(-time.Minute)
 	f.reportAll()
+	f.reportAgain()
 	if after := ask(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("before %+v\nafter  %+v", before, after)
 	}

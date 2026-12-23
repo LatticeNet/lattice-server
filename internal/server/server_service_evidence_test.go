@@ -177,7 +177,8 @@ func TestAReportIsNewByItsCaptureTime(t *testing.T) {
 		t.Errorf("a report without a capture time is not shown: %+v", s)
 	}
 	now := f.clock.now()
-	send("a fresh capture with the hash of the first", now.Add(time.Minute), intruder, "exposure.unexpected: 0/nc on name-node-a listens on an undeclared port")
+	send("a fresh capture with the hash of the first", now.Add(30*time.Second), intruder)
+	send("and one more", now.Add(time.Minute), intruder, "exposure.unexpected: 0/nc on name-node-a listens on an undeclared port")
 	// A batch that was held up on the way does not undo a later one.
 	send("a late one", now, base)
 	now = now.Add(-time.Minute)
@@ -424,7 +425,7 @@ func TestAChangeWithoutASyncedDirectoryIsAnsweredAsStored(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("web.service"), running("api.service"))
 	f.containers("node-a")
-	f.minute()
+	f.minutes(2)
 	report := f.ledger("")
 	hash := map[string]string{}
 	for _, s := range report.Services {
@@ -473,7 +474,7 @@ func TestAChangeWithoutASyncedDirectoryIsAnsweredAsStored(t *testing.T) {
 func TestANoteStaysOutOfTheAudit(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("web.service"))
-	f.minute()
+	f.minutes(2)
 	s := f.row("node-a/systemd/web.service")
 	f.call(http.MethodPost, "/api/services/declare", map[string]any{"note": "marker-declare", "items": []any{map[string]string{"id": s.ID, "observed_hash": s.ObservedHash}}}, nil)
 	f.retire("node-a/systemd/web.service", "marker-retire")
@@ -632,4 +633,245 @@ func TestASlowStartUnderAClockThatIsCorrected(t *testing.T) {
 
 	f.units("node-a", up(started.Add(time.Minute)))
 	f.sent("the port does not come back", f.minutes(8), "ledger.drift: web.service on name-node-a differs from its declaration")
+}
+
+// What is hours old when it arrives opens nothing, whether it comes from the
+// collector that reported last or from the one it replaced.
+func TestALateReportProvesNothing(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", listening("web.service", "tcp/*:80"))
+	f.containers("node-a")
+	f.minutes(2)
+	f.signBaseline("node-a")
+	f.minute()
+	old := f.clock.now().Add(-time.Hour)
+	delete(f.lists, "node-a/units")
+	late := func(when, collector string, captured time.Duration, list ...observed) {
+		t.Helper()
+		b := f.batch("node-a", collector, list...)
+		b.Hash, b.ObservedAt = "late", old.Add(captured)
+		f.clock.advance(time.Minute)
+		f.reportAll()
+		f.deliver(b)
+		f.sent(when, f.sweep())
+	}
+	intruder := looseProcess("nc", "tcp/*:4444")
+	late("while the last report is valid", "services", 0, intruder)
+	f.balance("the newer report stays", "node-a/systemd/web.service", services.BalanceOK)
+	f.sent("the last report expires", f.minutes(7))
+
+	late("the first one", "units", 2*time.Minute, intruder, failed("job.service"))
+	if s := f.row("node-a/process/0/nc"); s.Signable || s.SignableReason != services.ReasonSourceSilent || s.Health != services.HealthUnknown {
+		t.Errorf("a late report: %+v", s)
+	}
+	late("the second one, long after it was due", "units", 2*time.Minute+time.Second, intruder, failed("job.service"))
+	f.balance("nothing is concluded", "node-a/systemd/web.service", services.BalanceUnknown)
+	if len(f.active()) != 0 {
+		t.Errorf("incidents = %v", f.active())
+	}
+}
+
+// After the clock of a node was set back its reports count again from the second
+// one on, long before the last one of the old clock has expired.
+func TestReportsCountAgainAfterAClockWasSetBack(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	due := f.certExpiring("shop.example", 5*testDay)
+	due.scheduled = "false"
+	f.units("node-a", listening("web.service", "tcp/*:80"), failed("job.service"))
+	f.containers("node-a")
+	f.certs["node-a"] = []testCert{due}
+	f.minutes(3)
+	f.sign("node-a/systemd/web.service")
+	f.minutes(2)
+	open := f.active()
+	if len(open) != 2 {
+		t.Fatalf("incidents = %v", open)
+	}
+
+	f.skew = -time.Hour
+	renewed := f.certExpiring("shop.example", 80*testDay)
+	f.units("node-a", listening("web.service", "tcp/*:80"), running("job.service"))
+	f.certs["node-a"] = []testCert{renewed}
+	f.sent("one report", f.minute())
+	if got := f.active(); !slices.Equal(got, open) {
+		t.Errorf("one old capture changed the incidents: %v", got)
+	}
+	if got := f.minutes(3); len(got) != 2 || len(f.active()) != 0 {
+		t.Errorf("the reports do not count again: %q, %v", got, f.active())
+	}
+	f.balance("signed", "node-a/systemd/web.service", services.BalanceOK)
+	f.units("node-a", listening("web.service", "tcp/*:80"), failed("job.service"))
+	f.sent("fails again", f.minutes(2), "service.failed: job.service on name-node-a failed")
+}
+
+// A report that cannot be told from a repeated one, and one that lacks a part,
+// break a row and conclude nothing.
+func TestAReportThatLacksSomethingBreaksARow(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	base, changed := listening("web.service", "tcp/*:80"), listening("web.service", "tcp/*:80", "tcp/*:81")
+	f.units("node-a", base, running("job.service"))
+	f.containers("node-a")
+	f.minutes(2)
+	f.signBaseline("node-a")
+	f.minute()
+	undated := func(when string, list ...observed) {
+		t.Helper()
+		b := f.batch("node-a", "units", list...)
+		b.Hash = when
+		delete(f.lists, "node-a/units")
+		f.clock.advance(time.Minute)
+		f.reportAll()
+		f.deliver(b)
+		f.sent(when, f.sweep())
+	}
+	f.units("node-a", changed, failed("job.service"))
+	f.sent("once", f.minute())
+	undated("without a capture time", changed, failed("job.service"))
+	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceUnknown || s.BalanceReason != services.ReasonFieldMissing || s.Signable {
+		t.Errorf("a report without a capture time: %s %s, signable %v", s.Balance, s.BalanceReason, s.Signable)
+	}
+	f.units("node-a", changed, failed("job.service"))
+	f.sent("once again", f.minute())
+	if got := f.minute(); len(got) != 2 {
+		t.Fatalf("twice in a row: %q", got)
+	}
+	undated("it ends nothing", base, running("job.service"))
+	f.units("node-a", base, running("job.service"))
+	f.sent("nor does one report after it", f.minute())
+	if got := f.minute(); len(got) != 2 {
+		t.Fatalf("two do: %q", got)
+	}
+
+	empty := base
+	empty.listen = `{}`
+	f.units("node-a", empty, running("job.service"))
+	f.sent("a listen fact without a list", f.minutes(4))
+	if s := f.row("node-a/systemd/web.service"); s.Balance != services.BalanceUnknown || s.BalanceReason != services.ReasonFieldMissing || s.SignableReason != services.ReasonFieldMissing || s.Exposure != services.ExposureUnknown {
+		t.Errorf("a listen fact without a list: %+v", s)
+	}
+}
+
+// The data port that is open while a service is signed is shown and not signed.
+func TestAPortThatOnlyOneReportHasIsNotSigned(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	port := 40000
+	ftp := func() observed {
+		port++
+		return listening("ftp.service", "tcp/*:21", fmt.Sprintf("tcp/*:%d", port))
+	}
+	minute := func(when string, want ...string) {
+		t.Helper()
+		f.units("node-a", ftp(), running("web.service"))
+		f.sent(when, f.minute(), want...)
+	}
+	f.containers("node-a")
+	f.units("node-a", ftp(), running("web.service"))
+	f.minute()
+	minute("two reports")
+	p := f.wire("node-a/systemd/ftp.service")["proposed"]
+	if !reflect.DeepEqual(dig(p, "listen"), []any{"tcp/*:21"}) || !reflect.DeepEqual(dig(p, "seen_once"), []any{"tcp/*:40002"}) {
+		t.Errorf("proposed = %v", p)
+	}
+	hash := f.row("node-a/systemd/ftp.service").ObservedHash
+	minute("another data port")
+	// The hash is still good: what it signs has not changed.
+	if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": "service:node-a/systemd/ftp.service", "observed_hash": hash}}}, nil); status != http.StatusOK {
+		t.Fatalf("declare = %d", status)
+	}
+	f.signBaseline("node-a")
+	if d, _ := f.declared("node-a/systemd/ftp.service"); !slices.Equal(d.Snapshot.Listen, []string{"tcp/*:21"}) {
+		t.Errorf("signed = %+v", d.Snapshot)
+	}
+	for range 5 {
+		minute("other data ports")
+	}
+}
+
+// Agents list the units of a user while they run, and they end with the session.
+func TestAUserWhoLogsOutTakesNoServiceAway(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	user := func(uid, name string, ports ...string) observed {
+		o := unit(name, "syncthing", "active", "running", ports...)
+		o.path, o.labels = "systemd-user/"+uid+"/"+name, map[string]string{"supervisor": "systemd-user", "unit": name, "uid": uid, "exe": "syncthing"}
+		return o
+	}
+	sync, bar, other := user("1000", "syncthing.service", "tcp/*:22000"), user("1000", "bar.service"), user("1001", "syncthing.service")
+	f.units("node-a", running("web.service"), sync, bar, other)
+	f.containers("node-a")
+	f.minutes(2)
+	f.signBaseline("node-a")
+	f.minute()
+
+	f.units("node-a", running("web.service"), other)
+	f.sent("logged out", f.minutes(6))
+	if s := f.row("node-a/systemd-user/1000/syncthing.service"); s.Balance != services.BalanceUnknown || s.BalanceReason != services.ReasonSessionEnded {
+		t.Errorf("syncthing = %s %s", s.Balance, s.BalanceReason)
+	}
+	f.units("node-a", running("web.service"), sync, bar, other)
+	f.sent("logged in again", f.minutes(3))
+	f.units("node-a", running("web.service"), bar, other)
+	f.sent("one unit is gone and the user is there", f.minutes(3), "ledger.drift: 1000/syncthing.service on name-node-a is gone")
+}
+
+// A service whose ports cannot be told yet is not signed: not alone, not with
+// others and not in a baseline.
+func TestAServiceThatStartsIsNotSigned(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	up := func(since time.Time, ports ...string) observed {
+		return with(listening("web.service", ports...), fmt.Sprintf(`{"active":"active","sub":"running","since":%q}`, since.UTC().Format(time.RFC3339)))
+	}
+	f.containers("node-a")
+	other := running("other.service")
+	f.units("node-a", up(f.clock.now().Add(-time.Hour), "tcp/*:80"), other)
+	f.minute()
+	refused := func(when string) {
+		t.Helper()
+		s := f.wire("node-a/systemd/web.service")
+		if s["signable"] != false || s["signable_reason"] != "starting" || s["proposed"] != nil {
+			t.Errorf("%s: signable %v %v, proposed %v", when, s["signable"], s["signable_reason"], s["proposed"])
+		}
+		var out declareAnswer
+		if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"items": []any{map[string]string{"id": "service:node-a/systemd/web.service"}}}, &out); status != http.StatusConflict || out.Error.Code != "starting" {
+			t.Errorf("%s: declare = %d %+v", when, status, out)
+		}
+	}
+	refused("one report")
+	if b := f.ledger("").Baselines[0]; b.Hash != "" || b.Reason != services.ReasonStarting {
+		t.Errorf("a baseline after one report: %+v", b)
+	}
+	leftOut := func(when string) {
+		t.Helper()
+		refused(when)
+		if b := f.ledger("").Baselines[0]; b.Hash == "" || !slices.Equal(b.LeftOut, []services.LeftOut{{ID: "service:node-a/systemd/web.service", Reason: "starting"}}) {
+			t.Errorf("%s: baseline = %+v", when, b)
+		}
+	}
+	f.minutes(2)
+	started := f.clock.now()
+	f.units("node-a", with(listening("web.service"), `{"active":"deactivating","sub":"stop-sigterm"}`), other)
+	f.minute()
+	leftOut("on its way down")
+	f.units("node-a", with(listening("web.service"), `{"active":"inactive","sub":"dead"}`), other)
+	f.minute()
+	f.units("node-a", up(started), other)
+	f.minutes(2)
+	leftOut("up without a port")
+	f.units("node-a", up(started, "tcp/*:80"), other)
+	f.minute()
+	leftOut("a port that one report has")
+	f.minute()
+	f.signBaseline("node-a")
+	if d, _ := f.declared("node-a/systemd/web.service"); !slices.Equal(d.Snapshot.Listen, []string{"tcp/*:80"}) {
+		t.Errorf("signed = %+v", d.Snapshot)
+	}
+	f.sent("nothing to tell", f.minutes(4))
+
+	// A service that never listens can be signed once it had the time to.
+	f.units("node-a", up(started.Add(time.Hour), "tcp/*:80"), other, with(running("quiet.service"), fmt.Sprintf(`{"active":"active","sub":"running","since":%q}`, f.clock.now().UTC().Format(time.RFC3339))))
+	f.minutes(3)
+	if s := f.row("node-a/systemd/quiet.service"); s.Signable || s.SignableReason != services.ReasonStarting {
+		t.Errorf("a quiet service after three minutes: %+v", s)
+	}
+	f.minutes(3)
+	f.sign("node-a/systemd/quiet.service")
 }

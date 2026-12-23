@@ -60,7 +60,10 @@ func (w *Watch) observe(l *ledger) {
 		if t == nil {
 			t = &track{}
 		}
-		if s.Health != services.HealthUnknown && s.ObservedAt.After(t.scan) {
+		switch {
+		case s.Scan.Captured.IsZero():
+			*t = track{scan: t.scan, wasOn: t.wasOn, offWhileUp: t.offWhileUp} // it breaks a row, whatever it says
+		case s.Health != services.HealthUnknown && s.ObservedAt.After(t.scan):
 			t.observe(s)
 		}
 		next[s.ID] = t
@@ -152,7 +155,7 @@ func unitOff(s *services.Service) bool {
 func noFile(s *services.Service) bool { return s.Supervisor == systemdSupervisor && s.Origin == "" }
 
 func (w *Watch) service(l *ledger, s *services.Service, open *store.Incident) (*Problem, *Ending) {
-	if s.Health == services.HealthUnknown {
+	if s.Health == services.HealthUnknown || s.Scan.Captured.IsZero() {
 		return nil, nil
 	}
 	t := w.services[s.ID]

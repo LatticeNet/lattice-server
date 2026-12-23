@@ -92,18 +92,20 @@ func (l *ledger) readCertificates(snap graph.NodeSnapshot) {
 	for i := range l.certs {
 		l.certByID[l.certs[i].id] = &l.certs[i]
 	}
+	undated := map[string]bool{}
 	for _, src := range snap.Sources {
 		if src.Collector == sourceCerts {
-			if src.Status == graph.StatusFresh {
+			undated[src.NodeID] = src.CapturedAt.IsZero()
+			usable := src.Status == graph.StatusFresh && !undated[src.NodeID]
+			if usable {
 				l.certReports[src.NodeID] = src
 			}
-			l.whole[[2]string{src.NodeID, sourceCerts}] = src.Status == graph.StatusFresh &&
-				!foreign[src.NodeID] && listed[src.NodeID] < maxLineages
+			l.whole[[2]string{src.NodeID, sourceCerts}] = usable && !foreign[src.NodeID] && listed[src.NodeID] < maxLineages
 		}
 	}
 	for _, f := range snap.Facts {
 		c := l.certByID[f.Entity]
-		if c == nil || f.Origin != graph.OriginObserved || f.Status != graph.StatusFresh {
+		if c == nil || f.Origin != graph.OriginObserved || f.Status != graph.StatusFresh || undated[c.nodeID] {
 			continue
 		}
 		switch f.Key {

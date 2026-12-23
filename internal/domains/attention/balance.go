@@ -76,11 +76,6 @@ type standing struct {
 	balanced, balancedUp int
 }
 
-// startGrace is how long a unit may take after its start until a port that it
-// does not have counts as lost or closed. After a restart of the machine some
-// need minutes.
-const startGrace = 5 * time.Minute
-
 // start is the last start of a unit that a report named.
 type start struct {
 	since string    // as the node wrote it
@@ -103,16 +98,16 @@ func (t start) observe(s *services.Service) start {
 // its clock while its services start, the second one after a restart of this
 // server. Containers do not say when they started.
 func (t start) recent(s *services.Service) bool {
-	if !t.seen.IsZero() && s.Scan.Arrived.Sub(t.seen) < startGrace {
-		return true
-	}
-	since, err := time.Parse(time.RFC3339, s.Since)
-	return err == nil && s.Scan.Captured.Sub(since).Abs() < startGrace
+	return !t.seen.IsZero() && s.Scan.Arrived.Sub(t.seen) < services.StartGrace || s.JustStarted()
 }
 
 func (t *standing) observe(s *services.Service, justStarted bool) {
 	if !t.signedAt.Equal(s.Declaration.SignedAt) {
 		*t = standing{scan: t.scan, signedAt: s.Declaration.SignedAt}
+	}
+	if s.Scan.Captured.IsZero() {
+		*t = standing{scan: t.scan, signedAt: t.signedAt} // it breaks a row, whatever it says
+		return
 	}
 	isNew, inARow := s.Scan.Follows(t.scan)
 	if !isNew {
@@ -192,7 +187,9 @@ func (t *listening) observe(ports []string, scan services.Scan) {
 }
 
 func (t *listening) interrupt(scan services.Scan) {
-	if isNew, _ := scan.Follows(t.scan); isNew {
+	if scan.Captured.IsZero() {
+		*t = listening{scan: t.scan}
+	} else if isNew, _ := scan.Follows(t.scan); isNew {
 		*t = listening{scan: scan}
 	}
 }

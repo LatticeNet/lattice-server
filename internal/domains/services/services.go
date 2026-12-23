@@ -130,6 +130,11 @@ type Service struct {
 	// other services may be missing from its list. See Doubt.
 	gap     string
 	listCut bool
+	// twice says that the report before this one had the service as well, and wasUp
+	// that it ran. stays are the ports that both had, and seenOnce those of the last
+	// one alone.
+	twice, wasUp    bool
+	stays, seenOnce []string
 	// expects are the public ports the catalogue names.
 	expects []int
 }
@@ -353,7 +358,9 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.Origin = cmp.Or(svc.Origin, spec.Origin)
 		}
 		var listen listenFact
-		knowsListen := fresh(facts[factKey{e.ID, factListen}], &listen)
+		listenRecord, listed := facts[factKey{e.ID, factListen}]
+		// A fact without a list does not say that there are no ports.
+		knowsListen := fresh(listenRecord, &listen) && listen.Ports != nil
 		knowsPorts := knowsListen
 		var state stateFact
 		stateRecord, reported := facts[factKey{e.ID, factState}]
@@ -367,7 +374,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.Health = healthOf(state.Active, state.Sub)
 			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
 			svc.Restarts, svc.Count, svc.Replicas, svc.ExitCode = state.Restarts, state.Count, state.Replicas, state.ExitCode
-			knowsPorts = true // the same batch would have listed them
+			knowsPorts = knowsListen || !listed // the same batch would have listed them
 			// Links came in that batch as well, so they are as old as the state.
 			svc.Links = append(svc.Links, links[e.ID]...)
 		}
@@ -377,6 +384,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.Exposure = exposureOf(svc.Ports)
 		}
 		svc.judge(lists, e.Source[strings.LastIndexByte(e.Source, '/')+1:], knowsSpec && knowsListen && svc.Health != HealthUnknown)
+		svc.remember(listenRecord.Previous, stateRecord.Previous)
 		out = append(out, svc)
 	}
 	sortServices(out)

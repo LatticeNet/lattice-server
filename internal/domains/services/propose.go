@@ -11,8 +11,14 @@ import (
 
 // Proposal is what a signature on a service would say. A client sends back its
 // hash, so everything the signature changes has to be in here.
+//
+// Its ports are those that two reports in a row had. A data port that happens to
+// be open would be missed a minute later.
 type Proposal struct {
 	store.ServiceSnapshot
+	// SeenOnce are the ports that only the last report had. They are shown, and
+	// neither signed nor part of the hash.
+	SeenOnce []string `json:"seen_once,omitempty"`
 	// CarriedOver names the fields that could not be seen, because the service does
 	// not run, and keep the value that was signed before.
 	CarriedOver []string `json:"carried_over,omitempty"`
@@ -32,7 +38,10 @@ type Replaced struct {
 	Revision int64  `json:"revision"`
 }
 
-func (p Proposal) hash() string { return hashOf(p) }
+func (p Proposal) hash() string {
+	p.SeenOnce = nil
+	return hashOf(p)
+}
 
 func hashOf(v any) string {
 	raw, err := json.Marshal(v)
@@ -45,19 +54,31 @@ func hashOf(v any) string {
 
 // refusal is why the service cannot be signed, or "". A list that is cut says
 // nothing about the services on it, so it is no reason.
-func (s *Service) refusal() string {
-	if s.gap == "" && s.isJob() {
+func (s *Service) refusal(ledger store.ServiceLedger) string {
+	switch {
+	case s.gap != "":
+		return s.gap
+	case s.isJob():
 		return RefusedJob
+	case s.starting(declaredPorts(ledger, s)):
+		return ReasonStarting
 	}
-	return s.gap
+	return ""
+}
+
+func declaredPorts(ledger store.ServiceLedger, s *Service) []string {
+	return ledger.Declarations[LedgerKey(s.ID)].Snapshot.Listen
 }
 
 // propose says what a signature would replace the declaration of the service
 // with. The service has no refusal.
 func (s *Service) propose(ledger store.ServiceLedger) Proposal {
 	p := Proposal{ServiceSnapshot: store.ServiceSnapshot{
-		Supervisor: s.Supervisor, Origin: s.Origin, Enabled: s.Enabled, Exe: s.Exe, Image: s.Image, Listen: portsOf(s.Ports).list(),
+		Supervisor: s.Supervisor, Origin: s.Origin, Enabled: s.Enabled, Exe: s.Exe, Image: s.Image, Listen: portsOf(s.stays).list(),
 	}}
+	if s.Up() {
+		p.SeenOnce = s.seenOnce
+	}
 	prior, ok := ledger.Declarations[LedgerKey(s.ID)]
 	if !ok {
 		if revision := ledger.Undeclared[LedgerKey(s.ID)]; revision != 0 {
@@ -80,7 +101,7 @@ func (s *Service) propose(ledger store.ServiceLedger) Proposal {
 
 // offer fills in what a row says about signing the service.
 func (s *Service) offer(ledger store.ServiceLedger) {
-	if s.SignableReason = s.refusal(); s.SignableReason != "" {
+	if s.SignableReason = s.refusal(ledger); s.SignableReason != "" {
 		return
 	}
 	p := s.propose(ledger)

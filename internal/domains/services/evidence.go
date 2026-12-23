@@ -1,6 +1,7 @@
 package services
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -18,11 +19,20 @@ const (
 	ReasonSourceSilent  = "source_silent"   // the node reports, but not this list, as when Docker does not answer
 	ReasonListCut       = "list_cut"        // the node runs more than an agent reports
 	ReasonListenCut     = "listen_cut"      // the service listens on more ranges than an agent reports
-	ReasonFieldMissing  = "field_missing"   // the report lacks a part of what is compared
+	ReasonFieldMissing  = "field_missing"   // the report lacks a part of what is compared, or when it was captured
 	ReasonNotListedNow  = "not_listed_now"  // agents list such a unit only while it runs
 	ReasonNoUnitsListed = "no_units_listed" // the list of a machine without systemd, or of one that did not answer
 	ReasonImageByID     = "image_by_id"     // Docker names the image by its id, which can be the declared one
+	ReasonSessionEnded  = "session_ended"   // a unit of a user of whom no unit is listed, as when nobody is logged in
+	// ReasonStarting is for a signature alone: which ports the service has cannot
+	// be told yet.
+	ReasonStarting = "starting"
 )
+
+// StartGrace is how long a unit may take after its start until a port that it
+// does not have counts as lost or closed. After a restart of the machine some
+// need minutes.
+const StartGrace = 5 * time.Minute
 
 // Scan identifies one report of a collector. Two deliveries of one capture are
 // one report.
@@ -51,13 +61,13 @@ type nodeSource struct{ nodeID, source string }
 type Lists struct {
 	status map[nodeSource]string
 	scans  map[nodeSource]Scan
-	// reporting holds the nodes with any current list, and units those with a
-	// systemd unit on one.
-	reporting, units map[string]bool
+	// reporting holds the nodes with any current list, units those with a systemd
+	// unit on one, and users "<node>/<uid>" of the listed units of users.
+	reporting, units, users map[string]bool
 }
 
 func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
-	l := Lists{status: map[nodeSource]string{}, scans: map[nodeSource]Scan{}, reporting: map[string]bool{}, units: map[string]bool{}}
+	l := Lists{status: map[nodeSource]string{}, scans: map[nodeSource]Scan{}, reporting: map[string]bool{}, units: map[string]bool{}, users: map[string]bool{}}
 	for _, c := range CoverageOf(nodes, snap) {
 		l.status[nodeSource{c.NodeID, c.Source}] = c.Status
 		if c.Status == CoverageFresh || c.Status == CoveragePartial {
@@ -68,9 +78,15 @@ func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
 		l.scans[nodeSource{r.NodeID, r.Collector}] = Scan{Captured: r.CapturedAt, Arrived: r.ObservedAt, Expires: r.ExpiresAt}
 	}
 	for _, e := range snap.Entities {
-		if e.Kind == EntityKind && e.Labels["supervisor"] == supervisorSystemd {
-			nodeID, _, _ := strings.Cut(LedgerKey(e.ID), "/")
+		if e.Kind != EntityKind {
+			continue
+		}
+		nodeID, _, _ := strings.Cut(LedgerKey(e.ID), "/")
+		switch e.Labels["supervisor"] {
+		case supervisorSystemd:
 			l.units[nodeID] = true
+		case supervisorUser:
+			l.users[nodeID+"/"+e.Labels["uid"]] = true
 		}
 	}
 	return l
@@ -80,7 +96,11 @@ func ListsOf(nodes []model.Node, snap graph.NodeSnapshot) Lists {
 // one, or "".
 func (l Lists) source(nodeID, source string) (Scan, string) {
 	at := nodeSource{nodeID, source}
-	switch l.status[at] {
+	status := l.status[at]
+	if (status == CoverageFresh || status == CoveragePartial) && l.scans[at].Captured.IsZero() {
+		return l.scans[at], ReasonFieldMissing
+	}
+	switch status {
 	case CoverageFresh:
 		return l.scans[at], ""
 	case CoveragePartial:
@@ -90,6 +110,13 @@ func (l Lists) source(nodeID, source string) (Scan, string) {
 		return l.scans[at], ReasonSourceSilent
 	}
 	return l.scans[at], ReasonNodeSilent
+}
+
+// Whole reports that the last list of a source is current and complete, so that
+// what is not on it does not exist.
+func (l Lists) Whole(nodeID, source string) bool {
+	_, reason := l.source(nodeID, source)
+	return reason == ""
 }
 
 // Absent returns the last report of the list that would have a service, and why
@@ -115,7 +142,7 @@ func (l Lists) Absent(nodeID, service string) (Scan, string) {
 // collector is the one that listed it.
 func (s *Service) judge(l Lists, collector string, complete bool) {
 	if collector != SourceUnits && collector != SourceContainers {
-		s.gap = ReasonFieldMissing // an old collector, which reports less
+		s.Scan, s.gap = l.scans[nodeSource{s.NodeID, collector}], ReasonFieldMissing // an old collector, which reports less
 		return
 	}
 	scan, reason := l.source(s.NodeID, collector)
@@ -141,4 +168,44 @@ func (s *Service) Doubt() string {
 		return ReasonListCut
 	}
 	return s.gap
+}
+
+// remember notes what the report before this one said about the service. Without
+// one that was in a row with it, nothing can be said about what stays.
+func (s *Service) remember(listen, state json.RawMessage) {
+	var was listenFact
+	if json.Unmarshal(listen, &was) != nil || was.Ports == nil || was.Truncated {
+		return
+	}
+	var then stateFact
+	_ = json.Unmarshal(state, &then)
+	s.twice, s.wasUp = true, healthOf(then.Active, then.Sub) == HealthRunning && then.Active != "activating"
+	before, now := portsOf(was.Ports), portsOf(s.Ports)
+	s.stays, s.seenOnce = Common(was.Ports, s.Ports), now.minus(before).list()
+}
+
+// JustStarted judges by the clock of the node alone. Only system units say when
+// they started.
+func (s *Service) JustStarted() bool {
+	since, err := time.Parse(time.RFC3339, s.Since)
+	return err == nil && s.Scan.Captured.Sub(since).Abs() < StartGrace
+}
+
+// starting reports a service whose ports cannot be told yet: a signature would
+// keep a list that is wrong a minute later. declared are the ports that a
+// signature would replace.
+func (s *Service) starting(declared []string) bool {
+	switch {
+	case s.Active == "deactivating", s.Active == "activating" && s.Health == HealthRunning:
+		return true // on its way down or up, or half of a restart
+	case !s.Up():
+		return s.wasUp && s.Health == HealthStopped
+	case !s.twice:
+		return true
+	case s.JustStarted() || !s.wasUp:
+		return len(s.stays) == 0 || len(s.seenOnce) > 0 || len(portsOf(declared).minus(portsOf(s.stays))) > 0
+	}
+	// It just opened its first port. Containers, units of users and loose processes
+	// do not say when they started, and a slow unit takes longer than StartGrace.
+	return len(s.stays) == 0 && len(s.seenOnce) > 0
 }

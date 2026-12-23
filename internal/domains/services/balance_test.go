@@ -14,10 +14,10 @@ import (
 
 var testNow = time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
 
-// running is an enabled local unit that listens on ports.
+// running is an enabled local unit that listens on ports, and did before.
 func running(ports ...string) Service {
 	return Service{ID: "service:n1/systemd/web.service", NodeID: "n1", Name: "web.service", LocalName: "web.service", Unit: "web.service",
-		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports}
+		Supervisor: "systemd", Origin: "local", Enabled: "enabled", Exe: "web", Health: HealthRunning, Active: "active", Ports: ports, Since: "2026-12-01T00:00:00Z", twice: true, wasUp: true, stays: ports}
 }
 
 func container(image string) Service {
@@ -85,7 +85,7 @@ func TestBalance(t *testing.T) {
 func node(status string) (nodes []model.Node, snap graph.NodeSnapshot) {
 	nodes = []model.Node{{ID: "n1", Name: "n1"}}
 	for _, collector := range []string{SourceUnits, SourceContainers} {
-		snap.Sources = append(snap.Sources, graph.SourceRecord{NodeID: "n1", Collector: collector, Status: status, ObservedAt: testNow, ExpiresAt: testNow.Add(5 * time.Minute)})
+		snap.Sources = append(snap.Sources, graph.SourceRecord{NodeID: "n1", Collector: collector, Status: status, ObservedAt: testNow, CapturedAt: testNow, ExpiresAt: testNow.Add(5 * time.Minute)})
 	}
 	snap.Entities = []graph.EntityRecord{{ID: "service:n1/systemd/lattice-agent.service", Kind: EntityKind, Source: "agent:n1/units", Labels: map[string]string{"supervisor": "systemd"}}}
 	return nodes, snap
@@ -290,5 +290,50 @@ func TestWhichReportsFollowEachOther(t *testing.T) {
 	}
 	if isNew, inARow := first.Follows(Scan{}); !isNew || inARow {
 		t.Errorf("the first one: new %v in a row %v", isNew, inARow)
+	}
+}
+
+func TestStarting(t *testing.T) {
+	up := func(twice, wasUp bool, since time.Duration, stays, once []string) Service {
+		s := running()
+		s.Scan.Captured, s.twice, s.wasUp, s.stays, s.seenOnce, s.Since = testNow, twice, wasUp, stays, once, ""
+		if since != 0 {
+			s.Since = testNow.Add(-since).Format(time.RFC3339)
+		}
+		return s
+	}
+	down := func(health, active string, wasUp bool) Service {
+		s := up(true, wasUp, 0, nil, nil)
+		s.Health, s.Active = health, active
+		return s
+	}
+	web, more := []string{"tcp/*:80"}, []string{"tcp/*:80", "tcp/*:443"}
+	for _, tc := range []struct {
+		name     string
+		s        Service
+		declared []string
+		want     bool
+	}{
+		{"runs for long", up(true, true, time.Hour, web, nil), nil, false},
+		{"runs for long without a port", up(true, true, time.Hour, nil, nil), nil, false},
+		{"runs for long and lost a port", up(true, true, time.Hour, web, nil), more, false},
+		{"a data port beside its own", up(true, true, time.Hour, web, []string{"tcp/*:4000"}), nil, false},
+		{"its first port, late", up(true, true, time.Hour, nil, web), nil, true},
+		{"one report only", up(false, false, time.Hour, nil, web), nil, true},
+		{"started, no port", up(true, true, time.Minute, nil, nil), nil, true},
+		{"started, all ports there", up(true, true, time.Minute, web, nil), nil, false},
+		{"started, one more port", up(true, true, time.Minute, web, []string{"tcp/*:443"}), nil, true},
+		{"started, a declared port is missing", up(true, true, time.Minute, web, nil), more, true},
+		{"a container that was down before", up(true, false, 0, nil, nil), nil, true},
+		{"a container that ran before", up(true, true, 0, nil, nil), nil, false},
+		{"on its way up", down(HealthRunning, "activating", false), nil, true},
+		{"on its way down", down(HealthStopped, "deactivating", true), nil, true},
+		{"just stopped", down(HealthStopped, "inactive", true), nil, true},
+		{"stopped", down(HealthStopped, "inactive", false), nil, false},
+		{"tried again and again", down(HealthFlapping, "activating", false), nil, false},
+	} {
+		if got := tc.s.starting(tc.declared); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
 	}
 }

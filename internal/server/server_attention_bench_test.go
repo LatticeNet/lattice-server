@@ -96,6 +96,10 @@ func attentionFleet(tb testing.TB) (srv *Server, now time.Time) {
 			certs.Facts = append(certs.Facts, model.GraphFact{Entity: id, Key: "tls.cert", Value: json.RawMessage(
 				fmt.Sprintf(`{"dns_names":["site-%d.example"],"not_before":%q,"not_after":%q}`, i, now.Format(time.RFC3339), now.Add(90*24*time.Hour).Format(time.RFC3339)))})
 		}
+		// Only what two reports agree about can be signed.
+		earlier := units
+		earlier.ObservedAt = now.Add(-time.Minute)
+		ingest(earlier)
 		ingest(units)
 		ingest(certs)
 		ingest(model.FactBatch{NodeID: nodeID, Collector: "containers", Schema: model.GraphSchemaV1, Hash: "h", TTLSec: 86400, ObservedAt: now})

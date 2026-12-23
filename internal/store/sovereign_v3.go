@@ -177,6 +177,11 @@ func (s *Store) RekeyNode(oldID, newID string) (RekeyNodeResult, error) {
 		delete(staged.SingBoxLiveness, oldID)
 		staged.SingBoxLiveness[newID] = v
 	}
+	if v, ok := staged.SSHGuardRetirements[oldID]; ok {
+		delete(staged.SSHGuardRetirements, oldID)
+		v.NodeID = newID
+		staged.SSHGuardRetirements[newID] = v
+	}
 	if v, ok := staged.NodeOfflineAlerts[oldID]; ok {
 		delete(staged.NodeOfflineAlerts, oldID)
 		staged.NodeOfflineAlerts[newID] = v

@@ -169,6 +169,9 @@ type NotifyDelivery struct {
 	// delivery; an incident escalation sends at critical. Other channel
 	// kinds ignore it.
 	BarkLevel string `json:"bark_level,omitempty"`
+	// Critical marks a delivery that is critical although its event type is
+	// not: an incident of a warning kind that became critical.
+	Critical bool `json:"critical,omitempty"`
 	// HeldUntil is set when the rule's quiet hours held the delivery; its
 	// first attempt waits until then.
 	HeldUntil time.Time `json:"held_until,omitzero"`

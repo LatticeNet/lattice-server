@@ -259,11 +259,13 @@ func (s *Server) cutoffLabel(nodeID string) string {
 // its first request, then watches the file.
 func (s *Server) startCutoff(atStart bool) {
 	var cancelled []string
-	s.cutoff.Release = func() {
-		var err error
-		if cancelled, err = s.cancelWaitingTasks(""); err != nil {
-			s.logger.Printf("cut-off: cancel the tasks that waited: %v", err)
+	s.cutoff.Release = func() error {
+		ids, err := s.cancelWaitingTasks("")
+		cancelled = append(cancelled, ids...)
+		if err != nil {
+			s.logger.Printf("cut-off: orders stay stopped, the tasks that waited could not be cancelled: %v", err)
 		}
+		return err
 	}
 	s.store.SetLeaseHold(s.cutoff.HeldOutside)
 	changed := func(sw cutoff.Switch, on bool) {

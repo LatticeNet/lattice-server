@@ -99,11 +99,11 @@ type Guard struct {
 	store Store
 	path  string
 
-	// Release is called with mu held, so it must not ask the Guard. It is
-	// called when the start option or the file stops holding the
-	// fleet switch and no request holds it, while it is still on. Set it before
-	// the first look at the file.
-	Release func()
+	// Release is called when the start option or the file stops holding the
+	// fleet switch and no request holds it, while it is still on. An error keeps
+	// it on until a later look at the file succeeds. It runs with mu held, so it
+	// must not ask the Guard. Set it before the first look at the file.
+	Release func() error
 
 	// mu comes before the store's lock: a holder of mu may call the store, and
 	// the store never calls back except for HeldOutside, which takes no lock.
@@ -140,7 +140,9 @@ func (g *Guard) setOutsideLocked() error {
 }
 
 // Settle ends a switch of the start option or the file that went while the
-// server was not running. Call it once both had their chance to be on again.
+// server was not running. Call it once both had their chance to be on again. If
+// Release fails the switch is on again: as the file's, which the next look
+// tries to end, or without a path as the start option's, which a request lifts.
 func (g *Guard) Settle() (lifted bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -149,15 +151,25 @@ func (g *Guard) Settle() (lifted bool, err error) {
 		return false, nil
 	}
 	if rec.Fleet == nil {
-		g.release()
+		if err := g.release(); err != nil {
+			sw := &Switch{Source: SourceStart, Reason: "the waiting tasks could not be cancelled", At: time.Now().UTC()}
+			if g.path == "" {
+				g.start = sw
+			} else {
+				sw.Source, g.file = SourceFile, sw
+			}
+			g.outside.Store(true)
+			return false, err
+		}
 	}
 	return rec.Fleet == nil, g.store.SetCutoffOutside(false)
 }
 
-func (g *Guard) release() {
-	if g.Release != nil {
-		g.Release()
+func (g *Guard) release() error {
+	if g.Release == nil {
+		return nil
 	}
+	return g.Release()
 }
 
 // Fleet returns the switch that holds the fleet cut-off on, if any. A nil
@@ -279,7 +291,9 @@ func (g *Guard) CheckFile(now time.Time) (sw Switch, on, changed bool) {
 	}
 	if !present {
 		if _, stored := g.store.CutoffFleet(); !stored && g.start == nil {
-			g.release()
+			if g.release() != nil {
+				return *g.file, true, false
+			}
 		}
 		sw, g.file = *g.file, nil
 		_ = g.setOutsideLocked()

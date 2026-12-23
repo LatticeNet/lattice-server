@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -210,6 +211,7 @@ func TestATaskThatRunsIsNotCancelledByALift(t *testing.T) {
 // does not run either.
 func TestRemovingTheFileCancelsWhatWaited(t *testing.T) {
 	f := newCutoffFixture(t, Options{})
+	f.srv.cutoff.Close() // the test looks at the file itself
 	if err := os.WriteFile(f.file, []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -352,4 +354,60 @@ func TestFleetCutoffFreezesWhatNodesWereTold(t *testing.T) {
 
 func switchForTest() cutoff.Switch {
 	return cutoff.Switch{Source: cutoff.SourceAPI, Reason: "test", At: time.Now()}
+}
+
+// Whatever keeps the waiting tasks from being cancelled keeps the switch on.
+func TestTheSwitchStaysOnUntilWhatWaitedIsCancelled(t *testing.T) {
+	f := newCutoffFixture(t, Options{})
+	f.srv.cutoff.Close() // the test looks at the file itself
+	dir := filepath.Dir(f.file)
+	if err := os.WriteFile(f.file, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.cutoff.CheckFile(time.Now())
+	f.queue(t, "a", "node-a")
+	if err := os.Remove(f.file); err != nil {
+		t.Fatal(err)
+	}
+	setWritable := func(on bool) {
+		mode := os.FileMode(0o500)
+		if on {
+			mode = 0o700
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { setWritable(true) })
+	stays := func(when string) {
+		t.Helper()
+		if !f.srv.workCutOff("node-a") {
+			t.Fatalf("%s: the switch went off", when)
+		}
+		if leased, err := f.st.LeaseTasks("node-a", 3); err != nil || len(leased) != 0 {
+			t.Fatalf("%s: leased %v %v", when, leased, err)
+		}
+	}
+	setWritable(false)
+	f.srv.cutoff.CheckFile(time.Now())
+	stays("after the file went")
+	setWritable(true)
+	f.srv.cutoff.CheckFile(time.Now())
+	if f.srv.workCutOff("node-a") || f.taskStatus(t, "a") != model.TaskCancelled {
+		t.Fatal("the next look did not finish it")
+	}
+
+	// The same when the file went while the server was stopped.
+	f.queue(t, "b", "node-a")
+	if err := f.st.SetCutoffOutside(true); err != nil {
+		t.Fatal(err)
+	}
+	setWritable(false)
+	f.srv.startCutoff(false)
+	stays("after the start")
+	setWritable(true)
+	f.srv.cutoff.CheckFile(time.Now())
+	if f.srv.workCutOff("node-a") || f.taskStatus(t, "b") != model.TaskCancelled {
+		t.Fatal("the next look did not finish the start")
+	}
 }

@@ -74,6 +74,7 @@ func TestEveryTurnOfASwitchReturns(t *testing.T) {
 // two requests may wait for each other's.
 func TestSwitchesTurnUnderLoad(t *testing.T) {
 	f := newCutoffFixture(t, Options{})
+	f.srv.cutoff.Close() // a lane looks at the file itself
 	f.srv.emitNotifyTyped = func(string, string, string) {}
 	admin, _ := f.st.UserByUsername("admin")
 	const rounds = 25

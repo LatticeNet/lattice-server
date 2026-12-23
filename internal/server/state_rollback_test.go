@@ -28,15 +28,10 @@ import (
 // fieldsLostToThePreviousServer are the parts of the state that a server from
 // before they existed drops with its first write. Whoever adds a part here has
 // to say in the release notes what a rollback does to it.
-var fieldsLostToThePreviousServer = []string{
-	"accepted_agent_levels",
-	"cutoff",
-	"nodes.*.agent_frozen",
-	"nodes.*.agent_level",
-	"nodes.*.agent_withheld",
-	"reported_again",
-	"token_access",
-}
+//
+// The previous one, v0.3.1-alpha.13, knows every part but the service ledger, and
+// carries that one along (see TestTheLedgerSurvivesThePreviousServer).
+var fieldsLostToThePreviousServer = []string{}
 
 // TestStateSurvivesThePreviousServer takes a state of this server through a
 // write of the previous one and back. LATTICE_PREVIOUS_SERVER names a binary of
@@ -116,7 +111,20 @@ func TestStateSurvivesThePreviousServer(t *testing.T) {
 	before := readState(t, statePath)
 
 	if binary := os.Getenv("LATTICE_PREVIOUS_SERVER"); binary != "" {
-		runPreviousServer(t, binary, statePath, hotPath, plain, limited, nodeToken["node-a"])
+		runPreviousServer(t, binary, statePath, hotPath, func(call previousCall) {
+			for what, got := range map[string]bool{
+				"plain token":          call(http.MethodGet, "/api/nodes", "", plain) == http.StatusOK,
+				"limited token":        call(http.MethodGet, "/api/nodes", "", limited) == http.StatusUnauthorized, // it is called from loopback
+				"incidents":            call(http.MethodGet, "/api/incidents", "", plain) == http.StatusOK,
+				"notify catalogue":     call(http.MethodGet, "/api/notify/catalogue", "", plain) == http.StatusOK,
+				"hello of a new agent": call(http.MethodPost, "/api/agent/hello", `{"node_id":"node-a","version":"0.4.0","frozen":true,"level":"private","withheld":["tasks"]}`, nodeToken["node-a"]) == http.StatusOK,
+				"a write":              call(http.MethodPost, "/api/tokens", `{"name":"written before","scopes":["node:read"],"ttl_hours":24}`, plain) == http.StatusOK,
+			} {
+				if !got {
+					t.Errorf("previous server: %s", what)
+				}
+			}
+		})
 	} else {
 		after := readState(t, statePath)
 		for _, path := range fieldsLostToThePreviousServer {
@@ -149,20 +157,17 @@ func TestStateSurvivesThePreviousServer(t *testing.T) {
 	if got := from("198.51.100.9", plain); got != http.StatusOK {
 		t.Errorf("the plain token: %d", got)
 	}
-	// The loss a rollback has to be announced with: the token works from
-	// everywhere, and its list of networks is empty.
-	if got := from("198.51.100.9", limited); got != http.StatusOK {
-		t.Errorf("the limited token kept its networks (%d): the release notes say that it loses them", got)
+	if in, out := from("203.0.113.9", limited), from("198.51.100.9", limited); in != http.StatusOK || out != http.StatusUnauthorized {
+		t.Errorf("the limited token: %d inside, %d outside its networks", in, out)
 	}
 	res := doJSON(t, handler, http.MethodGet, "/api/nodes", "", cookies, "")
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Errorf("the session: %d", res.StatusCode)
 	}
-	if srv.workCutOff("node-c") {
-		t.Error("the cut-off survived: the release notes say that it does not")
+	if !srv.workCutOff("node-c") {
+		t.Error("the cut-off is gone")
 	}
-	// The next report brings the levels back; the acceptances are gone.
 	report("node-a", model.AgentLevelPrivate)
 	n, _ := st.Node("node-a")
 	if n.AgentLevel != model.AgentLevelPrivate || n.PublicIP != "" || n.Geo != nil {
@@ -170,8 +175,8 @@ func TestStateSurvivesThePreviousServer(t *testing.T) {
 	}
 	srv.evaluateAgentLevels(srv.now())
 	srv.evaluateIncidents(srv.now())
-	if _, ok := st.ActiveIncident(incidentKey(EventPolicyChanged, "node-a", "", "")); !ok {
-		t.Error("the lost acceptance is not asked for again")
+	if _, ok := st.ActiveIncident(incidentKey(EventPolicyChanged, "node-a", "", "")); ok {
+		t.Error("what was accepted is asked for again")
 	}
 	if _, err := os.Stat(filepath.Join(dir, cutoff.FileName)); err == nil {
 		t.Error("a cut-off file appeared")
@@ -239,8 +244,11 @@ func collectLost(before, after map[string]any, prefix string, lost map[string]bo
 	}
 }
 
+// previousCall sends a request to the previous server and returns the status.
+type previousCall func(method, path, body, token string) int
+
 // runPreviousServer runs the binary on the state, uses it and stops it.
-func runPreviousServer(t *testing.T, binary, statePath, hotPath, plain, limited, nodeToken string) {
+func runPreviousServer(t *testing.T, binary, statePath, hotPath string, use func(previousCall)) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -270,21 +278,14 @@ func runPreviousServer(t *testing.T, binary, statePath, hotPath, plain, limited,
 		defer res.Body.Close()
 		return res.StatusCode
 	}
-	for call(http.MethodGet, "/api/version", "", "") == 0 && ctx.Err() == nil {
+	for call(http.MethodGet, "/api/version", "", "") == 0 {
+		if ctx.Err() != nil {
+			_ = cmd.Wait()
+			t.Fatalf("the previous server did not start:\n%s", out.String())
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	for what, got := range map[string]int{
-		"plain token":          call(http.MethodGet, "/api/nodes", "", plain),
-		"limited token":        call(http.MethodGet, "/api/nodes", "", limited),
-		"incidents":            call(http.MethodGet, "/api/incidents", "", plain),
-		"notify catalogue":     call(http.MethodGet, "/api/notify/catalogue", "", plain),
-		"hello of a new agent": call(http.MethodPost, "/api/agent/hello", `{"node_id":"node-a","version":"0.4.0","level":"private","withheld":["tasks"]}`, nodeToken),
-		"a write":              call(http.MethodPost, "/api/tokens", `{"name":"written before","scopes":["node:read"]}`, plain),
-	} {
-		if got != http.StatusOK {
-			t.Errorf("previous server, %s: %d", what, got)
-		}
-	}
+	use(call)
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

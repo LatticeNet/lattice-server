@@ -16,6 +16,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/notify"
 	"github.com/LatticeNet/lattice-server/internal/ratelimit"
+	"github.com/LatticeNet/lattice-server/internal/secret"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
 
@@ -31,6 +32,7 @@ type attentionFixture struct {
 	certs  map[string][]testCert
 	guards map[string]*model.GuardNodeReality
 	read   map[string]bool // deliveries already returned by sweep
+	cipher secret.Cipher   // of the state; nil is none
 	// shortCertFacts makes the facts of a certificate expire before its list.
 	shortCertFacts bool
 }
@@ -55,7 +57,7 @@ func newAttentionFixture(t *testing.T, nodeIDs ...string) *attentionFixture {
 
 func (f *attentionFixture) open() {
 	f.t.Helper()
-	st, err := store.OpenWithCipher(filepath.Join(f.dir, "state.json"), nil)
+	st, err := store.OpenWithCipher(filepath.Join(f.dir, "state.json"), f.cipher)
 	if err != nil {
 		f.t.Fatal(err)
 	}

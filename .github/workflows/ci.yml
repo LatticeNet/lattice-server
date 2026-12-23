@@ -229,8 +229,9 @@ jobs:
     # Wall-clock figures for S2 (plan section 5) on a fixed runner image,
     # never in the jobs above: core's bind of a 1000-node plan (under 50 ms,
     # judged by the plugin's tools/perfgate with -target), the propose
-    # benchmark with 20 identities (recorded), and the fleet-bound share's
-    # cache miss at 1000 lines over the real plugin (under 400 ms).
+    # benchmark with 20 identities (recorded), the fleet-bound share's
+    # cache miss at 1000 lines over the real plugin (under 400 ms), and one
+    # evaluation of what needs attention on 44 nodes (under 200 ms).
     runs-on: ubuntu-24.04
     steps:
       - name: checkout lattice-server
@@ -259,11 +260,11 @@ jobs:
         working-directory: lattice-server
         shell: bash
         run: >-
-          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities)$'
+          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities|BenchmarkAttentionEvaluation)$'
           -count 10 -benchmem -timeout 30m ./internal/server/ | tee "$RUNNER_TEMP/bench.txt"
-      - name: judge the bind gate
+      - name: judge the bind and attention gates
         working-directory: lattice-plugin-sub-store/tools/perfgate
-        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -current "$RUNNER_TEMP/bench.txt"
+        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -target BenchmarkAttentionEvaluation=200ms -current "$RUNNER_TEMP/bench.txt"
       - name: fleet-bound cache miss at 1000 lines
         working-directory: lattice-server
         shell: bash

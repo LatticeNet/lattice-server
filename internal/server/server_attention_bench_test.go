@@ -113,16 +113,18 @@ func BenchmarkAttentionEvaluation(b *testing.B) {
 }
 
 // The evaluation runs once a minute beside everything else the server does. The
-// fastest of five runs is what it costs; the others measure the machine.
+// fastest of five runs is what it costs; the others measure the machine. Under
+// the race detector even that one does, so CI holds the limit in its perf job.
 func TestAttentionEvaluationStaysBelow200ms(t *testing.T) {
 	srv, now := attentionFleet(t)
 	if states := srv.attentionControls(srv.store.Nodes(), now); len(states) != 88 || states[0].State != attention.ControlPresent {
 		t.Fatalf("the gates are not looked at: %+v", states[:1])
 	}
-	limit := 200 * time.Millisecond
 	if raceDetector {
-		limit *= 10
+		srv.evaluateAttentionNow(now)
+		return
 	}
+	limit := 200 * time.Millisecond
 	fastest := time.Hour
 	for range 5 {
 		start := time.Now()

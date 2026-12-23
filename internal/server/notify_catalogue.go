@@ -170,6 +170,14 @@ var notifyCatalogueTypes = []notifyCatalogueEntry{
 	notifyEntry(EventNodeOnline, notifyCategoryNodes, notifySeverityInfo, true, "server", "Node back online"),
 	notifyEntry(EventServiceDown, notifyCategoryServices, notifySeverityCritical, false, "power-off", "Proxy core down"),
 	notifyEntry(EventServiceRecovered, notifyCategoryServices, notifySeverityInfo, true, "power", "Proxy core recovered"),
+	notifyEntry(EventServiceFailed, notifyCategoryServices, notifySeverityWarning, false, "power-off", "Service failed"),
+	notifyEntry(EventServiceFixed, notifyCategoryServices, notifySeverityInfo, true, "power", "Service no longer failed"),
+	notifyEntry(EventServiceCrashLoop, notifyCategoryServices, notifySeverityWarning, false, "activity", "Service keeps restarting"),
+	notifyEntry(EventServiceStable, notifyCategoryServices, notifySeverityInfo, true, "heart-pulse", "Service stopped restarting"),
+	notifyEntry(EventCertRenewalFailing, notifyCategoryServices, notifySeverityWarning, false, "calendar-clock", "Certificate not being renewed"),
+	notifyEntry(EventCertRenewed, notifyCategoryServices, notifySeverityInfo, true, "calendar-clock", "Certificate no longer at risk"),
+	notifyEntry(EventControlLost, notifyCategoryNodes, notifySeverityCritical, false, "shield-alert", "Protection missing from a node"),
+	notifyEntry(EventControlRestored, notifyCategoryNodes, notifySeverityInfo, true, "lock-keyhole", "Protection no longer missing"),
 	notifyEntry(EventMonitorDown, notifyCategoryMonitors, notifySeverityWarning, false, "activity", "Monitor failing"),
 	notifyEntry(EventMonitorRecovered, notifyCategoryMonitors, notifySeverityInfo, true, "heart-pulse", "Monitor recovered"),
 	notifyEntry(EventPathDegraded, notifyCategoryMonitors, notifySeverityWarning, false, "trending-down", "Path degraded"),
@@ -275,7 +283,11 @@ type notifyDeliveryView struct {
 
 func toNotifyDeliveryView(row store.NotifyDelivery, webhookTypes map[string]bool) notifyDeliveryView {
 	webhook := row.Source == store.NotifySourceWebhook || webhookTypes[row.EventType]
-	return notifyDeliveryView{NotifyDelivery: row, notifyPresentation: notifyCatalogueLookup(row.EventType, webhook).notifyPresentation}
+	view := notifyDeliveryView{NotifyDelivery: row, notifyPresentation: notifyCatalogueLookup(row.EventType, webhook).notifyPresentation}
+	if row.Critical {
+		view.Severity = notifySeverityCritical
+	}
+	return view
 }
 
 func toNotifyDeliveryViews(rows []store.NotifyDelivery, webhookTypes map[string]bool) []notifyDeliveryView {

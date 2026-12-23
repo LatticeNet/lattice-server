@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
@@ -28,6 +29,10 @@ type SingBoxLiveness struct {
 	// episode fired; zero when it has not. Cleared on recovery.
 	NotifiedDownAt time.Time `json:"notified_down_at,omitempty"`
 	ReceivedAt     time.Time `json:"received_at"`
+	// RetiredAt is when the core that is down was found disabled or gone from
+	// the node. The episode is then over for the operator although the probe
+	// still says down. Cleared when a core runs or is set up again.
+	RetiredAt time.Time `json:"retired_at,omitzero"`
 }
 
 // UpsertSingBoxLiveness stores one node's liveness record and returns the
@@ -84,7 +89,51 @@ func singBoxLivenessDurablyEqual(a, b SingBoxLiveness) bool {
 	ra.ProbedAt, rb.ProbedAt = time.Time{}, time.Time{}
 	return a.NodeID == b.NodeID && ra == rb && startedEqual && a.State == b.State &&
 		a.StateSince.Equal(b.StateSince) && a.ProblemSince.Equal(b.ProblemSince) &&
-		a.NotifiedDownAt.Equal(b.NotifiedDownAt)
+		a.NotifiedDownAt.Equal(b.NotifiedDownAt) && a.RetiredAt.Equal(b.RetiredAt)
+}
+
+// RetireSingBoxEpisode marks the problem a node's record holds as retired. It
+// reports false when there is none, or when it is marked already.
+func (s *Store) RetireSingBoxEpisode(nodeID string, at time.Time) (bool, error) {
+	return s.updateSingBoxLiveness(nodeID, func(rec *SingBoxLiveness) bool {
+		if rec.ProblemSince.IsZero() || !rec.RetiredAt.IsZero() {
+			return false
+		}
+		rec.RetiredAt = at.UTC()
+		return true
+	})
+}
+
+// ResumeSingBoxEpisode undoes RetireSingBoxEpisode for a core that is set up
+// again and still down: a new episode starts at at, with nothing sent yet.
+func (s *Store) ResumeSingBoxEpisode(nodeID string, at time.Time) (bool, error) {
+	return s.updateSingBoxLiveness(nodeID, func(rec *SingBoxLiveness) bool {
+		if rec.RetiredAt.IsZero() {
+			return false
+		}
+		rec.RetiredAt, rec.NotifiedDownAt, rec.ProblemSince = time.Time{}, time.Time{}, at.UTC()
+		return true
+	})
+}
+
+// updateSingBoxLiveness changes one stored record under the lock, so a probe
+// that arrives meanwhile is not overwritten with an older one.
+func (s *Store) updateSingBoxLiveness(nodeID string, change func(*SingBoxLiveness) bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.state.SingBoxLiveness[nodeID]
+	if !ok || !change(&rec) {
+		return false, nil
+	}
+	next := maps.Clone(s.state.SingBoxLiveness)
+	next[nodeID] = rec
+	staged := s.state
+	staged.SingBoxLiveness = next
+	if committed, err := s.persistState(s.jsonPersistStateFrom(staged)); !committed {
+		return false, err
+	}
+	s.state.SingBoxLiveness = next
+	return true, nil
 }
 
 // SingBoxLivenessRecord returns one node's liveness record.

@@ -194,7 +194,7 @@ func TestNotifyChannelFallbackRoundTrip(t *testing.T) {
 	}
 	const bark = `"kind":"bark","config":{"base_url":"https://bark.example.com","key":"k-a"}`
 	got := decodeBody[channel](t, post(`{"id":"nc-a","name":"Bark urgent",`+bark+`,"fallback_channel_id":"nc-fb"}`))
-	if got.FallbackChannelID != "nc-fb" || !slices.Equal(got.CriticalEventTypes, []string{EventNodeOffline, EventServiceDown, EventSSHCompromiseSuspected}) {
+	if got.FallbackChannelID != "nc-fb" || !slices.Equal(got.CriticalEventTypes, []string{EventNodeOffline, EventServiceDown, EventControlLost, EventSSHCompromiseSuspected}) {
 		t.Fatalf("saved = %+v", got)
 	}
 	got = decodeBody[channel](t, post(`{"id":"nc-a","name":"Bark urgent renamed",`+bark+`}`))

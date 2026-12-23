@@ -24,7 +24,8 @@ type catalogueEntry struct {
 	Supervisor string   `json:"supervisor"`
 	Unit       []string `json:"unit"`
 	Exe        []string `json:"exe"`
-	Image      []string `json:"image"` // repository without tag; docker.io/library/ is implied
+	Image      []string `json:"image"`    // repository without tag; docker.io/library/ is implied
+	Provides   string   `json:"provides"` // what the machine loses without it
 }
 
 const categoryOther = "other"
@@ -41,7 +42,7 @@ func mustParseCatalogue(raw []byte) []catalogueEntry {
 	for _, e := range entries {
 		for _, globs := range [][]string{e.Unit, e.Exe, e.Image} {
 			for _, glob := range globs {
-				if _, err := path.Match(glob, ""); err != nil || glob != strings.ToLower(glob) {
+				if _, err := path.Match(glob, ""); err != nil || glob == "" || glob != strings.ToLower(glob) {
 					panic(fmt.Sprintf("services catalogue: %s: bad glob %q", e.Kind, glob))
 				}
 			}
@@ -70,6 +71,11 @@ func matchAny(globs []string, value string) bool {
 		return false
 	}
 	for _, glob := range globs {
+		// A service nothing matches is compared with every glob, for all services
+		// of the fleet once a minute. The first letter settles most of them.
+		if c := glob[0]; c >= 'a' && c <= 'z' && c != value[0] {
+			continue
+		}
 		if ok, _ := path.Match(glob, value); ok {
 			return true
 		}

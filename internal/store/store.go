@@ -207,6 +207,9 @@ type State struct {
 	// NodeGroupGuardBindings binds security groups to node groups, keyed by
 	// node group id (design 32 S4).
 	NodeGroupGuardBindings map[string]model.NodeGroupGuardBinding `json:"node_group_guard_bindings,omitempty"`
+	// SSHGuardRetirements names the nodes whose SSH gate was given up on
+	// purpose, keyed by node id.
+	SSHGuardRetirements map[string]SSHGuardRetirement `json:"sshguard_retirements,omitempty"`
 	// v3 Sovereign Cloud state collections (zero-value omitempty for clean upgrades).
 	WitnessLeaseSeed    string                              `json:"witness_lease_seed,omitempty"`
 	ActiveWitnessLease  *model.WitnessMaintenanceLease      `json:"active_witness_lease,omitempty"`
@@ -1021,6 +1024,7 @@ func emptyState() State {
 		GuardZones:              map[string]model.GuardZone{},
 		GuardBindings:           map[string]model.NodeGuardBinding{},
 		NodeGroupGuardBindings:  map[string]model.NodeGroupGuardBinding{},
+		SSHGuardRetirements:     map[string]SSHGuardRetirement{},
 		GuardRealitySnapshots:   map[string]GuardRealitySnapshot{},
 		SingBoxLiveness:         map[string]SingBoxLiveness{},
 		NodeOfflineAlerts:       map[string]time.Time{},
@@ -1187,6 +1191,9 @@ func (st *State) ensureMaps() {
 	}
 	if st.NodeGroupGuardBindings == nil {
 		st.NodeGroupGuardBindings = map[string]model.NodeGroupGuardBinding{}
+	}
+	if st.SSHGuardRetirements == nil {
+		st.SSHGuardRetirements = map[string]SSHGuardRetirement{}
 	}
 	if st.GuardRealitySnapshots == nil {
 		st.GuardRealitySnapshots = map[string]GuardRealitySnapshot{}

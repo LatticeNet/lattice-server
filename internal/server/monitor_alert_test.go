@@ -19,7 +19,7 @@ func TestMonitorAlertAfterDecidesThePageAndTheState(t *testing.T) {
 	if err := st.UpsertMonitor(model.Monitor{ID: "mon-3", Name: "three", Type: model.MonitorTypeTCP, Target: "203.0.113.4:443", IntervalSec: 60, TimeoutSec: 5, NodeIDs: []string{"node-a"}, Enabled: true, AlertAfter: 3}); err != nil {
 		t.Fatal(err)
 	}
-	key := incidentKey(EventMonitorDown, "node-a", "mon-3")
+	key := incidentKey(EventMonitorDown, "node-a", "mon-3", "")
 	p := principal{Principal: adminPrincipalForTest()}
 	for i := 1; i <= 3; i++ {
 		at := now.Add(-time.Duration(4-i) * time.Minute)
@@ -113,7 +113,7 @@ func TestDisabledCheckClosesItsIncident(t *testing.T) {
 		}
 		srv.notifyMonitorTransition("node-a", out[0].Result.MonitorResult, out[0].PriorFailStreak)
 	}
-	key := incidentKey(EventMonitorDown, "node-a", "mon-x")
+	key := incidentKey(EventMonitorDown, "node-a", "mon-x", "")
 	if _, ok := st.ActiveIncident(key); !ok {
 		t.Fatal("two failures opened no incident")
 	}

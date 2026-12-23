@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -40,15 +41,21 @@ import (
 //     record and counts a flap. From the third flap it is flapping: at most
 //     one message an hour, which always tells the current state, until it has
 //     stayed resolved for an hour.
+//   - An open message that reaches no channel, because no rule routes its event
+//     type, stays owed: the phone was told nothing. It goes out when a rule
+//     exists and the incident is still open.
+//   - An incident whose severity rises to critical sends its open message once
+//     more (OwedRaise), also when it was acknowledged as a warning.
 //   - An open critical incident nobody acknowledged is re-sent once per rule
 //     after the rule's escalation delay (default 30 minutes) at the rule's
 //     Bark level (default critical), and never again.
 //
 // Event types do not change (node.offline and node.online, service.down and
 // service.recovered, monitor.down and monitor.recovered), so the operator's
-// rules and templates route exactly as before. Pending incidents (a hold
-// still running) are not records; GET /api/incidents derives them from the
-// emitters' own evidence.
+// rules and templates route exactly as before. What the attention watch finds
+// on the nodes (server_attention.go) opens incidents here as well, one per unit,
+// certificate or protection. Pending incidents (a hold still running) are not
+// records; GET /api/incidents derives them from the emitters' own evidence.
 //
 // Lock order: nodeAlerts.mu, then incidentMu, then the store. Nothing here
 // takes nodeAlerts.mu. The outbox drainer takes incidentMu to withdraw a held
@@ -89,7 +96,7 @@ const (
 type incidentKind struct {
 	recovery string
 	severity string
-	// noun names a digest's subjects ("nodes"), empty for a bare count.
+	// noun names what a digest of retired subjects counts.
 	noun string
 }
 
@@ -104,12 +111,17 @@ type incidentKind struct {
 // not escalate before it would have paged.
 var incidentKinds = map[string]incidentKind{
 	EventNodeOffline:  {recovery: EventNodeOnline, severity: incidentSeverityCritical, noun: "nodes"},
-	EventServiceDown:  {recovery: EventServiceRecovered, severity: incidentSeverityCritical, noun: "nodes"},
+	EventServiceDown:  {recovery: EventServiceRecovered, severity: incidentSeverityCritical, noun: "sing-box cores"},
 	EventMonitorDown:  {recovery: EventMonitorRecovered, severity: incidentSeverityWarning},
 	EventAgentStalled: {recovery: EventAgentRecovered, severity: incidentSeverityWarning, noun: "nodes"},
 	// A degraded path (design 29 D13) is a warning: quiet hours hold it as
 	// they hold monitor.down, and it never escalates.
 	EventPathDegraded: {recovery: EventPathRecovered, severity: incidentSeverityWarning, noun: "paths"},
+
+	EventServiceFailed:      {recovery: EventServiceFixed, severity: incidentSeverityWarning, noun: "services"},
+	EventServiceCrashLoop:   {recovery: EventServiceStable, severity: incidentSeverityWarning, noun: "services"},
+	EventControlLost:        {recovery: EventControlRestored, severity: incidentSeverityCritical, noun: "protections"},
+	EventCertRenewalFailing: {recovery: EventCertRenewed, severity: incidentSeverityWarning, noun: "certificates"},
 }
 
 // incidentRecoveryOf maps each recovery event type to the open it answers.
@@ -139,12 +151,18 @@ func notifyEventSeverity(eventType string) string {
 	return incidentSeverityWarning
 }
 
-// incidentKey names one problem on one subject.
-func incidentKey(kind, nodeID, monitorID string) string {
+// incidentKey names one problem on one subject: a node, a monitor on a node, or
+// one thing on a node (subject), such as a unit. Stored records are found by it,
+// so the keys of the kinds without a subject may not change.
+func incidentKey(kind, nodeID, monitorID, subject string) string {
+	key := kind + "/" + nodeID
 	if monitorID != "" {
-		return kind + "/" + monitorID + "/" + nodeID
+		key = kind + "/" + monitorID + "/" + nodeID
 	}
-	return kind + "/" + nodeID
+	if subject != "" {
+		key += "/" + subject
+	}
+	return key
 }
 
 // incidentMessage is what one incident contributes to a message: its own
@@ -161,21 +179,51 @@ type incidentSignal struct {
 	since             time.Time
 	sortKey           string
 	msg               incidentMessage
+	// facts, when set, says what on the node the incident is about. The text of
+	// such an incident follows the problem while it is open; without facts it
+	// stays as it was opened.
+	facts *incidentFacts
+}
+
+// incidentFacts is what the attention watch knows about an incident's subject.
+type incidentFacts struct {
+	subjectKey, subjectKind, subjectID string
+	critical                           bool
+	affects                            store.IncidentAffects
+	advice, result                     string
+	restarts                           int
+	daysLeft                           *int
+}
+
+func (f *incidentFacts) apply(inc *store.Incident) {
+	inc.SubjectKind, inc.SubjectID, inc.Affects = f.subjectKind, f.subjectID, &f.affects
+	inc.Advice, inc.Result, inc.Restarts, inc.DaysLeft = f.advice, f.result, f.restarts, f.daysLeft
 }
 
 // openIncident records that sig's problem is open past its hold. An incident
-// already open for the key is left alone; a key that resolved within the flap
-// window reopens its record.
+// already open for the key is left alone, unless sig carries facts, which update
+// it (updateIncident); a key that resolved within the flap window reopens its
+// record.
 func (s *Server) openIncident(sig incidentSignal, now time.Time) {
 	kind, ok := incidentKinds[sig.kind]
 	if !ok {
 		s.logger.Printf("incidents: %s is not an incident kind", sig.kind)
 		return
 	}
-	key := incidentKey(sig.kind, sig.nodeID, sig.monitorID)
+	subjectKey, severity := "", kind.severity
+	if sig.facts != nil {
+		subjectKey = sig.facts.subjectKey
+		if sig.facts.critical {
+			severity = incidentSeverityCritical
+		}
+	}
+	key := incidentKey(sig.kind, sig.nodeID, sig.monitorID, subjectKey)
 	s.incidentMu.Lock()
 	defer s.incidentMu.Unlock()
-	if _, ok := s.store.ActiveIncident(key); ok {
+	if open, ok := s.store.ActiveIncident(key); ok {
+		if sig.facts != nil {
+			s.updateIncident(open, sig, now)
+		}
 		return
 	}
 	var inc store.Incident
@@ -187,11 +235,16 @@ func (s *Server) openIncident(sig incidentSignal, now time.Time) {
 		}
 	} else {
 		inc = store.Incident{
-			ID: id.New("inc"), Key: key, Kind: sig.kind, Severity: kind.severity,
+			ID: id.New("inc"), Key: key, Kind: sig.kind,
 			NodeID: sig.nodeID, MonitorID: sig.monitorID, FirstOpenedAt: now,
 		}
 	}
 	inc.State = store.IncidentStateOpen
+	inc.Severity = severity
+	inc.Retired = false
+	if sig.facts != nil {
+		sig.facts.apply(&inc)
+	}
 	inc.Subject = sig.subject
 	inc.Since = sig.since
 	inc.OpenedAt = now
@@ -219,9 +272,42 @@ func (s *Server) openIncident(sig incidentSignal, now time.Time) {
 	}
 }
 
+// updateIncident brings the text and the facts of an open incident up to date.
+// That sends nothing, except once when the incident becomes critical after its
+// open message was dealt with: then the message is owed again. The caller holds
+// incidentMu.
+func (s *Server) updateIncident(open store.Incident, sig incidentSignal, now time.Time) {
+	inc := open
+	inc.Subject = sig.subject
+	inc.Title, inc.Detail, inc.Line = sig.msg.title, sig.msg.detail, sig.msg.line
+	sig.facts.apply(&inc)
+	if sig.facts.critical && inc.Severity != incidentSeverityCritical {
+		inc.Severity = incidentSeverityCritical
+		// An open message still owed will say it.
+		inc.OwedRaise = !inc.OwedOpen
+	}
+	if reflect.DeepEqual(inc, open) {
+		return
+	}
+	inc.UpdatedAt = now
+	if err := s.store.PutIncidents(inc); err != nil {
+		s.logger.Printf("incidents: update %s: %v", inc.Key, err)
+	}
+}
+
 // resolveIncident records that key's problem is over. A recovery is owed only
 // if the open message was sent; nothing happens when no incident is open.
 func (s *Server) resolveIncident(key string, now time.Time, msg incidentMessage) {
+	s.closeIncident(key, now, msg, false)
+}
+
+// retireIncident is resolveIncident for a problem that ended because its
+// subject was removed, switched off or given up on purpose.
+func (s *Server) retireIncident(key string, now time.Time, msg incidentMessage) {
+	s.closeIncident(key, now, msg, true)
+}
+
+func (s *Server) closeIncident(key string, now time.Time, msg incidentMessage, retired bool) {
 	s.incidentMu.Lock()
 	defer s.incidentMu.Unlock()
 	inc, ok := s.store.ActiveIncident(key)
@@ -229,6 +315,7 @@ func (s *Server) resolveIncident(key string, now time.Time, msg incidentMessage)
 		return
 	}
 	inc.State = store.IncidentStateResolved
+	inc.Retired = retired
 	inc.ResolvedAt = now
 	inc.UpdatedAt = now
 	inc.RecoveryTitle, inc.RecoveryDetail, inc.RecoveryLine = msg.title, msg.detail, msg.line
@@ -240,10 +327,11 @@ func (s *Server) resolveIncident(key string, now time.Time, msg incidentMessage)
 
 // clearOwedOpen drops every open message an incident owes or keeps for an
 // undo: the whole message (OwedOpen), the rules an undone acknowledgement
-// still owes it to (OwedOpenRules), and the one an acknowledgement set aside
-// (AckCancelledOpen). A reopened incident decides afresh.
+// still owes it to (OwedOpenRules), the one an acknowledgement set aside
+// (AckCancelledOpen), and the one that says it became critical (OwedRaise). A
+// reopened incident decides afresh.
 func clearOwedOpen(inc *store.Incident) {
-	inc.OwedOpen, inc.OwedOpenRules, inc.AckCancelledOpen = false, nil, false
+	inc.OwedOpen, inc.OwedOpenRules, inc.AckCancelledOpen, inc.OwedRaise = false, nil, false, false
 }
 
 // resolveOwed settles what a resolving incident owes. No open is owed any
@@ -409,6 +497,9 @@ func incidentOpenHold(inc store.Incident, now time.Time, cover maintenanceCover)
 	return ""
 }
 
+// incidentUnrouted is why an open message stays owed that no rule routes.
+const incidentUnrouted = "waiting for an enabled rule that routes this event type"
+
 // incidentOutgoing is one incident's share of a message about to be sent.
 type incidentOutgoing struct {
 	incidentID string
@@ -417,6 +508,7 @@ type incidentOutgoing struct {
 	// unreached names, on a recovery, the rules the incident's open was
 	// still owed to when it resolved: they never heard "down".
 	unreached []string
+	retired   bool
 }
 
 func incidentSortKey(inc store.Incident) string {
@@ -436,8 +528,8 @@ func flappingSuffix(inc store.Incident) string {
 func (s *Server) evaluateIncidents(now time.Time) {
 	s.incidentMu.Lock()
 	defer s.incidentMu.Unlock()
-	if now.Sub(s.incidentPrunedAt) >= incidentPruneEvery {
-		s.incidentPrunedAt = now
+	if now.Sub(s.attention.prunedAt) >= incidentPruneEvery {
+		s.attention.prunedAt = now
 		if _, err := s.store.PruneIncidents(now.Add(-store.IncidentRetention)); err != nil {
 			s.logger.Printf("incidents: prune: %v", err)
 		}
@@ -468,6 +560,18 @@ func (s *Server) evaluateIncidents(now time.Time) {
 	}
 
 	opens := map[string][]incidentOutgoing{}
+	// criticalOpens are those of an incident that is critical although its kind
+	// is a warning. They go out apart from the warnings, past quiet hours.
+	criticalOpens := map[string][]incidentOutgoing{}
+	unsent := map[string]store.Incident{} // as they were before the message was taken from them
+	owe := func(inc store.Incident) {
+		unsent[inc.ID] = inc
+		if inc.Severity == incidentSeverityCritical && incidentKinds[inc.Kind].severity != incidentSeverityCritical {
+			criticalOpens[inc.Kind] = append(criticalOpens[inc.Kind], incidentOpenOutgoing(inc))
+			return
+		}
+		opens[inc.Kind] = append(opens[inc.Kind], incidentOpenOutgoing(inc))
+	}
 	ruleOpens := map[string]map[string][]incidentOutgoing{} // rule id, then event type
 	recoveries := map[string][]incidentOutgoing{}
 	var changed []store.Incident
@@ -493,6 +597,20 @@ func (s *Server) evaluateIncidents(now time.Time) {
 			Source: store.NotifySourceServer, SourceID: inc.ID, Reason: reason,
 			Title: title, Body: body, CreatedAt: now, SettledAt: now,
 		})
+	}
+
+	routed := map[string]bool{}
+	openHold := func(inc store.Incident) string {
+		if reason := incidentOpenHold(inc, now, cover); reason != "" || inc.Suppressed != incidentUnrouted {
+			return reason
+		}
+		if _, known := routed[inc.Kind]; !known {
+			routed[inc.Kind] = s.notifyEventRouted(inc.Kind)
+		}
+		if routed[inc.Kind] {
+			return ""
+		}
+		return incidentUnrouted
 	}
 
 	for i := range candidates {
@@ -535,6 +653,20 @@ func (s *Server) evaluateIncidents(now time.Time) {
 			dirty = true
 		}
 
+		if inc.OwedRaise {
+			if reason := openHold(inc); reason != "" {
+				before := inc.Suppressed
+				hold(&inc, inc.Kind, reason, inc.Title, inc.Detail)
+				dirty = dirty || before != inc.Suppressed
+			} else {
+				owe(inc)
+				clearOwedOpen(&inc)
+				inc.Notified, inc.NotifiedAt, inc.OpenNotifiedAt = store.IncidentNotifiedOpen, now, now
+				inc.Suppressed, inc.SuppressedAt = "", time.Time{}
+				dirty = true
+			}
+		}
+
 		if inc.OwedOpen {
 			switch {
 			case !inc.Active() || inc.State == store.IncidentStateAcknowledged:
@@ -544,12 +676,12 @@ func (s *Server) evaluateIncidents(now time.Time) {
 				dirty = true
 			default:
 				out := incidentOpenOutgoing(inc)
-				if reason := incidentOpenHold(inc, now, cover); reason != "" {
+				if reason := openHold(inc); reason != "" {
 					before := inc.Suppressed
 					hold(&inc, inc.Kind, reason, out.msg.title, inc.Detail)
 					dirty = dirty || before != inc.Suppressed
 				} else {
-					opens[inc.Kind] = append(opens[inc.Kind], out)
+					owe(inc)
 					// Through every rule, so no rule is owed it any more.
 					inc.OwedOpen, inc.OwedOpenRules = false, nil
 					inc.Notified, inc.NotifiedAt, inc.OpenNotifiedAt = store.IncidentNotifiedOpen, now, now
@@ -599,6 +731,7 @@ func (s *Server) evaluateIncidents(now time.Time) {
 					sortKey:    incidentSortKey(inc),
 					msg:        incidentMessage{title: title, detail: inc.RecoveryDetail, line: line},
 					unreached:  inc.OwedOpenRules,
+					retired:    inc.Retired,
 				})
 				inc.OwedRecovery, inc.OwedOpenRules = false, nil
 				inc.Notified, inc.NotifiedAt = store.IncidentNotifiedResolved, now
@@ -627,8 +760,25 @@ func (s *Server) evaluateIncidents(now time.Time) {
 
 	// Into the outbox first, then the records: a crash in between sends the
 	// message again at the next start, which is the side an alert errs on.
+	stillOwed := func(items []incidentOutgoing) {
+		for _, item := range items {
+			inc, before := &changed[idx[item.incidentID]], unsent[item.incidentID]
+			inc.OwedOpen, inc.OwedRaise = before.OwedOpen, before.OwedRaise
+			inc.OwedOpenRules, inc.AckCancelledOpen = before.OwedOpenRules, before.AckCancelledOpen
+			inc.Notified, inc.NotifiedAt, inc.OpenNotifiedAt = before.Notified, before.NotifiedAt, before.OpenNotifiedAt
+			inc.Suppressed, inc.SuppressedAt = incidentUnrouted, now
+		}
+	}
 	for _, kind := range sortedMapKeys(opens) {
-		s.sendIncidentMessages(kind, opens[kind])
+		if !s.sendIncidentMessages(kind, opens[kind]) {
+			stillOwed(opens[kind])
+		}
+	}
+	for _, kind := range sortedMapKeys(criticalOpens) {
+		title, body, ids := incidentNotice(kind, criticalOpens[kind])
+		if !s.enqueueNotifyEvent(kind, title, body, notifyEnqueue{source: store.NotifySourceServer, incidentIDs: ids, critical: true}) {
+			stillOwed(criticalOpens[kind])
+		}
 	}
 	s.sendRuleOpens(ruleOpens)
 	for _, kind := range sortedMapKeys(recoveries) {
@@ -746,21 +896,30 @@ func incidentNotice(eventType string, items []incidentOutgoing) (title, body str
 	sort.SliceStable(items, func(i, j int) bool { return items[i].sortKey < items[j].sortKey })
 	lines := make([]string, len(items))
 	ids = make([]string, len(items))
+	retired := 0
 	for i, item := range items {
 		lines[i] = item.msg.line
 		ids[i] = item.incidentID
+		if item.retired {
+			retired++
+		}
 	}
-	return incidentDigestTitle(eventType, len(items)), strings.Join(lines, "\n"), ids
+	switch {
+	case retired == len(items):
+		title = fmt.Sprintf("%d %s retired", retired, incidentKinds[incidentRecoveryOf[eventType]].noun)
+	case retired > 0:
+		title = fmt.Sprintf("%s, %d retired", incidentDigestTitle(eventType, len(items)-retired), retired)
+	default:
+		title = incidentDigestTitle(eventType, len(items))
+	}
+	return title, strings.Join(lines, "\n"), ids
 }
 
 // sendIncidentMessages sends one message for every item of one event type
-// through every rule.
-func (s *Server) sendIncidentMessages(eventType string, items []incidentOutgoing) {
-	if len(items) == 0 {
-		return
-	}
+// through every rule, and reports whether a channel will get it.
+func (s *Server) sendIncidentMessages(eventType string, items []incidentOutgoing) (routed bool) {
 	title, body, ids := incidentNotice(eventType, items)
-	s.emitIncidentNotice(eventType, title, body, ids)
+	return s.emitIncidentNotice(eventType, title, body, ids)
 }
 
 // sendRuleOpens sends the open messages owed to particular rules
@@ -865,8 +1024,16 @@ func (s *Server) sendRecoveries(eventType string, items []incidentOutgoing) {
 }
 
 // notifyIncidentEvent is the production emitIncidentNotice.
-func (s *Server) notifyIncidentEvent(eventType, title, body string, incidentIDs []string) {
-	s.enqueueNotifyEvent(eventType, title, body, notifyEnqueue{source: store.NotifySourceServer, incidentIDs: incidentIDs})
+func (s *Server) notifyIncidentEvent(eventType, title, body string, incidentIDs []string) (routed bool) {
+	return s.enqueueNotifyEvent(eventType, title, body, notifyEnqueue{source: store.NotifySourceServer, incidentIDs: incidentIDs})
+}
+
+// countOf is for the digests that can count a single one beside retired ones.
+func countOf(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprintf("%d %s", n, noun)
 }
 
 func incidentDigestTitle(eventType string, n int) string {
@@ -883,6 +1050,22 @@ func incidentDigestTitle(eventType string, n int) string {
 		return fmt.Sprintf("%d paths degraded", n)
 	case EventPathRecovered:
 		return fmt.Sprintf("%d paths recovered", n)
+	case EventServiceFailed:
+		return fmt.Sprintf("%d services failed", n)
+	case EventServiceFixed:
+		return countOf(n, "service") + " no longer failed"
+	case EventServiceCrashLoop:
+		return fmt.Sprintf("%d services keep restarting", n)
+	case EventServiceStable:
+		return countOf(n, "service") + " stopped restarting"
+	case EventControlLost:
+		return fmt.Sprintf("%d protections missing", n)
+	case EventControlRestored:
+		return countOf(n, "protection") + " no longer missing"
+	case EventCertRenewalFailing:
+		return fmt.Sprintf("%d certificates not being renewed", n)
+	case EventCertRenewed:
+		return countOf(n, "certificate") + " no longer at risk"
 	}
 	return alertDigestTitle(eventType, n)
 }
@@ -1051,7 +1234,7 @@ func (s *Server) adoptLegacyAlerts(now time.Time) {
 		}
 		name := nodeLabel(n)
 		inc := store.Incident{
-			Key: incidentKey(EventNodeOffline, nodeID, ""), Kind: EventNodeOffline, NodeID: nodeID,
+			Key: incidentKey(EventNodeOffline, nodeID, "", ""), Kind: EventNodeOffline, NodeID: nodeID,
 			Subject: name, Since: lastSeen,
 		}
 		msg := nodeOfflineIncidentMessage(n, now.Sub(lastSeen), lastSeen)
@@ -1059,7 +1242,7 @@ func (s *Server) adoptLegacyAlerts(now time.Time) {
 		adopt(inc)
 	}
 	for nodeID, rec := range s.store.SingBoxLivenessAll() {
-		if rec.NotifiedDownAt.IsZero() {
+		if rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
 			continue
 		}
 		n, ok := nodes[nodeID]
@@ -1069,7 +1252,7 @@ func (s *Server) adoptLegacyAlerts(now time.Time) {
 		name := nodeLabel(n)
 		msg := singBoxDownMessage(name, nodeID, rec.State, rec.ProblemSince, &rec.Runtime)
 		adopt(store.Incident{
-			Key: incidentKey(EventServiceDown, nodeID, ""), Kind: EventServiceDown, NodeID: nodeID,
+			Key: incidentKey(EventServiceDown, nodeID, "", ""), Kind: EventServiceDown, NodeID: nodeID,
 			Subject: name, Since: rec.ProblemSince, Title: msg.title, Detail: msg.detail, Line: msg.line,
 		})
 	}
@@ -1090,7 +1273,7 @@ func (s *Server) adoptLegacyAlerts(now time.Time) {
 				name, where := s.monitorNames(mon, pair.NodeID)
 				msg := monitorDownMessage(name, where, pair.Error, after)
 				adopt(store.Incident{
-					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID), Kind: EventMonitorDown,
+					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID, ""), Kind: EventMonitorDown,
 					NodeID: pair.NodeID, MonitorID: monitorID, Subject: name + " on " + where, Since: pair.Since,
 					Title: msg.title, Detail: msg.detail, Line: msg.line,
 				})

@@ -33,20 +33,21 @@ const (
 	CoverageStale   = "stale"
 	CoverageNever   = "never"
 
-	// maxReported is where an agent cuts one collector's list, because the
+	// MaxReported is where an agent cuts one collector's list, because the
 	// graph refuses a batch of more than 512 entities. A list this long may be
 	// missing services.
-	maxReported = 500
+	MaxReported = 500
 
 	SupervisorCompose   = "compose"
 	SupervisorContainer = "container"
-	supervisorProcess   = "process"
+	SupervisorProcess   = "process"
 
-	sourceUnits      = "units"
-	sourceContainers = "containers"
+	SourceUnits      = "units"
+	SourceContainers = "containers"
 
-	kindService = "service"
-	relRunsOn   = "runs_on"
+	EntityKind   = "service"
+	relRunsOn    = "runs_on"
+	RelSecuredBy = "secured_by"
 
 	factSpec   = "service.spec"
 	factState  = "service.state"
@@ -58,7 +59,7 @@ type Host interface {
 	Nodes() []model.Node
 	ResolveNodeID(raw string) string
 	WorkloadUnits() []model.WorkloadUnit
-	NodeSnapshot(ctx context.Context, kind string, nodeIDs []string) (graph.NodeSnapshot, error)
+	NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
 }
 
 // Service is one row of the roster.
@@ -101,6 +102,10 @@ type Service struct {
 	ObservedAt     time.Time  `json:"observed_at"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Links          []Link     `json:"links"`
+	// Provides is what the machine loses without the service, in words.
+	Provides string `json:"-"`
+	// Oneshot is a unit that runs a job and ends.
+	Oneshot bool `json:"-"`
 }
 
 type Link struct {
@@ -129,6 +134,9 @@ type Totals struct {
 	Unknown  int `json:"unknown"`
 	Loose    int `json:"loose"` // running outside any unit or container
 	System   int `json:"system"`
+	// SystemFailed is the failed part of System. Nobody is told about it, so
+	// this count is where it shows.
+	SystemFailed int `json:"system_failed"`
 }
 
 type Report struct {
@@ -156,7 +164,7 @@ func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Qu
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{Services: []Service{}, Coverage: coverageOf(nodes, snap)}
+	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, snap)}
 	for _, svc := range all {
 		report.Totals.add(svc)
 		if q.matches(svc) {
@@ -182,11 +190,11 @@ func read(ctx context.Context, host Host, nodes []model.Node) ([]Service, graph.
 	for _, n := range nodes {
 		ids = append(ids, n.ID)
 	}
-	snap, err := host.NodeSnapshot(ctx, kindService, ids)
+	snap, err := host.NodeSnapshot(ctx, ids, EntityKind)
 	if err != nil {
 		return nil, snap, fmt.Errorf("read services: %w", err)
 	}
-	all := assemble(nodes, snap)
+	all := FromSnapshot(nodes, snap)
 	bind(all, host.WorkloadUnits(), host.ResolveNodeID)
 	return all, snap, nil
 }
@@ -195,6 +203,7 @@ type specFact struct {
 	Supervisor string `json:"supervisor"`
 	Origin     string `json:"origin"`
 	Enabled    string `json:"enabled"`
+	Type       string `json:"type"`
 }
 
 type stateFact struct {
@@ -220,7 +229,9 @@ type listenFact struct {
 	Truncated bool     `json:"truncated"`
 }
 
-func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
+// FromSnapshot derives the services of nodes, plumbing included, from a snapshot
+// that holds at least the service entities. It does not say who declared them.
+func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	type factKey struct{ entity, key string }
 	facts := map[factKey]graph.FactRecord{}
 	for _, f := range snap.Facts {
@@ -230,7 +241,9 @@ func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	}
 	links := map[string][]Link{}
 	for _, e := range snap.Edges {
-		if e.Rel != relRunsOn { // node_id says that already
+		// node_id says the first already. The second comes from the certificate
+		// collector, which reports on its own schedule.
+		if e.Rel != relRunsOn && e.Rel != RelSecuredBy {
 			links[e.From] = append(links[e.From], Link{Rel: e.Rel, To: e.To})
 		}
 	}
@@ -241,7 +254,10 @@ func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 
 	out := make([]Service, 0, len(snap.Entities))
 	for _, e := range snap.Entities {
-		nodeID, _, _ := strings.Cut(strings.TrimPrefix(e.ID, kindService+":"), "/")
+		if e.Kind != EntityKind {
+			continue
+		}
+		nodeID, _, _ := strings.Cut(strings.TrimPrefix(e.ID, EntityKind+":"), "/")
 		svc := Service{
 			ID: e.ID, NodeID: nodeID, NodeName: names[nodeID], Name: e.Name, LocalName: localName(e.Name, e.Labels),
 			Supervisor: e.Labels["supervisor"], Unit: e.Labels["unit"], Origin: e.Labels["origin"],
@@ -254,11 +270,12 @@ func assemble(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 		svc.Title, svc.Category = svc.Name, categoryOther
 		if entry, ok := lookup(svc.Supervisor, svc.Unit, svc.Exe, svc.Image); ok {
 			svc.Title, svc.Kind, svc.Category, svc.System = entry.Title, entry.Kind, entry.Category, entry.System
+			svc.Provides = entry.Provides
 		}
 
 		var spec specFact
 		if fresh(facts[factKey{e.ID, factSpec}], &spec) {
-			svc.Enabled = spec.Enabled
+			svc.Enabled, svc.Oneshot = spec.Enabled, spec.Type == "oneshot"
 			svc.Origin = cmp.Or(svc.Origin, spec.Origin)
 		}
 		var listen listenFact
@@ -375,7 +392,8 @@ func bind(all []Service, workloads []model.WorkloadUnit, resolveNodeID func(stri
 	}
 }
 
-func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
+// CoverageOf says how far each roster source of nodes can be trusted.
+func CoverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 	type sourceKey struct{ nodeID, collector string }
 	sources := map[sourceKey]graph.SourceRecord{}
 	for _, s := range snap.Sources {
@@ -387,9 +405,9 @@ func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 	}
 	out := make([]Coverage, 0, 2*len(nodes))
 	for _, n := range nodes {
-		for _, collector := range []string{sourceUnits, sourceContainers} {
+		for _, collector := range []string{SourceUnits, SourceContainers} {
 			rec, reported := sources[sourceKey{n.ID, collector}]
-			if !reported && collector == sourceContainers {
+			if !reported && collector == SourceContainers {
 				continue
 			}
 			c := Coverage{NodeID: n.ID, NodeName: n.EffectiveDisplayName(), Source: collector, Status: CoverageNever}
@@ -399,7 +417,7 @@ func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 				switch {
 				case rec.Status != graph.StatusFresh:
 					c.Status = CoverageStale
-				case c.Services >= maxReported:
+				case c.Services >= MaxReported:
 					c.Status = CoveragePartial
 				default:
 					c.Status = CoverageFresh
@@ -414,10 +432,13 @@ func coverageOf(nodes []model.Node, snap graph.NodeSnapshot) []Coverage {
 func (t *Totals) add(s Service) {
 	if s.System {
 		t.System++
+		if s.Health == HealthFailed {
+			t.SystemFailed++
+		}
 		return
 	}
 	t.Services++
-	if s.Supervisor == supervisorProcess {
+	if s.Supervisor == SupervisorProcess {
 		t.Loose++
 	}
 	switch s.Health {

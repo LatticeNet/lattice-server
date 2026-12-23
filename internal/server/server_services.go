@@ -19,8 +19,8 @@ type serviceHost struct {
 	graph *graph.Store
 }
 
-func (h serviceHost) NodeSnapshot(ctx context.Context, kind string, nodeIDs []string) (graph.NodeSnapshot, error) {
-	return h.graph.NodeSnapshot(ctx, kind, nodeIDs)
+func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	return h.graph.NodeSnapshot(ctx, nodeIDs, kinds...)
 }
 
 // handleServices answers GET /api/services. Unlike the /api/graph reads it

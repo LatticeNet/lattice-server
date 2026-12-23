@@ -90,7 +90,7 @@ func (s *Server) noteNodeOnline(nodeID string, now time.Time) {
 }
 
 func (s *Server) resolveNodeOffline(nodeID, name string, now time.Time) {
-	key := incidentKey(EventNodeOffline, nodeID, "")
+	key := incidentKey(EventNodeOffline, nodeID, "", "")
 	inc, ok := s.store.ActiveIncident(key)
 	if !ok {
 		return

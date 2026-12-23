@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func ingest(t *testing.T, st *Store, b model.FactBatch) model.FactBatchAck {
 
 func snapshotIDs(t *testing.T, st *Store, nodeIDs ...string) map[string]bool {
 	t.Helper()
-	snap, err := st.NodeSnapshot(context.Background(), "service", nodeIDs)
+	snap, err := st.NodeSnapshot(context.Background(), nodeIDs, "service")
 	if err != nil {
 		t.Fatalf("NodeSnapshot: %v", err)
 	}
@@ -61,12 +62,12 @@ func TestNodeSnapshotReadsOnlyTheNamedNodes(t *testing.T) {
 	if ids := snapshotIDs(t, st); len(ids) != 0 {
 		t.Fatalf("snapshot of no node = %v", ids)
 	}
-	snap, err := st.NodeSnapshot(context.Background(), "service", []string{"node_a"})
+	snap, err := st.NodeSnapshot(context.Background(), []string{"node_a"}, "service")
 	if err != nil || len(snap.Sources) != 2 || snap.Sources[1].Collector != "units" || snap.Sources[1].Status != StatusFresh {
 		t.Fatalf("sources = %+v err=%v", snap.Sources, err)
 	}
 	now = now.Add(301 * time.Second)
-	snap, err = st.NodeSnapshot(context.Background(), "service", []string{"node_a"})
+	snap, err = st.NodeSnapshot(context.Background(), []string{"node_a"}, "service")
 	if err != nil || snap.Sources[1].Status != StatusUnknown || snap.Facts[0].Status != StatusUnknown || snap.Facts[0].Value != nil {
 		t.Fatalf("expired snapshot = %+v err=%v", snap, err)
 	}
@@ -115,5 +116,31 @@ func TestNewCollectorRetiresTheOneItReplaced(t *testing.T) {
 	}
 	if ids := snapshotIDs(t, st, "node-a"); len(ids) != 1 || !ids[newService] {
 		t.Fatalf("after the second upgrade: %v", ids)
+	}
+}
+
+func TestNodeSnapshotReadsSeveralKindsAndLooksSourcesUpByNode(t *testing.T) {
+	st := openTestGraph(t, nil)
+	service, cert := "service:node-a/systemd/nginx.service", "cert:node-a/lineage/certbot/shop.example"
+	ingest(t, st, serviceBatch("node-a", "units", "h1", service))
+	ingest(t, st, model.FactBatch{
+		NodeID: "node-a", Collector: "certs", Schema: model.GraphSchemaV1, Hash: "h1", TTLSec: 3600,
+		Entities: []model.GraphEntity{{ID: cert, Kind: "cert"}},
+		Edges:    []model.GraphEdge{{From: service, To: cert, Rel: "secured_by"}},
+		Facts: []model.GraphFact{
+			{Entity: cert, Key: "tls.renewal", Value: json.RawMessage(`{"manager":"certbot","scheduled":true}`)},
+			{Entity: cert, Key: "tls.consumers", Value: json.RawMessage(`{"checked":true}`)},
+		},
+	})
+	snap, err := st.NodeSnapshot(context.Background(), []string{"node-a"}, "service", "cert")
+	if err != nil || len(snap.Entities) != 2 || len(snap.Edges) != 2 || len(snap.Facts) != 3 || len(snap.Sources) != 2 {
+		t.Fatalf("snapshot = %+v err=%v", snap, err)
+	}
+
+	var id, parent, unused int
+	var plan string
+	if err := st.db.QueryRow(`EXPLAIN QUERY PLAN SELECT node_id, collector, observed_at, expires_at
+FROM collector_state WHERE node_id = ? ORDER BY collector`, "node-a").Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "idx_collector_node") {
+		t.Fatalf("plan = %q err=%v", plan, err)
 	}
 }

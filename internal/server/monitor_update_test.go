@@ -226,14 +226,14 @@ func TestNonPagingMonitorsOpenNoIncidents(t *testing.T) {
 		fail(id, now.Add(-time.Minute))
 	}
 	open := func(monitorID string) bool {
-		_, ok := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", monitorID))
+		_, ok := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", monitorID, ""))
 		return ok
 	}
 	if open(latencyMonitorID("node-t")) || open("mon-quiet") || !open("mon-loud") {
 		t.Fatalf("open after two failures: latency %v quiet %v loud %v", open(latencyMonitorID("node-t")), open("mon-quiet"), open("mon-loud"))
 	}
 	// Adoption of pre-incident pages skips the pairs that could not page.
-	inc, _ := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", "mon-loud"))
+	inc, _ := st.ActiveIncident(incidentKey(EventMonitorDown, "node-a", "mon-loud", ""))
 	if err := st.DeleteIncidentsWhere(func(store.Incident) bool { return true }); err != nil {
 		t.Fatal(err)
 	}

@@ -689,6 +689,13 @@ func (s *Store) buildNodeCascadeLocked(nodeID string, mutate bool) (NodeCascadeR
 		delete(s.state.NodeOfflineAlerts, nodeID)
 	}
 
+	// Step 17d2: the note that its SSH gate was given up. Left behind, a node
+	// enrolled again under the same id would lose its gate without a word. Not
+	// counted either.
+	if mutate {
+		delete(s.state.SSHGuardRetirements, nodeID)
+	}
+
 	// Step 17e: the node's line client templates. They outlive a silent node
 	// on purpose, so nothing else removes them; left behind, a subscription
 	// could still offer a deleted node's endpoint. Not counted: they are a

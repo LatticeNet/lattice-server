@@ -92,6 +92,7 @@ func (s *Server) noteSingBoxLiveness(nodeID string, rt *model.SingBoxRuntime) {
 		StateSince:     prev.StateSince,
 		ProblemSince:   prev.ProblemSince,
 		NotifiedDownAt: prev.NotifiedDownAt,
+		RetiredAt:      prev.RetiredAt,
 		ReceivedAt:     now,
 	}
 	if !hadPrev || prev.State != state {
@@ -105,7 +106,7 @@ func (s *Server) noteSingBoxLiveness(nodeID string, rt *model.SingBoxRuntime) {
 		rec.ProblemSince = time.Time{}
 	}
 
-	notifyDown := problem && rec.NotifiedDownAt.IsZero() && !rec.ProblemSince.IsZero() &&
+	notifyDown := problem && rec.NotifiedDownAt.IsZero() && rec.RetiredAt.IsZero() && !rec.ProblemSince.IsZero() &&
 		now.Sub(rec.ProblemSince) >= serviceDownHold
 	notifyRecovered := state == serviceStateRunning && !prev.NotifiedDownAt.IsZero()
 	if notifyDown {
@@ -113,6 +114,7 @@ func (s *Server) noteSingBoxLiveness(nodeID string, rt *model.SingBoxRuntime) {
 	}
 	if state == serviceStateRunning {
 		rec.NotifiedDownAt = time.Time{}
+		rec.RetiredAt = time.Time{}
 	}
 
 	// The episode opens the node's service.down incident once (NotifiedDownAt
@@ -128,10 +130,11 @@ func (s *Server) noteSingBoxLiveness(nodeID string, rt *model.SingBoxRuntime) {
 			kind: EventServiceDown, nodeID: nodeID, subject: name, since: rec.ProblemSince,
 			sortKey: name + "\x00" + nodeID,
 			msg:     singBoxDownMessage(name, nodeID, state, rec.ProblemSince, rt),
+			facts:   singBoxFacts(nodeID, rt),
 		}, now)
 	}
 	if notifyRecovered || (state == serviceStateRunning && hadPrev && prev.State != state) {
-		s.resolveIncident(incidentKey(EventServiceDown, nodeID, ""), now, incidentMessage{
+		s.resolveIncident(incidentKey(EventServiceDown, nodeID, "", ""), now, incidentMessage{
 			title:  fmt.Sprintf("sing-box recovered on %s", name),
 			detail: fmt.Sprintf("%s (%s): sing-box is running again (pid %d).", name, nodeID, rt.PID),
 			line:   fmt.Sprintf("%s: running again", name),

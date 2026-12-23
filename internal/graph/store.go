@@ -85,6 +85,8 @@ var AllowedFactKeys = map[string]bool{
 	"tls.cert":              true,
 	"tls.not_after":         true,
 	"tls.fingerprint":       true,
+	"tls.renewal":           true,
+	"tls.consumers":         true, // read by nobody; an agent that sends it must not lose its batch
 	"cost.monthly":          true,
 	"node.status":           true,
 	"node.role":             true,
@@ -322,6 +324,7 @@ CREATE TABLE IF NOT EXISTS collector_state (
 	observed_at INTEGER NOT NULL,
 	expires_at  INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_collector_node ON collector_state(node_id, collector);
 
 CREATE TABLE IF NOT EXISTS entity (
 	id          TEXT NOT NULL,

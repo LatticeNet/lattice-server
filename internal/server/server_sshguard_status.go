@@ -57,6 +57,9 @@ const (
 	// the deadline still shows the gate. The change is on the node whatever
 	// the records say; it was confirmed by hand, or the timer never fired.
 	sshGuardStageInForce sshGuardStage = "in_force"
+	// An operator gave the gate up on purpose (server_sshguard_retire.go), and
+	// no later arm took its place.
+	sshGuardStageRetired sshGuardStage = "retired"
 )
 
 // sshGuardTimerArmedMark is written into a durable arm's approval when the
@@ -134,6 +137,8 @@ type sshGuardNodeStatus struct {
 
 	LastArm     *sshGuardApprovalRef `json:"last_arm,omitempty"`
 	LastConfirm *sshGuardApprovalRef `json:"last_confirm,omitempty"`
+	// Retired is set while the retirement of the node's gate holds.
+	Retired *sshGuardRetiredView `json:"retired,omitempty"`
 
 	Knock sshGuardKnockView `json:"knock"`
 }
@@ -222,6 +227,24 @@ func sshGuardNewest(list []model.Approval) (model.Approval, bool) {
 
 // sshGuardNodeStatusFor builds one row.
 func (s *Server) sshGuardNodeStatusFor(nodeID string, now time.Time) sshGuardNodeStatus {
+	out := s.sshGuardNodeStatusFromRecords(nodeID, now)
+	if _, ok := s.store.SSHGuardRetirement(nodeID); !ok {
+		return out
+	}
+	ret, ok := s.sshGuardRetired(nodeID, s.sshGuardKnockStateFor(nodeID))
+	if !ok {
+		return out
+	}
+	out.Retired = &sshGuardRetiredView{Note: ret.Note, By: ret.By, At: ret.At}
+	// A later arm that is on its way, or that hardened sshd only, is the news.
+	// One that failed is not: the gate is still given up.
+	if out.LastArm == nil || !out.LastArm.CreatedAt.After(ret.At) || out.Stage == sshGuardStageArmFailed {
+		out.Stage, out.StageIsHistory = sshGuardStageRetired, false
+	}
+	return out
+}
+
+func (s *Server) sshGuardNodeStatusFromRecords(nodeID string, now time.Time) sshGuardNodeStatus {
 	reality := s.guardRealityForLint(nodeID)
 	out := sshGuardNodeStatus{
 		NodeID:    nodeID,

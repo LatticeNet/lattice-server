@@ -39,6 +39,7 @@ var notifyCriticalEventTypes = map[string]bool{
 	EventServiceDown:            true,
 	EventSSHCompromiseSuspected: true,
 	EventNodeOffline:            true,
+	EventControlLost:            true,
 }
 
 func notifyEventIsCritical(eventType string) bool {
@@ -47,14 +48,14 @@ func notifyEventIsCritical(eventType string) bool {
 
 // notifyCriticalEventList is the set in a stable order, for the channel view.
 func notifyCriticalEventList() []string {
-	return []string{EventNodeOffline, EventServiceDown, EventSSHCompromiseSuspected}
+	return []string{EventNodeOffline, EventServiceDown, EventControlLost, EventSSHCompromiseSuspected}
 }
 
 // planNotifyChannelFallback hands a critical primary delivery that just failed
 // an attempt on channel to the channel's fallback, once per event and
 // fallback channel, and records the hand-off on the failing channel's health.
 func (s *Server) planNotifyChannelFallback(row store.NotifyDelivery, channel model.NotifyChannel) {
-	if row.Role != store.NotifyRolePrimary || !notifyEventIsCritical(row.EventType) {
+	if row.Role != store.NotifyRolePrimary || !(row.Critical || notifyEventIsCritical(row.EventType)) {
 		return
 	}
 	fallbackID := s.store.NotifyChannelOptionsByChannel()[channel.ID].FallbackChannelID

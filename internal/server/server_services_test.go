@@ -1,6 +1,8 @@
 package server
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -57,6 +59,9 @@ type observed struct {
 	state  string
 	listen string
 	links  []model.GraphEdge
+	// enabled is the state of the unit file, "enabled" when empty.
+	enabled string
+	typ     string
 }
 
 func unit(name, exe, active, sub string, ports ...string) observed {
@@ -87,20 +92,29 @@ func (f *servicesFixture) report(nodeID, collector string, list ...observed) {
 		b.Entities = append(b.Entities, model.GraphEntity{ID: id, Kind: "service", Name: o.name, Labels: o.labels})
 		b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "node:" + nodeID, Rel: "runs_on"})
 		for _, l := range o.links {
-			b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "service:" + nodeID + "/" + l.To, Rel: l.Rel})
+			b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "service:" + nodeID + "/" + l.To, Rel: l.Rel, Attrs: l.Attrs})
 		}
 		b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "service.state", Value: json.RawMessage(o.state)})
 		if o.listen != "" {
 			b.Facts = append(b.Facts,
 				model.GraphFact{Entity: id, Key: "service.listen", Value: json.RawMessage(o.listen)},
-				model.GraphFact{Entity: id, Key: "service.spec", Value: json.RawMessage(fmt.Sprintf(`{"supervisor":%q,"enabled":"enabled"}`, o.labels["supervisor"]))})
+				model.GraphFact{Entity: id, Key: "service.spec", Value: json.RawMessage(fmt.Sprintf(`{"supervisor":%q,"enabled":%q,"type":%q}`, o.labels["supervisor"], cmp.Or(o.enabled, "enabled"), cmp.Or(o.typ, "simple")))})
 		}
 	}
-	b.Hash = fmt.Sprintf("%s-%d", collector, len(list))
+	f.post(b)
+}
+
+// post sends a batch with the hash an agent would give it: the server takes a
+// hash it knows as "nothing changed".
+func (f *servicesFixture) post(b model.FactBatch) (hash string) {
+	f.t.Helper()
+	b.Hash = fmt.Sprintf("%x", sha256.Sum256(mustJSON(f.t, b)))
+	nodeID, collector := b.NodeID, b.Collector
 	rec := doAgentRaw(f.t, f.handler, http.MethodPost, "/api/agent/facts", string(mustJSON(f.t, b)), f.tokens[nodeID])
 	if rec.Code != http.StatusOK {
 		f.t.Fatalf("POST facts %s/%s = %d %s", nodeID, collector, rec.Code, rec.Body)
 	}
+	return b.Hash
 }
 
 func (f *servicesFixture) get(path string, into any) {

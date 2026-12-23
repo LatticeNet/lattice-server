@@ -55,7 +55,31 @@ const (
 	MaintenanceWindowRetention = 30 * 24 * time.Hour
 
 	maxIncidentText = 2048
+
+	// AffectsNamed and AffectsUnknown say what is known about who depends on an
+	// incident's subject. That nobody does cannot be proven from the host.
+	AffectsNamed   = "named"
+	AffectsUnknown = "unknown"
+
+	AffectedHostname   = "hostname"
+	AffectedService    = "service"
+	AffectedCapability = "capability"
 )
+
+// IncidentAffects is who depends on the subject of an incident.
+type IncidentAffects struct {
+	Status string             `json:"status"`
+	Items  []IncidentAffected `json:"items"`
+}
+
+// IncidentAffected is one dependant. ID leads to it: the entity id of a service
+// or of the front or certificate that carries a hostname, and the catalogue kind
+// behind a capability.
+type IncidentAffected struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	ID   string `json:"id"`
+}
 
 // Incident is one opened problem on one subject.
 type Incident struct {
@@ -142,6 +166,25 @@ type Incident struct {
 	// NoEscalate marks an incident carried over from a page sent before
 	// incident records existed; it is never escalated.
 	NoEscalate bool `json:"no_escalate,omitempty"`
+
+	// SubjectKind (service, certificate or control) and SubjectID name the
+	// thing on the node an incident is about, for the kinds that have one.
+	// Advice is a stable code for what is wrong with it, and Restarts, DaysLeft
+	// and Result are the numbers and words behind the text.
+	SubjectKind string           `json:"subject_kind,omitempty"`
+	SubjectID   string           `json:"subject_id,omitempty"`
+	Affects     *IncidentAffects `json:"affects,omitempty"`
+	Advice      string           `json:"advice,omitempty"`
+	Restarts    int              `json:"restarts,omitempty"`
+	DaysLeft    *int             `json:"days_left,omitempty"`
+	Result      string           `json:"result,omitempty"`
+	// Retired says the incident ended because its subject was removed, switched
+	// off or given up on purpose, not because it works again.
+	Retired bool `json:"retired,omitempty"`
+	// OwedRaise is set while the message that the incident became critical is
+	// owed. Unlike OwedOpen, an acknowledgement does not cancel it: whoever
+	// acknowledged the warning has not seen this.
+	OwedRaise bool `json:"owed_raise,omitempty"`
 }
 
 // Active reports whether the incident is still open (acknowledged or not).
@@ -320,6 +363,13 @@ func cloneIncident(inc Incident) Incident {
 		inc.Escalated = m
 	}
 	inc.OwedOpenRules = slices.Clone(inc.OwedOpenRules)
+	if inc.Affects != nil {
+		inc.Affects = &IncidentAffects{Status: inc.Affects.Status, Items: slices.Clone(inc.Affects.Items)}
+	}
+	if inc.DaysLeft != nil {
+		days := *inc.DaysLeft
+		inc.DaysLeft = &days
+	}
 	return inc
 }
 

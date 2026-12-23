@@ -94,7 +94,44 @@ func (s *Server) incidentVisibleTo(p principal, inc store.Incident) bool {
 	return !ok || monitorVisibleToPrincipal(p, "monitor:read", mon)
 }
 
-func (s *Server) toIncidentView(inc store.Incident, now time.Time, cover maintenanceCover, names map[string]string) incidentView {
+// hideIncidentSubject takes from an incident what the caller may not read where
+// it comes from: units and certificates need node:read (GET /api/services and
+// /api/cleanup), the SSH gate the scopes of /api/sshguard/status, and the inbound
+// firewall netguard:read. What is left says that something is wrong on the node,
+// and how badly.
+func hideIncidentSubject(p principal, inc store.Incident, nodeName string) store.Incident {
+	scopes := []string{"node:read"}
+	switch inc.Kind {
+	case EventServiceFailed, EventServiceCrashLoop, EventCertRenewalFailing, EventServiceDown:
+	case EventControlLost:
+		scopes = []string{"sshguard:read", "network:plan"}
+		if !strings.HasSuffix(inc.Key, "/"+attentionKnockGate) {
+			scopes = []string{"netguard:read"}
+		}
+	default:
+		return inc
+	}
+	if !slices.ContainsFunc(scopes, func(scope string) bool { return !rbac.Allows(p.Principal, scope, inc.NodeID) }) {
+		return inc
+	}
+	inc.SubjectKind, inc.SubjectID, inc.Affects = "", "", nil
+	inc.Advice, inc.Result, inc.Restarts, inc.DaysLeft = "", "", 0, nil
+	if inc.Kind == EventServiceDown {
+		return inc // its text names the node only
+	}
+	inc.Key = incidentKey(inc.Kind, inc.NodeID, "", "")
+	inc.Subject = nodeName
+	inc.Title = notifyCatalogueLookup(inc.Kind, false).Description + ": " + nodeName
+	inc.Detail, inc.Line = "", ""
+	if inc.RecoveryTitle != "" {
+		inc.RecoveryTitle = notifyCatalogueLookup(incidentKinds[inc.Kind].recovery, false).Description + ": " + nodeName
+	}
+	inc.RecoveryDetail, inc.RecoveryLine = "", ""
+	return inc
+}
+
+func (s *Server) toIncidentView(p principal, inc store.Incident, now time.Time, cover maintenanceCover, names map[string]string) incidentView {
+	inc = hideIncidentSubject(p, inc, names[inc.NodeID])
 	v := incidentView{Incident: inc, RecoveryKind: incidentKinds[inc.Kind].recovery, NodeName: names[inc.NodeID]}
 	if inc.Active() || inc.State == incidentStatePending {
 		if w, ok := cover(inc.NodeID); ok {
@@ -102,6 +139,9 @@ func (s *Server) toIncidentView(inc store.Incident, now time.Time, cover mainten
 		}
 	}
 	v.Snoozed = inc.Active() && inc.SnoozedUntil.After(now)
+	if v.Affects == nil {
+		v.Affects = &store.IncidentAffects{Status: store.AffectsUnknown, Items: []store.IncidentAffected{}}
+	}
 	return v
 }
 
@@ -208,7 +248,7 @@ func (s *Server) handleIncidents(w http.ResponseWriter, r *http.Request, p princ
 	names := s.nodeNames()
 	resp := incidentListResponse{Incidents: make([]incidentView, 0, len(rows)), Windows: []store.MaintenanceWindow{}, Durable: s.store.IncidentsDurable(), Now: now}
 	for _, inc := range rows {
-		v := s.toIncidentView(inc, now, cover, names)
+		v := s.toIncidentView(p, inc, now, cover, names)
 		if inc.State == incidentStatePending {
 			v.OpensAt = inc.UpdatedAt
 			v.UpdatedAt = time.Time{}
@@ -264,7 +304,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 				continue
 			}
 			pending(store.Incident{
-				Key: incidentKey(EventNodeOffline, n.ID, ""), Kind: EventNodeOffline, NodeID: n.ID,
+				Key: incidentKey(EventNodeOffline, n.ID, "", ""), Kind: EventNodeOffline, NodeID: n.ID,
 				Subject: name, Since: n.LastSeen, Title: "Lattice node offline: " + name,
 				Detail: fmt.Sprintf("%s (%s) has not reported since %s.", name, n.ID, stamp(n.LastSeen)),
 			}, n.LastSeen.Add(delay))
@@ -276,7 +316,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 					continue
 				}
 				pending(store.Incident{
-					Key: incidentKey(EventAgentStalled, n.ID, ""), Kind: EventAgentStalled, NodeID: n.ID,
+					Key: incidentKey(EventAgentStalled, n.ID, "", ""), Kind: EventAgentStalled, NodeID: n.ID,
 					Subject: name, Since: p.since, Title: "Lattice agent stalled on " + name,
 					Detail: fmt.Sprintf("%s (%s) is reporting, but %s.", name, n.ID, p.reason),
 				}, p.opensAt)
@@ -286,7 +326,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 	}
 	for nodeID, rec := range s.store.SingBoxLivenessAll() {
 		n, ok := byID[nodeID]
-		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() {
+		if !ok || n.Disabled || rec.ProblemSince.IsZero() || !rec.NotifiedDownAt.IsZero() || !rec.RetiredAt.IsZero() {
 			continue
 		}
 		if rec.State != serviceStateDown && rec.State != serviceStateRestarting {
@@ -297,7 +337,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 		}
 		name := nodeLabel(n)
 		pending(store.Incident{
-			Key: incidentKey(EventServiceDown, nodeID, ""), Kind: EventServiceDown, NodeID: nodeID,
+			Key: incidentKey(EventServiceDown, nodeID, "", ""), Kind: EventServiceDown, NodeID: nodeID,
 			Subject: name, Since: rec.ProblemSince, Title: fmt.Sprintf("sing-box %s on %s", rec.State, name),
 			Detail: fmt.Sprintf("%s (%s): sing-box has been %s since %s.", name, nodeID, rec.State, stamp(rec.ProblemSince)),
 		}, rec.ProblemSince.Add(serviceDownHold))
@@ -322,7 +362,7 @@ func (s *Server) pendingIncidents(now time.Time) []store.Incident {
 				name, where := s.monitorNames(mon, pair.NodeID)
 				msg := monitorDownMessage(name, where, pair.Error, after)
 				pending(store.Incident{
-					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID), Kind: EventMonitorDown,
+					Key: incidentKey(EventMonitorDown, pair.NodeID, monitorID, ""), Kind: EventMonitorDown,
 					NodeID: pair.NodeID, MonitorID: monitorID, Subject: name + " on " + where,
 					Since: pair.ReceivedAt, Title: msg.title,
 					Detail: monitorPendingDetail(name, where, pair.Error, pair.FailStreak, after),
@@ -420,7 +460,7 @@ func (s *Server) handleIncidentAck(w http.ResponseWriter, r *http.Request, p pri
 		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: inc.NodeID, Action: "incident.ack", Scope: "monitor:admin",
 			Metadata: map[string]string{"incident_id": inc.ID, "kind": inc.Kind}})
 	}
-	writeJSON(w, http.StatusOK, s.toIncidentView(inc, now, s.maintenanceCoverAt(now), s.nodeNames()))
+	writeJSON(w, http.StatusOK, s.toIncidentView(p, inc, now, s.maintenanceCoverAt(now), s.nodeNames()))
 }
 
 // handleIncidentUnack undoes an acknowledgement while the incident is still
@@ -496,7 +536,7 @@ func (s *Server) handleIncidentUnack(w http.ResponseWriter, r *http.Request, p p
 		}
 		s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: inc.NodeID, Action: "incident.unack", Scope: "monitor:admin", Metadata: meta})
 	}
-	writeJSON(w, http.StatusOK, s.toIncidentView(inc, now, cover, s.nodeNames()))
+	writeJSON(w, http.StatusOK, s.toIncidentView(p, inc, now, cover, s.nodeNames()))
 }
 
 // handleIncidentSnooze holds an open incident's messages until a time:
@@ -553,7 +593,7 @@ func (s *Server) handleIncidentSnooze(w http.ResponseWriter, r *http.Request, p 
 		meta["until"] = stamp(inc.SnoozedUntil)
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: inc.NodeID, Action: "incident.snooze", Scope: "monitor:admin", Metadata: meta})
-	writeJSON(w, http.StatusOK, s.toIncidentView(inc, now, s.maintenanceCoverAt(now), s.nodeNames()))
+	writeJSON(w, http.StatusOK, s.toIncidentView(p, inc, now, s.maintenanceCoverAt(now), s.nodeNames()))
 }
 
 // maintenanceWindowVisible: an unrestricted reader sees every window; a

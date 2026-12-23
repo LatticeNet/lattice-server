@@ -1,0 +1,228 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/domains/attention"
+	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/rbac"
+	"github.com/LatticeNet/lattice-server/internal/store"
+)
+
+// The bridge between the attention domain, which decides what is wrong on the
+// nodes, and the incident evaluator, which decides what the phone is told.
+
+const (
+	EventServiceFailed      = attention.KindServiceFailed
+	EventServiceFixed       = attention.KindServiceFixed
+	EventServiceCrashLoop   = attention.KindServiceCrashLoop
+	EventServiceStable      = attention.KindServiceStable
+	EventControlLost        = attention.KindControlLost
+	EventControlRestored    = attention.KindControlRestored
+	EventCertRenewalFailing = attention.KindCertRenewalFailing
+	EventCertRenewed        = attention.KindCertRenewed
+)
+
+// attentionKnockGate names the SSH gate for the files that may not import the
+// domain.
+const attentionKnockGate = attention.ControlKnockGate
+
+const (
+	attentionEvery       = time.Minute
+	attentionReadTimeout = 10 * time.Second
+	// absentCoreAge is how old an incident has to be before the absence of the
+	// core means that it was removed.
+	absentCoreAge = 24 * time.Hour
+)
+
+// attentionState is what the sweeps that open and send incidents keep.
+type attentionState struct {
+	// mu covers a whole evaluation. Taken before incidentMu.
+	mu          sync.Mutex
+	watch       attention.Watch
+	evaluatedAt time.Time
+	// prunedAt is when resolved incidents were last pruned; under incidentMu.
+	prunedAt time.Time
+}
+
+// evaluateAttention compares one snapshot of the fleet with the open incidents,
+// at most once a minute. The liveness sweep calls it, never a request.
+func (s *Server) evaluateAttention(now time.Time) {
+	st := &s.attention
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if since := now.Sub(st.evaluatedAt); since >= 0 && since < attentionEvery {
+		return
+	}
+	st.evaluatedAt = now
+
+	// A disabled node is refused at the door; its last reports prove nothing.
+	nodes := slices.DeleteFunc(s.store.Nodes(), func(n model.Node) bool { return n.Disabled })
+	var snap graph.NodeSnapshot
+	if s.graphStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), attentionReadTimeout)
+		defer cancel()
+		var err error
+		if snap, err = s.graphStore.NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
+			s.logger.Printf("attention: %v", err)
+			return
+		}
+	}
+	out := st.watch.Evaluate(attention.Input{
+		Now: now, Nodes: nodes, Snapshot: snap,
+		Controls: s.attentionControls(nodes, now),
+		Active:   s.store.ActiveIncidents(),
+	})
+	for _, e := range out.Endings {
+		msg := incidentMessage{title: e.Title, detail: e.Detail, line: e.Line}
+		if e.Retired {
+			s.retireIncident(e.Key, now, msg)
+		} else {
+			s.resolveIncident(e.Key, now, msg)
+		}
+	}
+	for _, p := range out.Problems {
+		s.openIncident(incidentSignal{
+			kind: p.Kind, nodeID: p.NodeID, subject: p.SubjectName, since: p.Since,
+			msg: incidentMessage{title: p.Title, detail: p.Detail, line: p.Line},
+			facts: &incidentFacts{
+				subjectKey: attention.SubjectKey(p.NodeID, p.SubjectID), subjectKind: p.SubjectKind, subjectID: p.SubjectID,
+				critical: p.Critical, affects: p.Affects, advice: p.Advice, result: p.Result, restarts: p.Restarts, daysLeft: p.DaysLeft,
+			},
+		}, now)
+	}
+	s.settleRetiredCores(out.Cores, now)
+}
+
+// settleRetiredCores ends service.down for a sing-box core that was disabled or
+// removed on purpose. The probe keeps saying down, so the liveness record
+// remembers the retirement. The mark comes first: without it, the next start
+// would take the record for a page it still has to answer (adoptLegacyAlerts).
+//
+// A core that is merely absent may have died a moment ago, and that is what the
+// probe pages for. Its absence closes an incident the operator was told about,
+// after a day, and never holds one back.
+func (s *Server) settleRetiredCores(cores map[string]attention.CoreState, now time.Time) {
+	for nodeID, state := range cores {
+		key := incidentKey(EventServiceDown, nodeID, "", "")
+		switch state {
+		case attention.CorePresent:
+			if _, err := s.store.ResumeSingBoxEpisode(nodeID, now); err != nil {
+				s.logger.Printf("attention: resume the sing-box episode of %s: %v", nodeID, err)
+			}
+			continue
+		case attention.CoreAbsent:
+			if inc, ok := s.store.ActiveIncident(key); !ok || inc.Notified != store.IncidentNotifiedOpen || inc.OwedOpen || now.Sub(inc.OpenedAt) <= absentCoreAge {
+				continue
+			}
+		}
+		if _, err := s.store.RetireSingBoxEpisode(nodeID, now); err != nil {
+			s.logger.Printf("attention: retire the sing-box episode of %s: %v", nodeID, err)
+			continue
+		}
+		name := s.nodeDisplayName(nodeID)
+		s.retireIncident(key, now, incidentMessage{
+			title:  "sing-box on " + name + " is retired",
+			detail: name + " (" + nodeID + "): sing-box is disabled or no longer on the node, so its down state is closed.",
+			line:   name + ": retired",
+		})
+	}
+}
+
+// singBoxFacts names the unit and what it carries on a service.down incident.
+func singBoxFacts(nodeID string, rt *model.SingBoxRuntime) *incidentFacts {
+	return &incidentFacts{
+		subjectKind: attention.SubjectService, subjectID: "service:" + nodeID + "/systemd/sing-box.service",
+		critical: true, restarts: rt.RestartCount,
+		affects: store.IncidentAffects{Status: store.AffectsNamed, Items: []store.IncidentAffected{
+			{Kind: store.AffectedCapability, Name: "proxy connections", ID: "sing-box"},
+		}},
+	}
+}
+
+// attentionControls says for every node which protection Lattice applied is on
+// it, from the approvals and bindings and the node's own firewall report.
+func (s *Server) attentionControls(nodes []model.Node, now time.Time) []attention.Control {
+	approvals := map[string][]model.Approval{}
+	for _, a := range s.store.Approvals() {
+		if a.Plugin == sshGuardPlugin {
+			approvals[a.NodeID] = append(approvals[a.NodeID], a)
+		}
+	}
+	out := make([]attention.Control, 0, 2*len(nodes))
+	for _, n := range nodes {
+		report, reported := s.store.GuardRealitySnapshot(n.ID)
+		state := func(present bool) attention.ControlState {
+			switch {
+			case !reported || now.Sub(report.ReceivedAt) > attention.ControlReportTTL || !guardReportSawFirewall(report.Reality):
+				return attention.ControlUnknown
+			case present:
+				return attention.ControlPresent
+			}
+			return attention.ControlMissing
+		}
+
+		gate := attention.Control{NodeID: n.ID, Name: attention.ControlKnockGate, ReportedAt: report.ReceivedAt}
+		armed := s.sshGuardKnockStateIn(n.ID, approvals[n.ID])
+		if ret, ok := s.sshGuardRetired(n.ID, armed); ok {
+			gate.State, gate.RetiredWhy = attention.ControlRetired, sshGuardRetiredWhy(ret.Note)
+		} else if armed.Settled {
+			gate.State = state(sshGuardKnockGate(&report.Reality))
+		}
+
+		firewall := attention.Control{NodeID: n.ID, Name: attention.ControlInboundFirewall, ReportedAt: report.ReceivedAt}
+		if binding, ok := s.store.NodeGuardBinding(n.ID); !ok || !binding.Managed {
+			firewall.State, firewall.RetiredWhy = attention.ControlRetired, "Lattice no longer manages the inbound firewall of this node."
+		} else if binding.AppliedTableSHA != "" || !binding.LastAppliedAt.IsZero() {
+			firewall.State = state(report.Reality.ManagedSHA != "")
+		}
+		out = append(out, gate, firewall)
+	}
+	return out
+}
+
+// guardReportSawFirewall tells a machine without tables from one where the look
+// failed: when nft cannot be run or times out, the agent reports the same empty
+// list and leaves the version of nft out.
+func guardReportSawFirewall(reality model.GuardNodeReality) bool {
+	return strings.TrimSpace(reality.NFTVersion) != "" || reality.ManagedSHA != "" || len(reality.ForeignTables) > 0
+}
+
+// retireLostGate closes the incident of a gate the operator just gave up.
+func (s *Server) retireLostGate(nodeID, note string, now time.Time) {
+	subject := attention.SubjectKey(nodeID, attention.ControlID(nodeID, attention.ControlKnockGate))
+	key := incidentKey(EventControlLost, nodeID, "", subject)
+	inc, ok := s.store.ActiveIncident(key)
+	if !ok {
+		return
+	}
+	e := attention.Retire(inc, sshGuardRetiredWhy(note))
+	s.retireIncident(key, now, incidentMessage{title: e.Title, detail: e.Detail, line: e.Line})
+}
+
+// handleCleanup answers GET /api/cleanup: what is left over on the nodes the
+// caller may read.
+func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	s.attention.mu.Lock()
+	inUse := s.attention.watch.InUse()
+	s.attention.mu.Unlock()
+	items, err := attention.Cleanup(r.Context(), serviceHost{s.store, s.graphStore}, s.now(), inUse, func(nodeID string) bool {
+		return rbac.Allows(p.Principal, "node:read", nodeID)
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}

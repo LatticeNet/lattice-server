@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -247,7 +248,8 @@ type Baseline struct {
 }
 
 // LeftOut is a service whose ports are not known, now or yet, or that does not
-// run. A baseline that covered it would say that they are known.
+// run. A baseline that covered it would say that they are known. What the present
+// baseline says about it stays.
 type LeftOut struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
@@ -356,6 +358,20 @@ func offerOf(nodeID string, all []*Service, lists Lists, ledger store.ServiceLed
 				}
 			}
 			offer.Services = append(offer.Services, item)
+		}
+	}
+	// The entry of a part that is not listed now stays, however long that lasts: a
+	// renewal takes nothing away that the operator cannot see. systemd, for one, is
+	// not listed while the service it started has its only socket. Whoever wants to
+	// drop such an entry removes the baseline and signs a new one.
+	listed := map[string]bool{}
+	for _, s := range all {
+		listed[s.localKey()] = true
+	}
+	for _, key := range slices.Sorted(maps.Keys(signed)) {
+		if !listed[key] {
+			offer.SystemListen[key] = signed[key]
+			offer.LeftOut = append(offer.LeftOut, LeftOut{EntityKind + ":" + nodeID + "/" + key, ReasonNotListedNow})
 		}
 	}
 	offer.Hash = hashOf([]any{offer.Services, offer.SystemListen, offer.LeftOut})

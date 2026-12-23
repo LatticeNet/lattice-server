@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/domains/services"
 )
 
 // These hold that "two reports in a row" means reports and not evaluations. What
@@ -167,6 +168,66 @@ func TestARenewalKeepsWhatOneReportMissed(t *testing.T) {
 	if p := f.row("node-a/systemd/pool.service").Proposed; p == nil || len(p.SeenOnce) != 0 || !slices.Equal(p.Listen, []string{"tcp/*:20000-20998", "tcp/*:30000"}) {
 		t.Errorf("twice: %+v", p)
 	}
+}
+
+// systemd holds the socket of ssh until a connection starts the service, and is
+// not listed while the service has it.
+func TestARenewalKeepsWhatIsNotListed(t *testing.T) {
+	const holderID = "service:node-a/systemd/init.scope"
+	f := newAttentionFixture(t, "node-a")
+	f.containers("node-a")
+	packaged := func(o observed, enabled string) observed {
+		o.labels["origin"], o.enabled = "package", enabled
+		return o
+	}
+	holder := packaged(unit("init.scope", "systemd", "active", "running", "tcp/*:2222"), "static")
+	idle := packaged(unit("ssh.service", "", "inactive", "dead"), "disabled")
+	busy := packaged(unit("ssh.service", "sshd", "active", "running", "tcp/*:2222"), "disabled")
+	signNow := func(leftOut ...services.LeftOut) {
+		t.Helper()
+		b := f.ledger("").Baselines[0]
+		if !slices.Equal(b.LeftOut, leftOut) {
+			t.Errorf("left out = %v, want %v", b.LeftOut, leftOut)
+		}
+		if status := f.call(http.MethodPost, "/api/services/baseline", map[string]string{"node_id": "node-a", "hash": b.Hash}, nil); status != http.StatusOK {
+			t.Fatalf("baseline %+v = %d", b, status)
+		}
+	}
+	held := func(want ...string) {
+		t.Helper()
+		if got := f.store.ServiceLedger().Baselines["node-a"].SystemListen["systemd/init.scope"]; !slices.Equal(got, want) {
+			t.Errorf("systemd listens on %v, want %v", got, want)
+		}
+	}
+	unlisted := services.LeftOut{ID: holderID, Reason: services.ReasonNotListedNow}
+
+	f.units("node-a", running("web.service"), holder, idle)
+	f.minutes(2)
+	signNow(services.LeftOut{ID: "service:node-a/systemd/ssh.service", Reason: services.ReasonNotRunning})
+	f.units("node-a", running("web.service"), busy)
+	f.sent("a connection", f.minute())
+	signNow(services.LeftOut{ID: "service:node-a/systemd/ssh.service", Reason: services.ReasonStarting}, unlisted)
+	held("tcp/*:2222")
+	f.units("node-a", running("web.service"), holder, idle)
+	f.sent("systemd has it again", f.minutes(4))
+
+	// However long it is not listed.
+	f.units("node-a", running("web.service"))
+	f.minutes(5)
+	signNow(unlisted)
+	signNow(unlisted)
+	held("tcp/*:2222")
+	f.units("node-a", running("web.service"), holder)
+	f.sent("back after a while", f.minutes(4))
+
+	// Without the baseline nothing is kept.
+	f.units("node-a", running("web.service"))
+	f.minutes(2)
+	if status := f.call(http.MethodDelete, "/api/services/baseline?node_id=node-a", nil, nil); status != http.StatusOK {
+		t.Fatalf("remove = %d", status)
+	}
+	signNow()
+	held()
 }
 
 // What an operator decides ends an incident whether or not the node reports.

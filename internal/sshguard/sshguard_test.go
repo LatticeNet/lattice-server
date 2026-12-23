@@ -1428,3 +1428,30 @@ func TestTheDropInCommentsDoNotDescribeAFirewallItDoesNotInstall(t *testing.T) {
 		t.Fatalf("a gating profile keeps the explanation it earned:\n%s", gated)
 	}
 }
+
+// Eight nodes of the fleet had no nftables, and an arm failed on each of them.
+func TestArmInstallsNftablesBeforeItNeedsIt(t *testing.T) {
+	script := func(p Profile) string {
+		t.Helper()
+		plan, err := RenderArmPlan(p, "n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := ApplyScriptFromPlan(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	gated := script(hkProfile())
+	install := strings.Index(gated, "apt-get install -y -qq nftables")
+	required := strings.Index(gated, `for bin in "$NFT"`)
+	timer := strings.Index(gated, "--on-active=")
+	if install < 0 || install > required || required > timer {
+		t.Errorf("install at %d, check at %d, revert timer at %d", install, required, timer)
+	}
+	hardening := script(Profile{NodeID: "n1", KeepLegacyPort: true, Hardening: DefaultHardening(), ConfirmWindowSec: 900})
+	if strings.Contains(hardening, "install -y -qq nftables") {
+		t.Error("a profile without a firewall must not install one")
+	}
+}

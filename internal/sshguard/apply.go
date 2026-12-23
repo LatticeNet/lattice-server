@@ -74,9 +74,11 @@ func armScript(art Artifacts) (string, error) {
 	b.WriteString("\n")
 
 	// Only require what this profile actually uses. A hardening-only apply must
-	// work on a host with no nftables at all.
+	// work on a host with no nftables at all. Installing nftables loads no
+	// ruleset, and it happens before anything a revert would have to undo.
 	required := "\"$SSHD\" \"$SYSTEMCTL\" \"$SYSTEMD_RUN\""
 	if art.KnockNFT != "" {
+		b.WriteString(installSnippet("nftables", BinNFT, "nftables", "nftables", "the gate needs it, and nothing was changed"))
 		required = "\"$NFT\" " + required
 	}
 	fmt.Fprintf(&b, "for bin in %s; do\n", required)
@@ -424,25 +426,30 @@ func revertScriptHeredoc(touchesKnockd, touchesFirewall bool) string {
 	return s.String()
 }
 
-// knockdInstallSnippet installs the package. There is no precedent for package
-// installation anywhere else in this codebase, so the shape is stated plainly:
-// it prefers an already-present binary, tries the two package managers this
-// fleet actually runs, and fails loudly rather than continuing without the one
-// component that can open the gate it is about to close.
+// knockdInstallSnippet installs the one component that can open the gate the
+// arm is about to close.
 func knockdInstallSnippet() string {
+	return installSnippet("knockd", "/usr/sbin/knockd", "knockd", "knock-server",
+		"refusing to gate a port with nothing able to open it")
+}
+
+// installSnippet installs a package unless its binary is there already. It
+// tries the two package managers this fleet runs, and fails loudly rather than
+// continuing without the binary.
+func installSnippet(name, binary, apt, rpm, refusal string) string {
 	var s strings.Builder
-	s.WriteString("if [ ! -x /usr/sbin/knockd ]; then\n")
-	s.WriteString("  echo 'lattice sshguard: installing knockd'\n")
+	fmt.Fprintf(&s, "if [ ! -x %s ]; then\n", binary)
+	fmt.Fprintf(&s, "  echo 'lattice sshguard: installing %s'\n", name)
 	s.WriteString("  if [ -x /usr/bin/apt-get ]; then\n")
 	s.WriteString("    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq >/dev/null 2>&1 || true\n")
-	s.WriteString("    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -qq knockd >/dev/null 2>&1 || true\n")
+	fmt.Fprintf(&s, "    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y -qq %s >/dev/null 2>&1 || true\n", apt)
 	s.WriteString("  elif [ -x /usr/bin/dnf ]; then\n")
-	s.WriteString("    /usr/bin/dnf install -y knock-server >/dev/null 2>&1 || true\n")
+	fmt.Fprintf(&s, "    /usr/bin/dnf install -y %s >/dev/null 2>&1 || true\n", rpm)
 	s.WriteString("  elif [ -x /usr/bin/yum ]; then\n")
-	s.WriteString("    /usr/bin/yum install -y knock-server >/dev/null 2>&1 || true\n")
+	fmt.Fprintf(&s, "    /usr/bin/yum install -y %s >/dev/null 2>&1 || true\n", rpm)
 	s.WriteString("  fi\n")
 	s.WriteString("fi\n")
-	s.WriteString("[ -x /usr/sbin/knockd ] || { echo 'lattice sshguard: knockd is not installed and could not be installed; refusing to gate a port with nothing able to open it' >&2; exit 1; }\n")
+	fmt.Fprintf(&s, "[ -x %s ] || { echo 'lattice sshguard: %s is not installed and could not be installed; %s' >&2; exit 1; }\n", binary, name, refusal)
 	return s.String()
 }
 

@@ -23,16 +23,12 @@ var usedByNginx = []string{"systemd/nginx.service"}
 // certExpiring is a 90 day certificate with left to go, used by nginx.
 func (f *attentionFixture) certExpiring(name string, left time.Duration) testCert {
 	notAfter := f.clock.now().Add(left)
-	return testCert{manager: "certbot", name: name, notBefore: notAfter.Add(-90 * testDay), notAfter: notAfter, checked: true, servedBy: usedByNginx}
+	return testCert{manager: "certbot", name: name, notBefore: notAfter.Add(-90 * testDay), notAfter: notAfter, scheduled: "true", servedBy: usedByNginx}
 }
 
-func unusedCert(c testCert) testCert {
+// noUseSeen is c without a service that was seen using it.
+func noUseSeen(c testCert) testCert {
 	c.servedBy = nil
-	return c
-}
-
-func uncheckedCert(c testCert, reason string) testCert {
-	c.servedBy, c.checked, c.reason = nil, false, reason
 	return c
 }
 
@@ -137,10 +133,10 @@ func TestCertbotWaitsForTheCertificateList(t *testing.T) {
 	f.sent("an agent that lists no certificates", f.minutes(10))
 
 	due := f.certExpiring("shop.example", 29*testDay)
-	f.certs["node-a"] = []testCert{uncheckedCert(due, "pending")}
-	f.sent("the first look is not over", f.minutes(5))
-	f.certs["node-a"] = []testCert{unusedCert(due)}
-	f.sent("unused", f.minutes(5))
+	quiet := noUseSeen(due)
+	quiet.scheduled = "false"
+	f.certs["node-a"] = []testCert{quiet}
+	f.sent("nothing seen using it, nothing renews it", f.minutes(5))
 	f.certs["node-a"] = []testCert{due}
 	f.sent("used: one message, about the certificate", f.minutes(10),
 		"cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 28 days left")
@@ -166,10 +162,15 @@ func TestAnOpenCertbotIncidentCarriesTheCause(t *testing.T) {
 		f.sent("nothing due", f.minutes(3), "service.failed: certbot.service on name-node-a failed")
 		return f
 	}
-	t.Run("everything due is unused", func(t *testing.T) {
+	t.Run("one without a seen use falls due", func(t *testing.T) {
 		f := setup(t)
-		f.certs["node-a"] = []testCert{f.certExpiring("shop.example", 80*testDay), unusedCert(f.certExpiring("old.example", 10*testDay))}
-		f.sent("retired", f.minutes(3), "service.fixed: certbot.service on name-node-a is retired")
+		old := noUseSeen(f.certExpiring("old.example", 10*testDay))
+		old.scheduled = "false"
+		f.certs["node-a"] = append(f.certs["node-a"], old)
+		f.sent("nothing seen ends nothing", f.minutes(3))
+		if got := f.active(); len(got) != 1 {
+			t.Fatalf("incidents = %v", got)
+		}
 	})
 	t.Run("a used one falls due", func(t *testing.T) {
 		f := setup(t)
@@ -179,49 +180,77 @@ func TestAnOpenCertbotIncidentCarriesTheCause(t *testing.T) {
 	})
 }
 
-func TestUnknownUseTakesTwoBatchesAndReadsCalmly(t *testing.T) {
+func TestAnExpiredLineageNobodyRenewsIsOneCleanupRow(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
-	f.units("node-a", running("nginx.service"))
-	due := f.certExpiring("shop.example", 20*testDay)
-	f.certs["node-a"] = []testCert{uncheckedCert(due, "containers_unknown")}
-	f.sent("one batch", f.minute())
-	batch := f.certs["node-a"]
-	delete(f.certs, "node-a")
-	f.sent("the same batch looked at again", f.minutes(3))
-	f.certs["node-a"] = batch
-	f.sent("a second batch", f.minute(), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left")
-	inc := f.incidents("?state=open")[0]
-	if inc.Affects.Status != "unknown" || !strings.HasSuffix(inc.Detail, "It is not known what uses it.") {
-		t.Fatalf("detail = %q affects %+v", inc.Detail, inc.Affects)
+	f.units("node-a", failed("certbot.service"), running("nginx.service"))
+	old := noUseSeen(f.certExpiring("old.example", -7*testDay+2*time.Minute))
+	old.scheduled = "false"
+	f.certs["node-a"] = []testCert{old}
+	f.sent("before", f.minute())
+	if got := f.cleanupNames(); len(got) != 0 {
+		t.Fatalf("clean-up before seven days = %v", got)
 	}
-
-	g := newAttentionFixture(t, "node-a")
-	g.units("node-a", running("nginx.service"))
-	g.certs["node-a"] = []testCert{uncheckedCert(due, "containers_unknown")}
-	g.minute()
-	g.certs["node-a"] = []testCert{unusedCert(due)}
-	g.minute()
-	g.certs["node-a"] = []testCert{uncheckedCert(due, "containers_unknown")}
-	g.sent("two batches that disagree", g.minute())
+	f.sent("after", f.minutes(3))
+	if got := f.cleanupNames(); !slices.Equal(got, []string{"old.example"}) {
+		t.Fatalf("clean-up = %v", got)
+	}
+	if got := f.active(); len(got) != 0 {
+		t.Fatalf("incidents = %v", got)
+	}
+	old.servedBy = usedByNginx
+	f.certs["node-a"] = []testCert{old}
+	f.minute()
+	if got := f.cleanupNames(); len(got) != 0 {
+		t.Fatalf("clean-up of one in use = %v", got)
+	}
 }
 
-func TestAPendingLookHoldsTheCertificate(t *testing.T) {
+func TestADueLineageWithoutASeenUseIsOneWarning(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("nginx.service"))
-	due := f.certExpiring("shop.example", 20*testDay)
-	due.scheduled = "false"
-	// Each start of an agent begins like this.
-	for range 3 {
-		f.certs["node-a"] = []testCert{uncheckedCert(due, "pending")}
-		f.sent("pending", f.minutes(3))
-		f.certs["node-a"] = []testCert{unusedCert(due)}
-		f.sent("unused", f.minutes(3))
-	}
+	due := noUseSeen(f.certExpiring("shop.example", 5*testDay+5*time.Minute))
 	f.certs["node-a"] = []testCert{due}
-	f.sent("used", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left")
-	for _, c := range []testCert{uncheckedCert(due, "pending"), uncheckedCert(f.certExpiring("shop.example", 89*testDay), "pending")} {
-		f.certs["node-a"] = []testCert{c}
-		f.sent("pending resolves nothing", f.minutes(3))
+	f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 5 days left")
+	f.sent("past five days, and no reminder", f.minutes(60))
+	inc := f.incidents("?state=open")[0]
+	if inc.Severity != "warning" || *inc.DaysLeft != 4 || inc.Affects.Status != "unknown" ||
+		!strings.HasSuffix(inc.Detail, "No service was seen using it, but Lattice cannot see every use.") {
+		t.Fatalf("incident = %+v", inc)
+	}
+	due.servedBy = usedByNginx
+	f.certs["node-a"] = []testCert{due}
+	f.sent("a use is seen after all", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 4 days left")
+}
+
+func TestAUseThatDisappearsEndsNothing(t *testing.T) {
+	for _, scheduled := range []string{"true", "false"} {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", running("nginx.service"))
+		due := f.certExpiring("shop.example", 5*testDay+4*time.Minute)
+		due.scheduled = scheduled
+		f.certs["node-a"] = []testCert{due}
+		f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 5 days left")
+		f.certs["node-a"] = []testCert{noUseSeen(due)}
+		f.sent("gone", f.minutes(10))
+		if inc := f.incidents("?state=open"); len(inc) != 1 || inc[0].Severity != "warning" || *inc[0].DaysLeft != 4 {
+			t.Fatalf("incidents = %+v", inc)
+		}
+		f.certs["node-a"] = []testCert{noUseSeen(f.certExpiring("shop.example", 89*testDay))}
+		f.sent("a new certificate", f.minutes(2), "cert.renewed: Certificate shop.example on name-node-a is renewed")
+	}
+}
+
+func TestTheConsumersFactOfAnOlderAgentIsIgnored(t *testing.T) {
+	for _, consumers := range []string{`{"checked":true}`, `{"checked":false,"reason":"pending"}`} {
+		f := newAttentionFixture(t, "node-a")
+		f.units("node-a", running("nginx.service"))
+		due := noUseSeen(f.certExpiring("shop.example", 20*testDay))
+		due.consumers = consumers
+		f.certs["node-a"] = []testCert{due}
+		f.sent(consumers, f.minutes(3), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left")
+		if got := f.cleanupNames(); len(got) != 0 {
+			t.Fatalf("clean-up = %v", got)
+		}
 	}
 }
 
@@ -353,43 +382,47 @@ func (f *attentionFixture) cleanupNames() []string {
 	return names
 }
 
-func TestOnlyAWholeFreshCertificateListProvesDisuse(t *testing.T) {
+func TestOnlyAWholeFreshCertificateListShowsWhatIsLeftOver(t *testing.T) {
+	// setup has an open incident and an expired lineage without a seen use.
 	setup := func(t *testing.T) (*attentionFixture, testCert) {
 		f := newAttentionFixture(t, "node-a")
 		f.units("node-a", running("nginx.service"))
-		due := f.certExpiring("shop.example", 20*testDay)
-		f.certs["node-a"] = []testCert{due}
+		old := noUseSeen(f.certExpiring("old.example", -8*testDay))
+		old.scheduled = "false"
+		f.certs["node-a"] = []testCert{f.certExpiring("shop.example", 20*testDay), old}
 		f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left")
-		return f, due
+		if got := f.cleanupNames(); len(got) != 1 {
+			t.Fatalf("clean-up = %v", got)
+		}
+		return f, old
 	}
-	unchanged := func(f *attentionFixture) {
+	check := func(f *attentionFixture, incidents, rows int) {
 		f.t.Helper()
-		if got := f.active(); len(got) != 1 {
+		if got := f.active(); len(got) != incidents {
 			f.t.Fatalf("incidents = %v", got)
 		}
-		if got := f.cleanupNames(); len(got) != 0 {
+		if got := f.cleanupNames(); len(got) != rows {
 			f.t.Fatalf("clean-up = %v", got)
 		}
 	}
 	filler := func(f *attentionFixture, n int) []testCert {
 		var out []testCert
 		for i := range n {
-			c := f.certExpiring(fmt.Sprintf("site-%03d.example", i), 80*testDay)
-			out = append(out, c)
+			out = append(out, f.certExpiring(fmt.Sprintf("site-%03d.example", i), 80*testDay))
 		}
 		return out
 	}
-	t.Run("a cut list without the certificate", func(t *testing.T) {
-		f, _ := setup(t)
-		f.certs["node-a"] = filler(f, 500)
-		f.sent("missing from it", f.minutes(3))
-		unchanged(f)
+	t.Run("a cut list", func(t *testing.T) {
+		f, old := setup(t)
+		f.certs["node-a"] = append(filler(f, 99), old)
+		f.sent("missing from 100", f.minutes(3))
+		check(f, 1, 0)
 	})
-	t.Run("a cut list that calls it unused", func(t *testing.T) {
-		f, due := setup(t)
-		f.certs["node-a"] = append(filler(f, 499), unusedCert(due))
-		f.sent("unused", f.minutes(3))
-		unchanged(f)
+	t.Run("the longest whole list", func(t *testing.T) {
+		f, old := setup(t)
+		f.certs["node-a"] = append(filler(f, 98), old)
+		f.sent("missing from 99", f.minutes(3), "cert.renewed: Certificate shop.example on name-node-a is retired")
+		check(f, 0, 1)
 	})
 	t.Run("a stale list", func(t *testing.T) {
 		f, _ := setup(t)
@@ -398,23 +431,23 @@ func TestOnlyAWholeFreshCertificateListProvesDisuse(t *testing.T) {
 		delete(f.certs, "node-a")
 		f.clock.advance(61 * time.Minute)
 		f.sent("no certificate on an old list", f.sweep())
-		unchanged(f)
+		check(f, 1, 0)
 	})
 	t.Run("stale facts on a current list", func(t *testing.T) {
-		f, due := setup(t)
-		f.certs["node-a"] = []testCert{unusedCert(due)}
+		f, old := setup(t)
+		f.certs["node-a"] = []testCert{old}
 		f.shortCertFacts = true
 		f.clock.advance(time.Second)
 		f.postCerts("node-a")
 		delete(f.certs, "node-a")
 		f.clock.advance(5 * time.Minute)
-		f.sent("facts have expired, the list has not", f.sweep())
-		unchanged(f)
+		f.sweep()
+		check(f, 0, 0)
 	})
 }
 
 // A link says that a service serves the certificate. Once its evidence is old it
-// must not keep an unused certificate alive.
+// must not keep an expired certificate off the clean-up list.
 type snapshotHost struct {
 	nodes []model.Node
 	snap  graph.NodeSnapshot
@@ -429,8 +462,7 @@ func (h snapshotHost) NodeSnapshot(context.Context, []string, ...string) (graph.
 func TestAnExpiredLinkProvesNothing(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", running("nginx.service"))
-	c := f.certExpiring("shop.example", 80*testDay)
-	f.certs["node-a"] = []testCert{c}
+	f.certs["node-a"] = []testCert{f.certExpiring("shop.example", -8*testDay)}
 	f.minutes(1)
 	now := f.clock.now()
 	nodes := f.store.Nodes()
@@ -457,17 +489,14 @@ func TestScansFarApartAreNotInARow(t *testing.T) {
 	report := f.gated("node-a")
 	report.ForeignTables = nil
 	f.units("node-a", failed("backup.service"))
-	f.certs["node-a"] = []testCert{uncheckedCert(f.certExpiring("shop.example", 20*testDay), "containers_unknown")}
-	units, certs := f.lists["node-a/units"], f.certs["node-a"]
+	units := f.lists["node-a/units"]
 	f.sent("one of each", f.minute())
 	f.silence("node-a")
 	f.sent("six hours of silence", f.minutes(360))
 	f.units("node-a", units...)
-	f.certs["node-a"], f.guards["node-a"] = certs, report
+	f.guards["node-a"] = report
 	f.sent("one more of each", f.minute())
-	f.sent("a second scan in a row", f.minute(),
-		"cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 19 days left",
-		"service.failed: backup.service on name-node-a failed")
+	f.sent("a second scan in a row", f.minute(), "service.failed: backup.service on name-node-a failed")
 	f.sent("and three minutes without the gate", f.minutes(2), "control.lost: SSH knock gate on name-node-a is missing")
 }
 
@@ -539,4 +568,31 @@ func TestIncidentsShowASubjectOnlyToWhoMayReadIt(t *testing.T) {
 			t.Errorf("%s = %d %s", action, res.StatusCode, body)
 		}
 	}
+}
+
+// A lineage whose file could not be read may be the one that certbot fails to
+// renew, so it does not count as one that needs no message.
+func TestAnUnreadableLineageDoesNotSilenceCertbot(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", failed("certbot.service"), running("nginx.service"))
+	quiet := noUseSeen(f.certExpiring("old.example", 10*testDay))
+	quiet.scheduled = "false"
+	unread := f.certExpiring("shop.example", 80*testDay)
+	unread.unreadable = true
+	f.certs["node-a"] = []testCert{quiet, unread}
+	f.sent("certbot itself", f.minutes(3), "service.failed: certbot.service on name-node-a failed")
+	if got := f.cleanupNames(); len(got) != 0 {
+		t.Fatalf("clean-up = %v", got)
+	}
+}
+
+// Within the grace no certificate says that certbot is in trouble, so certbot
+// has to say it, also beside a lineage that needs no message.
+func TestALoopingCertbotIsToldWhileNoCertificateSaysIt(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	f.units("node-a", looping("certbot.service", 7), running("nginx.service"))
+	quiet := noUseSeen(f.certExpiring("old.example", 10*testDay))
+	quiet.scheduled = "false"
+	f.certs["node-a"] = []testCert{quiet, f.certExpiring("shop.example", 28*testDay)}
+	f.sent("certbot itself", f.minutes(3), "service.crash_loop: certbot.service on name-node-a keeps restarting")
 }

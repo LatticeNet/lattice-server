@@ -111,8 +111,7 @@ type Watch struct {
 	// only while it runs or has failed, so when it leaves the list its last run
 	// may well have worked.
 	jobs   map[string]bool
-	uses   map[string]unknownUse // certificate
-	misses map[string]miss       // control subject
+	misses map[string]miss // control subject
 }
 
 // apart reports that two reports are too far from each other to count as in a
@@ -126,7 +125,6 @@ func apart(earlier, later time.Time, ttl time.Duration) bool { return later.Sub(
 func (w *Watch) Evaluate(in Input) Outcome {
 	l := newLedger(in.Now, in.Nodes, in.Snapshot)
 	w.observe(l)
-	w.observeUses(l)
 
 	open := map[string]*store.Incident{} // by subject id
 	for i, inc := range in.Active {
@@ -159,14 +157,10 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	}
 	for i := range l.services {
 		s := &l.services[i]
-		if s.Kind == kindCertbot {
-			unused := l.onlyUnusedDue(s.NodeID)
-			if inc := open[s.ID]; inc != nil && unused {
-				out.add(nil, retired(inc, "Nothing on the node uses the certificates it has to renew. They can be deleted."))
-				continue
-			} else if inc == nil && (told[s.NodeID] || unused || !w.certbotJudged(l, s.NodeID)) {
-				continue
-			}
+		// Without the whole list nobody can say which of the two it is.
+		if open[s.ID] == nil && s.Kind == kindCertbot &&
+			(told[s.NodeID] || l.quietDue(s.NodeID) || !l.whole[[2]string{s.NodeID, sourceCerts}]) {
+			continue
 		}
 		out.add(w.service(l, s, open[s.ID]))
 	}

@@ -107,10 +107,10 @@ type testCert struct {
 	manager, name string
 	notBefore     time.Time
 	notAfter      time.Time
-	scheduled     string // JSON, empty when the agent cannot tell
-	checked       bool
-	reason        string   // why it is not checked
+	scheduled     string   // JSON, empty when the agent cannot tell
+	consumers     string   // JSON of tls.consumers, which agents no longer send
 	servedBy      []string // service ids after "service:<node>/"
+	unreadable    bool     // its file gave no tls.cert
 }
 
 func (f *attentionFixture) postCerts(nodeID string) {
@@ -122,12 +122,15 @@ func (f *attentionFixture) postCerts(nodeID string) {
 			renewal = fmt.Sprintf(`{"manager":%q,"scheduled":%s}`, c.manager, c.scheduled)
 		}
 		b.Entities = append(b.Entities, model.GraphEntity{ID: id, Kind: "cert", Name: c.name, Labels: map[string]string{"manager": c.manager}})
-		b.Facts = append(b.Facts,
-			model.GraphFact{Entity: id, Key: "tls.cert", Value: mustJSON(f.t, map[string]any{
+		if !c.unreadable {
+			b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "tls.cert", Value: mustJSON(f.t, map[string]any{
 				"subject_cn": c.name, "dns_names": []string{c.name, "www." + c.name}, "not_before": c.notBefore, "not_after": c.notAfter,
-			})},
-			model.GraphFact{Entity: id, Key: "tls.renewal", Value: json.RawMessage(renewal)},
-			model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(fmt.Sprintf(`{"checked":%t,"reason":%q}`, c.checked, c.reason))})
+			})})
+		}
+		b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "tls.renewal", Value: json.RawMessage(renewal)})
+		if c.consumers != "" {
+			b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(c.consumers)})
+		}
 		for _, from := range c.servedBy {
 			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: map[string]string{"how": "handshake", "current": "true"}})
 		}
@@ -318,7 +321,7 @@ func TestARestartSendsNothingTwice(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	f.units("node-a", failed("backup.service"), looping("worker.service", 7))
 	f.certs["node-a"] = []testCert{{manager: "certbot", name: "shop.example", notBefore: f.clock.now().Add(-85 * 24 * time.Hour),
-		notAfter: f.clock.now().Add(5*24*time.Hour + time.Hour), checked: true, servedBy: []string{"systemd/nginx.service"}}}
+		notAfter: f.clock.now().Add(5*24*time.Hour + time.Hour), servedBy: []string{"systemd/nginx.service"}}}
 	first := f.minutes(2)
 	if len(first) != 3 {
 		t.Fatalf("before the restart: %q", first)
@@ -559,7 +562,7 @@ func TestWhatDependsOnAServiceIsNamed(t *testing.T) {
 	dead.links = front.links
 	f.units("node-a", dead, running("web.service"))
 	f.certs["node-a"] = []testCert{{manager: "caddy", name: "shop.example", notBefore: f.clock.now().Add(-time.Hour), notAfter: f.clock.now().Add(89 * 24 * time.Hour),
-		checked: true, servedBy: []string{"systemd/nginx.service"}}}
+		servedBy: []string{"systemd/nginx.service"}}}
 	f.minutes(2)
 	cert := "cert:node-a/lineage/caddy/shop.example"
 	if want := "named|hostname git.example service:node-a/systemd/nginx.service|hostname shop.example " + cert + "|hostname www.shop.example " + cert; byName()["nginx.service"] != want {
@@ -582,9 +585,9 @@ func TestCertificateRules(t *testing.T) {
 		manager       string
 		scheduled     string
 		certbotFailed bool
-		unchecked     bool
-		unused        bool
-		advice        string // empty: silent
+		noUse         bool   // no service was seen using it
+		advice        string // empty: no certificate incident
+		silent        bool   // a failed certbot is no message either
 		critical      bool
 	}{
 		{name: "healthy", left: 60 * day, certbotFailed: false},
@@ -603,9 +606,14 @@ func TestCertificateRules(t *testing.T) {
 		{name: "just above five days", left: 5*day + time.Hour, advice: "renewal_overdue"},
 		{name: "below five days", left: 5*day - time.Hour, advice: "renewal_overdue", critical: true},
 		{name: "expired", left: -2 * day, advice: "renewal_overdue", critical: true},
-		{name: "unchecked", left: 10 * day, unchecked: true, unused: true, advice: "renewal_overdue"},
-		{name: "checked and unused", left: 10 * day, unused: true, certbotFailed: true},
-		{name: "expired and unused", left: -10 * day, unused: true},
+		{name: "no use seen, scheduled, within the grace", left: 28 * day, scheduled: "true", noUse: true},
+		{name: "no use seen, scheduled, past the grace", left: 10 * day, scheduled: "true", noUse: true, advice: "renewal_overdue"},
+		{name: "no use seen, scheduled, certbot failed", left: 28 * day, scheduled: "true", noUse: true, certbotFailed: true, advice: "renewal_failed"},
+		{name: "no use seen, scheduled, below five days", left: 4 * day, scheduled: "true", noUse: true, advice: "renewal_overdue"},
+		{name: "no use seen, scheduled, expired", left: -10 * day, scheduled: "true", noUse: true, advice: "renewal_overdue"},
+		{name: "no use seen, cannot tell the schedule", left: 10 * day, noUse: true, advice: "renewal_overdue"},
+		{name: "no use seen, not scheduled", left: 10 * day, scheduled: "false", noUse: true, certbotFailed: true, silent: true},
+		{name: "no use seen, not scheduled, expired", left: -10 * day, scheduled: "false", noUse: true, certbotFailed: true, silent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAttentionFixture(t, "node-a")
@@ -618,12 +626,12 @@ func TestCertificateRules(t *testing.T) {
 			if life == 0 {
 				life = 90 * day
 			}
-			c := testCert{manager: tc.manager, name: "shop.example", scheduled: tc.scheduled, checked: !tc.unchecked, notAfter: f.clock.now().Add(tc.left)}
+			c := testCert{manager: tc.manager, name: "shop.example", scheduled: tc.scheduled, notAfter: f.clock.now().Add(tc.left)}
 			if c.manager == "" {
 				c.manager = "certbot"
 			}
 			c.notBefore = c.notAfter.Add(-life)
-			if !tc.unused {
+			if !tc.noUse {
 				c.servedBy = nginx
 			}
 			f.certs["node-a"] = []testCert{c}
@@ -640,7 +648,7 @@ func TestCertificateRules(t *testing.T) {
 				t.Fatalf("incidents %+v, sent %q", certs, got)
 			}
 			// certbot's own failure is a message only when no certificate says it.
-			if want := tc.certbotFailed && tc.advice == "" && !tc.unused; want != (len(units) == 1) {
+			if want := tc.certbotFailed && tc.advice == "" && !tc.silent; want != (len(units) == 1) {
 				t.Fatalf("unit incidents = %+v", units)
 			}
 			if len(got) != len(certs)+len(units) {
@@ -651,7 +659,7 @@ func TestCertificateRules(t *testing.T) {
 			}
 			inc := certs[0]
 			wantAffects := "named"
-			if tc.unused {
+			if tc.noUse {
 				wantAffects = "unknown"
 			}
 			if inc.Advice != tc.advice || (inc.Severity == "critical") != tc.critical || inc.Affects.Status != wantAffects ||
@@ -668,7 +676,7 @@ func TestCertificateRules(t *testing.T) {
 func TestACertificateBecomesCriticalOnceAlsoWhenAcknowledged(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	expiry := f.clock.now().Add(5*24*time.Hour + 10*time.Minute)
-	cert := testCert{manager: "certbot", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, checked: true, servedBy: []string{"systemd/nginx.service"}}
+	cert := testCert{manager: "certbot", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, servedBy: []string{"systemd/nginx.service"}}
 	f.units("node-a", failed("certbot.service"), running("nginx.service"))
 	f.certs["node-a"] = []testCert{cert}
 	f.sent("one message for certbot and the certificate", f.minutes(2),
@@ -696,7 +704,7 @@ func TestACertificateBecomesCriticalOnceAlsoWhenAcknowledged(t *testing.T) {
 func TestARepairedRenewerIsNotYetARenewedCertificate(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	expiry := f.clock.now().Add(29 * 24 * time.Hour)
-	f.certs["node-a"] = []testCert{{manager: "certbot", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, scheduled: "true", checked: true, servedBy: []string{"systemd/nginx.service"}}}
+	f.certs["node-a"] = []testCert{{manager: "certbot", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, scheduled: "true", servedBy: []string{"systemd/nginx.service"}}}
 	f.units("node-a", failed("certbot.service"), running("nginx.service"))
 	f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate shop.example on name-node-a is not being renewed: 28 days left")
 	f.units("node-a", with(running("certbot.service"), `{"active":"inactive","sub":"dead"}`), running("nginx.service"))
@@ -716,31 +724,11 @@ func TestACriticalCertificatePassesQuietHours(t *testing.T) {
 		t.Fatal(err)
 	}
 	expiry := at.Add(5*24*time.Hour + 5*time.Minute)
-	f.certs["node-a"] = []testCert{{manager: "acme.sh", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry}}
+	f.certs["node-a"] = []testCert{{manager: "acme.sh", name: "shop.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, servedBy: usedByNginx}}
 	f.minutes(8)
 	rows := f.store.NotifyDeliveries(store.NotifyDeliveryFilter{EventType: EventCertRenewalFailing}) // newest first
 	if len(rows) != 2 || !rows[0].HeldUntil.IsZero() || rows[1].HeldUntil.IsZero() {
 		t.Fatalf("rows = %+v", rows)
-	}
-}
-
-func TestACertificateNobodyUsesIsRetiredAndListed(t *testing.T) {
-	f := newAttentionFixture(t, "node-a")
-	expiry := f.clock.now().Add(10 * 24 * time.Hour)
-	cert := testCert{manager: "certbot", name: "old.example", notBefore: expiry.Add(-90 * 24 * time.Hour), notAfter: expiry, checked: true, servedBy: []string{"systemd/nginx.service"}}
-	other := testCert{manager: "certbot", name: "deleted.example", notBefore: cert.notBefore, notAfter: expiry, checked: false}
-	f.units("node-a", failed("certbot.service"), running("nginx.service"))
-	f.certs["node-a"] = []testCert{cert, other}
-	f.sent("open", f.minutes(2), "cert.renewal_failing: Certificate old.example on name-node-a is not being renewed: 9 days left",
-		"cert.renewal_failing: Certificate deleted.example on name-node-a is not being renewed: 9 days left")
-	cert.servedBy = nil
-	f.certs["node-a"] = []testCert{cert}
-	f.sent("unused, and deleted", f.minutes(3), "cert.renewed: 2 certificates retired")
-	var out struct{ Items []attention.CleanupItem }
-	f.get("/api/cleanup", &out)
-	if len(out.Items) != 1 || out.Items[0].ID != "cert:node-a/lineage/certbot/old.example" ||
-		out.Items[0].Detail != "expires "+expiry.Format(time.DateOnly)+", its renewal fails" {
-		t.Fatalf("clean-up = %+v", out.Items)
 	}
 }
 
@@ -984,10 +972,11 @@ func TestAConfinedCallerSeesNothingOfOtherNodes(t *testing.T) {
 		loose := unit("relay-"+id, "relay", "active", "session", "tcp/0.0.0.0:9009")
 		loose.path, loose.labels = "process/0/relay-"+id, map[string]string{"supervisor": "process", "uid": "0", "exe": "relay-" + id}
 		f.units(id, front, failed("web-"+id+".service"), loose)
-		c := testCert{manager: "acme.sh", name: "used-" + id + ".example", notBefore: soon.Add(-90 * 24 * time.Hour), notAfter: soon, checked: true, servedBy: []string{"systemd/front-" + id + ".service"}}
-		unused := c
-		unused.name, unused.servedBy = "unused-"+id+".example", nil
-		f.certs[id] = []testCert{c, unused}
+		c := testCert{manager: "acme.sh", name: "used-" + id + ".example", notBefore: soon.Add(-90 * 24 * time.Hour), notAfter: soon, servedBy: []string{"systemd/front-" + id + ".service"}}
+		expired := c
+		expired.name, expired.servedBy, expired.scheduled = "old-"+id+".example", nil, "false"
+		expired.notAfter = f.clock.now().Add(-8 * testDay)
+		f.certs[id] = []testCert{c, expired}
 		f.gated(id).ForeignTables = nil
 	}
 	f.minutes(5)
@@ -1021,17 +1010,17 @@ func TestCleanupListsWhatIsLeftOver(t *testing.T) {
 	}
 	f.units("node-a", loose("relay", "tcp/0.0.0.0:9009"), loose("local-only", "tcp/127.0.0.1:9010"), loose("quiet"), loose("sshd", "tcp/0.0.0.0:2222"),
 		unit("web.service", "web", "active", "running", "tcp/0.0.0.0:80"))
-	later := f.clock.now().Add(80 * 24 * time.Hour)
-	cert := func(name string, checked bool, by ...string) testCert {
-		return testCert{manager: "certbot", name: name, notBefore: later.Add(-90 * 24 * time.Hour), notAfter: later, checked: checked, servedBy: by}
+	expired := f.clock.now().Add(-8 * testDay)
+	cert := func(name string, notAfter time.Time, by ...string) testCert {
+		return testCert{manager: "certbot", name: name, notBefore: notAfter.Add(-90 * testDay), notAfter: notAfter, scheduled: "false", servedBy: by}
 	}
-	f.certs["node-a"] = []testCert{cert("unused.example", true), cert("used.example", true, "systemd/web.service"), cert("unchecked.example", false)}
+	f.certs["node-a"] = []testCert{cert("old.example", expired), cert("week.example", f.clock.now().Add(-6*testDay)), cert("valid.example", f.clock.now().Add(80*testDay))}
 	f.sent("clean-up sends nothing", f.minutes(3))
 
 	var out struct{ Items []attention.CleanupItem }
 	f.get("/api/cleanup", &out)
 	want := []attention.CleanupItem{
-		{Kind: "certificate", NodeID: "node-a", NodeName: "name-node-a", ID: "cert:node-a/lineage/certbot/unused.example", Name: "unused.example", Detail: "expires " + later.Format(time.DateOnly)},
+		{Kind: "certificate", NodeID: "node-a", NodeName: "name-node-a", ID: "cert:node-a/lineage/certbot/old.example", Name: "old.example", Since: expired.Format(time.RFC3339), Detail: "expired, no use seen"},
 		{Kind: "container", NodeID: "node-a", NodeName: "name-node-a", ID: "service:node-a/compose/shop/old", Name: "shop/old", Since: old, Detail: "example/old:1, exit status 137"},
 		{Kind: "process", NodeID: "node-a", NodeName: "name-node-a", ID: "service:node-a/process/0/relay", Name: "0/relay", Detail: "listens on tcp/0.0.0.0:9009"},
 	}

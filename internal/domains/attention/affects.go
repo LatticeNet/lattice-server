@@ -14,6 +14,9 @@ const (
 	maxWrittenOut = 5  // of a list, in a text
 )
 
+// affectsNobodySeen is affectsSentence for a certificate without a seen use.
+const affectsNobodySeen = "No service was seen using it, but Lattice cannot see every use."
+
 type dependants []store.IncidentAffected
 
 func (d *dependants) add(kind, name, id string) {
@@ -29,15 +32,11 @@ func (d *dependants) hostnames(names []string, id string) {
 	}
 }
 
-// affects orders what was found. looked says that every place a dependant could
-// be was looked at, which is what turns an empty answer into "none".
-func (d dependants) affects(looked bool) store.IncidentAffects {
+// affects orders what was found. That nothing was found does not prove that
+// there is nothing.
+func (d dependants) affects() store.IncidentAffects {
 	if len(d) == 0 {
-		status := store.AffectsUnknown
-		if looked {
-			status = store.AffectsNone
-		}
-		return store.IncidentAffects{Status: status, Items: []store.IncidentAffected{}}
+		return store.IncidentAffects{Status: store.AffectsUnknown, Items: []store.IncidentAffected{}}
 	}
 	rank := map[string]int{store.AffectedHostname: 0, store.AffectedService: 1, store.AffectedCapability: 2}
 	slices.SortFunc(d, func(a, b store.IncidentAffected) int {
@@ -47,10 +46,7 @@ func (d dependants) affects(looked bool) store.IncidentAffects {
 }
 
 func affectsSentence(a store.IncidentAffects) string {
-	switch a.Status {
-	case store.AffectsNone:
-		return "Nothing on the node uses it."
-	case store.AffectsUnknown:
+	if a.Status == store.AffectsUnknown {
 		return "It is not known what uses it."
 	}
 	names := make([]string, len(a.Items))

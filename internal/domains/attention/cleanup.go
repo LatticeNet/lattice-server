@@ -12,7 +12,9 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/graph"
 )
 
-const exitedContainerAge = 7 * day
+// leftOverAge is how long ago a container exited or a certificate expired before
+// it is listed.
+const leftOverAge = 7 * day
 
 // The kinds of CleanupItem.
 const (
@@ -21,14 +23,14 @@ const (
 	CleanupProcess     = "process"
 )
 
-// CleanupItem is something nobody seems to need. It is never a message.
+// CleanupItem is something that looks left over. It is never a message.
 type CleanupItem struct {
 	Kind     string `json:"kind"`
 	NodeID   string `json:"node_id"`
 	NodeName string `json:"node_name"`
 	ID       string `json:"id"`
 	Name     string `json:"name"`
-	Since    string `json:"since,omitempty"` // when it stopped being used, where that is known
+	Since    string `json:"since,omitempty"` // when it exited or expired, where that is known
 	Detail   string `json:"detail"`
 }
 
@@ -38,9 +40,10 @@ type Host interface {
 	NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
 }
 
-// Cleanup lists, on the nodes visible reports true for, the certificates that no
-// service serves, the containers that exited more than a week ago and the
-// processes outside any service that listen beyond the machine.
+// Cleanup lists, on the nodes visible reports true for, the certificates that
+// expired more than a week ago without a service seen using them, the containers
+// that exited more than a week ago and the processes outside any service that
+// listen beyond the machine.
 func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID string) bool) ([]CleanupItem, error) {
 	nodes := slices.DeleteFunc(host.Nodes(), func(n model.Node) bool { return !visible(n.ID) })
 	snap, err := host.NodeSnapshot(ctx, NodeIDs(nodes), EntityKinds...)
@@ -50,18 +53,11 @@ func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID 
 	l := newLedger(now, nodes, snap)
 	items := []CleanupItem{}
 	for _, c := range l.certs {
-		if !l.unused(c) {
+		if !c.known || len(c.servedBy) > 0 || c.left(now) >= -leftOverAge || !l.whole[[2]string{c.nodeID, sourceCerts}] {
 			continue
 		}
-		detail := "expires " + c.fact.NotAfter.UTC().Format(time.DateOnly)
-		if c.left(now) <= 0 {
-			detail = "expired " + c.fact.NotAfter.UTC().Format(time.DateOnly)
-		}
-		if c.manager == managerCertbot && c.due(now) &&
-			l.anyCertbot(c.nodeID, func(s *services.Service) bool { return s.Health == services.HealthFailed }) {
-			detail += ", its renewal fails"
-		}
-		items = append(items, CleanupItem{Kind: CleanupCertificate, NodeID: c.nodeID, ID: c.id, Name: c.name, Detail: detail})
+		items = append(items, CleanupItem{Kind: CleanupCertificate, NodeID: c.nodeID, ID: c.id, Name: c.name,
+			Since: c.fact.NotAfter.UTC().Format(time.RFC3339), Detail: "expired, no use seen"})
 	}
 	for i := range l.services {
 		s := &l.services[i]
@@ -70,7 +66,7 @@ func Cleanup(ctx context.Context, host Host, now time.Time, visible func(nodeID 
 		case services.SupervisorCompose, services.SupervisorContainer:
 			// Agents that do not say when a container exited leave Since empty.
 			since, err := time.Parse(time.RFC3339, s.Since)
-			if s.Active != activeInactive || s.Sub != "exited" || err != nil || now.Sub(since) <= exitedContainerAge {
+			if s.Active != activeInactive || s.Sub != "exited" || err != nil || now.Sub(since) <= leftOverAge {
 				continue
 			}
 			item.Kind, item.Since = CleanupContainer, s.Since

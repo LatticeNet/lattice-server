@@ -56,11 +56,9 @@ const (
 
 	maxIncidentText = 2048
 
-	// AffectsNamed, AffectsNone and AffectsUnknown say what is known about who
-	// depends on an incident's subject. None is a proven answer: without a
-	// successful look at every place a dependant could be, it is unknown.
+	// AffectsNamed and AffectsUnknown say what is known about who depends on an
+	// incident's subject. That nobody does cannot be proven from the host.
 	AffectsNamed   = "named"
-	AffectsNone    = "none"
 	AffectsUnknown = "unknown"
 
 	AffectedHostname   = "hostname"

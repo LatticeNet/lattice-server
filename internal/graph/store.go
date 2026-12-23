@@ -86,7 +86,7 @@ var AllowedFactKeys = map[string]bool{
 	"tls.not_after":         true,
 	"tls.fingerprint":       true,
 	"tls.renewal":           true,
-	"tls.consumers":         true,
+	"tls.consumers":         true, // read by nobody; an agent that sends it must not lose its batch
 	"cost.monthly":          true,
 	"node.status":           true,
 	"node.role":             true,

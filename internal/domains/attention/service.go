@@ -314,5 +314,5 @@ func (l *ledger) affectedByService(s *services.Service) store.IncidentAffects {
 	if s.Provides != "" {
 		found.add(store.AffectedCapability, s.Provides, cmp.Or(s.Kind, s.ID))
 	}
-	return found.affects(false)
+	return found.affects()
 }

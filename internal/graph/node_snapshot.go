@@ -40,6 +40,15 @@ type NodeSnapshot struct {
 // no row limit: the node set bounds it, and a cut list would read as "this
 // service does not exist".
 func (s *Store) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
+	return s.nodeSnapshot(ctx, nodeIDs, true, kinds)
+}
+
+// NodeEntities is NodeSnapshot without the facts and edges, which are most of it.
+func (s *Store) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
+	return s.nodeSnapshot(ctx, nodeIDs, false, kinds)
+}
+
+func (s *Store) nodeSnapshot(ctx context.Context, nodeIDs []string, whole bool, kinds []string) (NodeSnapshot, error) {
 	var out NodeSnapshot
 	// One transaction, so a batch that lands between two reads cannot leave an
 	// entity without its facts. Read-only, or it would take the write lock.
@@ -61,6 +70,9 @@ func (s *Store) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...str
 SELECT id, source, kind, name, scope, labels_json, declared, origin, observed_at, expires_at
 FROM entity WHERE id >= ? AND id < ? ORDER BY id, source`, from, to); err != nil {
 				return NodeSnapshot{}, fmt.Errorf("graph: snapshot entities of %s: %w", nodeID, err)
+			}
+			if !whole {
+				continue
 			}
 			if out.Facts, err = appendRows(ctx, tx, out.Facts, func(rows *sql.Rows) (FactRecord, error) {
 				var previous string

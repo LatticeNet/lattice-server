@@ -344,13 +344,13 @@ func (s *Server) placeServiceTargets(r *http.Request, p principal, node model.No
 				break
 			}
 			addr, _ := netip.ParseAddr(items[i].Label)
-			if found := at.Listening(h.ID, addr, h.Port); len(found) == 1 {
+			if found := at.Listening(h.ID, cmp.Or(h.Protocol, model.NetProtoTCP), addr, h.Port); len(found) == 1 {
 				h.Kind, h.ID, h.Label = services.HopService, found[0].ID, found[0].Title
 			}
 		}
 		// Two addresses of a machine are one place.
 		if !slices.ContainsFunc(out, func(other services.Hop) bool {
-			return other.Kind == h.Kind && other.ID == h.ID && other.Label == h.Label && other.Port == h.Port
+			return other.Kind == h.Kind && other.ID == h.ID && other.Label == h.Label && other.Port == h.Port && other.Protocol == h.Protocol
 		}) {
 			out = append(out, h)
 		}

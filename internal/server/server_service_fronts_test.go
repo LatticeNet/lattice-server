@@ -88,8 +88,8 @@ func TestAFrontReadWholeSettlesTheNamesOfItsMachine(t *testing.T) {
 	}
 	f.change("node-a", "realm.service", func(o *observed) { o.labels["fronts"] = "whole" })
 	f.change("node-a", "cloudflared.service", func(o *observed) { o.labels["fronts"] = "whole" })
-	if page, _ := f.page(pageBark); slices.Contains(page.ReachedBy.NotVisible, "other_fronts") || !slices.Contains(page.ReachedBy.NotVisible, "clients") {
-		t.Errorf("not visible with all fronts read = %q", page.ReachedBy.NotVisible)
+	if page, _ := f.page(pageBark); !slices.Contains(page.ReachedBy.NotVisible, "other_fronts") {
+		t.Errorf("a front on node-b can lead here without a name: not visible %q", page.ReachedBy.NotVisible)
 	}
 }
 
@@ -194,7 +194,7 @@ func TestATunnelThatAFileConfigures(t *testing.T) {
 		t.Errorf("names of Bark = %+v", got)
 	}
 
-	// Another machine follows the file as well, until a rule leaves this one.
+	// Another machine follows the file as well.
 	const other = "service:node-b/systemd/hidden.service"
 	if got := f.namesOf(other); got != (services.Section{State: "ok"}) {
 		t.Errorf("names on node-b = %+v", got)
@@ -203,8 +203,121 @@ func TestATunnelThatAFileConfigures(t *testing.T) {
 		o.forwards = forwardRules(`{"server_name":"dead.example.org","target":"10.66.0.77:29991","proto":"http"}`, `{"target":""}`)
 	})
 	f.leads("dead.example.org", "service "+other)
-	if got := f.namesOf(other); got != services.NotKnown("unfollowed") {
-		t.Errorf("names on node-b with a rule that can lead there = %+v", got)
+	page, _ = f.page(other)
+	if p := page.ReachedBy.Paths; *page.ReachedBy.Names != (services.Section{State: "ok"}) || len(p) != 1 || p[0].Name != "dead.example.org" || len(p[0].Hops) != 6 || p[0].Hops[4].ID != "node-b" {
+		t.Errorf("node-b behind the tunnel of node-a is reached by %+v, names %+v", p, page.ReachedBy.Names)
+	}
+}
+
+// An A record leads to node-b, whose nginx proxies to a service of node-a.
+func TestAFrontOnAnotherMachineLeadsHere(t *testing.T) {
+	f := newNamesFixture(t)
+	front := listening("nginx.service", "tcp/0.0.0.0:443")
+	front.labels["fronts"] = "whole"
+	front.forwards = forwardRules(forwardRule("shop.example.org", "443", "10.66.0.10:8081"))
+	f.units("node-b", append(slices.Clone(f.lists["node-b/units"]), front)...)
+	f.record("A", "shop.example.org", "198.51.100.77", false)
+	f.read()
+	f.leads("shop.example.org", "service "+pageShop)
+
+	page, _ := f.page(pageShop)
+	paths := page.ReachedBy.Paths
+	if len(paths) != 1 || *page.ReachedBy.Names != (services.Section{State: "ok"}) || !slices.Contains(page.ReachedBy.NotVisible, "other_fronts") {
+		t.Fatalf("reached by %+v, names %+v", page.ReachedBy, page.ReachedBy.Names)
+	}
+	var hops []string
+	for _, h := range paths[0].Hops {
+		hops = append(hops, h.Kind+" "+h.ID+" "+h.How)
+	}
+	if want := []string{"name  ", "machine node-b cloudflare", "service service:node-b/systemd/nginx.service configured", "machine node-a configured", "service " + pageShop + " configured"}; !slices.Equal(hops, want) {
+		t.Errorf("hops = %q", hops)
+	}
+	// Whoever may not read node-b learns that a name lacks, and nothing about it.
+	confined, raw := f.pageAs(f.token(pageScopes, "node-a"), pageShop)
+	if *confined.ReachedBy.Names != services.NotKnown("unfollowed") || len(confined.ReachedBy.Paths) != 0 || len(leaks(t, raw)) > 0 || strings.Contains(string(raw), "shop.example.org") {
+		t.Errorf("a confined caller gets %+v, leaks %q", confined.ReachedBy, leaks(t, raw))
+	}
+
+	ok, open := services.Section{State: "ok"}, services.NotKnown("unfollowed")
+	names := func(what string, want services.Section, change func(*observed)) {
+		t.Helper()
+		f.change("node-b", "nginx.service", change)
+		if got := f.namesOf(pageShop); got != want {
+			t.Errorf("%s: names = %+v, want %+v", what, got, want)
+		}
+	}
+	names("a rule that leads elsewhere", ok, func(o *observed) { o.forwards = forwardRules(forwardRule("shop.example.org", "443", "192.0.2.80:80")) })
+	names("a host that only node-b can resolve", open, func(o *observed) { o.forwards = forwardRules(forwardRule("shop.example.org", "443", "web:80")) })
+	names("no rule for the name", ok, func(o *observed) { o.forwards = forwardRules(forwardRule("x.example.org", "443", "10.66.0.10:8081")) })
+	names("a rule without a name that can take it", open, func(o *observed) { o.forwards = forwardRules(forwardRule("", "443", "10.66.0.10:8081")) })
+	names("a relay that forwards everything here", open, func(o *observed) {
+		o.forwards = forwardRules(`{"listen":"443","target":"10.66.0.10:8081","proto":"tcp"}`)
+	})
+	names("a relay that forwards everything elsewhere", ok, func(o *observed) {
+		o.forwards = forwardRules(`{"listen":"443","target":"192.0.2.80:80","proto":"tcp"}`)
+	})
+	names("rules that cannot be read", open, func(o *observed) { o.forwards = `{"rules":7}` })
+	names("an older agent", open, func(o *observed) { o.forwards = ""; delete(o.labels, "fronts") })
+	f.units("node-b", slices.DeleteFunc(slices.Clone(f.lists["node-b/units"]), func(o observed) bool { return o.name == "nginx.service" })...)
+	f.minute()
+	if got := f.namesOf(pageShop); got != ok {
+		t.Errorf("no front on node-b: names = %+v", got)
+	}
+	f.silence("node-b")
+	f.minutes(8)
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	if got := f.namesOf(pageShop); got != open {
+		t.Errorf("node-b is silent: names = %+v", got)
+	}
+}
+
+// The rules of nginx lead to addresses of its own machine, on which it listens.
+func TestRulesToTheAddressesOfTheMachineAreBounded(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("A", "a.example.org", "203.0.113.10", false)
+	for _, c := range []struct {
+		addresses int
+		want      string
+	}{{1, "not_known loop"}, {80, "not_known too_many_ways"}} {
+		var rules, own []string
+		for i := range c.addresses {
+			own = append(own, fmt.Sprintf("10.9.0.%d/24", i+1))
+			rules = append(rules, forwardRule("a.example.org", "443", fmt.Sprintf("10.9.0.%d:443", i+1)))
+		}
+		f.guards["node-a"].Interfaces = []model.GuardInterface{{Name: "eth0", Addresses: own[:(len(own)+1)/2]}, {Name: "eth1", Addresses: own[(len(own)+1)/2:]}}
+		f.change("node-a", "nginx.service", func(o *observed) { o.labels["fronts"], o.forwards = "whole", forwardRules(rules...) })
+		f.read()
+		f.cookies, f.csrf = loginSession(t, f.handler)
+		start := time.Now()
+		f.leads("a.example.org", c.want)
+		f.page(pageNginx)
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("%d addresses took %s", c.addresses, took)
+		}
+	}
+}
+
+func TestAUDPRuleIsNotATCPService(t *testing.T) {
+	f := newNamesFixture(t)
+	f.change("node-a", "realm.service", func(o *observed) {
+		o.forwards = forwardRules(`{"listen":"0.0.0.0:9001","target":"10.66.0.77:29991","proto":"udp"}`)
+	})
+	reached := func() string {
+		page, _ := f.page(pageRelay)
+		for _, h := range page.Reaches.Items {
+			if h.Port == 29991 {
+				return h.Kind + " " + h.ID + " " + h.Protocol
+			}
+		}
+		return ""
+	}
+	if got := reached(); got != "machine node-b udp" {
+		t.Errorf("beside a TCP service: %q", got)
+	}
+	f.units("node-b", append(slices.Clone(f.lists["node-b/units"]), listening("game.service", "udp/0.0.0.0:29991"))...)
+	f.minute()
+	if got := reached(); got != "service service:node-b/systemd/game.service udp" {
+		t.Errorf("with a UDP service: %q", got)
 	}
 }
 

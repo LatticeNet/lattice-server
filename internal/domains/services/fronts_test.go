@@ -113,6 +113,69 @@ func TestARuleThatNobodyCanEvaluateStaysOpen(t *testing.T) {
 	}
 }
 
+func TestAFrontThatIsNotReadIsNeverCalledRead(t *testing.T) {
+	edges := []graph.EdgeRecord{rule("nginx.service", relProxiesTo, "app.service", "a.example.org", "443", 7001)}
+	for _, c := range []struct{ unit, ports, health, end, reads string }{
+		{"traefik.service", `"tcp/0.0.0.0:8443"`, "", "machine no_rule ?", "other_fronts"},
+		{"envoy.service", `"tcp/127.0.0.1:9901"`, "", "machine no_rule ?", "other_fronts"},
+		{"apache2.service", `"tcp/*:8080"`, "", "machine no_rule ?", "other_fronts"},
+		{"httpd.service", `"tcp/*:8080"`, "", "machine no_rule ?", "other_fronts"},
+		{"traefik.service", `"tcp/0.0.0.0:8443"`, "inactive", "machine no_rule", ""},
+		{"nobody-knows.service", `"tcp/0.0.0.0:8443"`, "", "machine no_rule", "other_fronts"},
+		{"nobody-knows.service", `"tcp/127.0.0.1:8443","udp/0.0.0.0:8443"`, "", "machine no_rule", ""},
+	} {
+		h := wholeHost(true, edges, "")
+		h.units = []string{"nginx.service", "app.service", c.unit}
+		h.ports[c.unit], h.health = c.ports, map[string]string{c.unit: c.health}
+		if got := loosely(h.ground(t).Named("n", "b.example.org", recordA)); got != c.end {
+			t.Errorf("beside %s on %s: %q, want %q", c.unit, c.ports, got, c.end)
+		}
+		if got := h.one(t, "app.service").ReachedBy.NotVisible; slices.Contains(got, "other_fronts") != (c.reads != "") {
+			t.Errorf("beside %s on %s: not visible %q", c.unit, c.ports, got)
+		}
+	}
+	// Rules that cannot be read are not all rules.
+	h := wholeHost(true, edges, `{"listen":443}`)
+	if got := loosely(h.ground(t).Named("n", "b.example.org", recordA)); got != "machine no_rule ?" {
+		t.Errorf("with unreadable rules: %q", got)
+	}
+	if got := h.one(t, "app.service").ReachedBy.NotVisible; !slices.Contains(got, "other_fronts") {
+		t.Errorf("with unreadable rules: not visible %q", got)
+	}
+}
+
+// An agent decides how many rules there are, and each of these leads to all others.
+func TestRulesThatLeadInACircleAreBounded(t *testing.T) {
+	const name = "a.example.org"
+	for _, c := range []struct {
+		rules int
+		want  string
+	}{{1, "not_known loop ?"}, {20, "not_known loop ?"}, {40, "not_known loop ?"}, {150, "not_known too_many_ways ?"}} {
+		var rules, two []string
+		for i := range c.rules {
+			rules = append(rules, away("443", name, fmt.Sprintf("127.0.0.%d:443", i+1), "http"))
+			two = append(two, away("443", name, fmt.Sprintf("127.0.0.%d:80", i+1), "http"), away("80", name, fmt.Sprintf("127.0.0.%d:443", i+1), "http"))
+		}
+		g := wholeHost(true, nil, strings.Join(rules, ",")).ground(t)
+		start := time.Now()
+		direct, tunnel := loosely(g.Named("n", name, recordA)), loosely(g.At("n", netip.Addr{}, 443, name, Hop{}))
+		took := time.Since(start)
+		if direct != c.want || tunnel != c.want {
+			t.Errorf("%d rules: %q and %q through a tunnel, want %q", c.rules, direct, tunnel, c.want)
+		}
+		// Between two ports.
+		g = wholeHost(true, nil, strings.Join(two, ",")).ground(t)
+		start = time.Now()
+		if on := g.Named("n", name, recordA); len(on) > maxFollowed || on[0].End != StateNotKnown {
+			t.Errorf("%d rules between two ports: %d ends, %+v", c.rules, len(on), on[0])
+		}
+		if took += time.Since(start); took > time.Second {
+			t.Errorf("%d rules took %s", c.rules, took)
+		}
+		t.Logf("%d rules took %s", c.rules, took)
+	}
+}
+
 func TestAWildcardOfCaddyIsOneLabel(t *testing.T) {
 	h := oneHost{units: []string{"caddy.service", "app.service"}, ports: map[string]string{"caddy.service": `"tcp/*:443"`},
 		labels: map[string]map[string]string{"caddy.service": {"fronts": "whole"}},
@@ -199,8 +262,8 @@ func TestATunnelWithAFileOnTheMachine(t *testing.T) {
 		forwards: map[string]string{"cloudflared.service": away("", "dead.example.org", "localhost:7009", "http") + "," + away("", "ssh.example.org", "10.66.0.20:22", "tcp") + "," +
 			away("", "off.example.org", "", "") + "," + away("", "", "", "")}}
 	g := h.ground(t)
-	if known, leaves := g.TunnelFile("n", id); !known || !leaves {
-		t.Fatalf("file = %t %t", known, leaves)
+	if !g.TunnelFile("n", id) {
+		t.Fatal("the file is not known")
 	}
 	for host, want := range map[string]string{
 		"a.example.org": "app.service", "b.example.org": "web.service", "c.example.org": "nginx.service",
@@ -221,8 +284,7 @@ func TestATunnelWithAFileOnTheMachine(t *testing.T) {
 		h.units = slices.Clone(h.units)
 		h.labels = map[string]map[string]string{"cloudflared.service": {"fronts": "whole"}}
 		change(&h)
-		known, _ := h.ground(t).TunnelFile("n", id)
-		return known
+		return h.ground(t).TunnelFile("n", id)
 	}
 	for what, c := range map[string]struct {
 		change func(*oneHost)
@@ -325,6 +387,8 @@ func TestWhichPortsOfAContainerDockerForwards(t *testing.T) {
 		{"one published", Service{Supervisor: SupervisorCompose, Published: []string{published}}, true, false},
 		{"in a range", Service{Supervisor: SupervisorContainer, Published: []string{"tcp/0.0.0.0:8080-8089"}}, true, false},
 		{"none published", Service{Supervisor: SupervisorContainer, Published: []string{}}, false, false},
+		{"on another way to write every address", Service{Supervisor: SupervisorContainer, Published: []string{"tcp/*:8081", "tcp/[::]:9090"}}, true, true},
+		{"over UDP", Service{Supervisor: SupervisorContainer, Published: []string{"udp/0.0.0.0:8081"}}, false, false},
 		{"no container", Service{Supervisor: "systemd"}, false, false},
 	} {
 		if a, b := c.s.PastInput(published), c.s.PastInput(host); a != c.published || b != c.host {

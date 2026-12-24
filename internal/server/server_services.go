@@ -47,6 +47,16 @@ func (h serviceHost) UpdateServiceLedger(change func(*store.ServiceLedger) error
 // node withholds its services or withheld them after it sent the rows.
 func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
 	snap, err := h.graph.NodeSnapshot(ctx, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
+// NodeEntities is NodeSnapshot without the facts and edges.
+func (h serviceHost) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	snap, err := h.graph.NodeEntities(ctx, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
+func (h serviceHost) current(snap graph.NodeSnapshot) graph.NodeSnapshot {
 	stale := func(nodeID string, observed time.Time) bool {
 		// The graph keeps whole seconds: a row counts for all of its second.
 		return !h.EvidenceCounts(nodeID, model.AgentWithheldServices, observed.Add(time.Second-time.Nanosecond))
@@ -58,7 +68,7 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
 	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })
 	snap.Sources = slices.DeleteFunc(snap.Sources, func(r graph.SourceRecord) bool { return stale(r.NodeID, r.ObservedAt) })
-	return snap, err
+	return snap
 }
 
 // entityNodeID is the node in an entity id, "<kind>:<node>/<rest>".

@@ -3,6 +3,8 @@ package services
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -41,6 +43,8 @@ type Ground struct {
 	n     *neighbours
 	lists Lists
 	nodes map[string]*groundNode
+	// listening holds the answers of Listening: many rules and names ask the same.
+	listening map[listenKey][]*Service
 }
 
 type groundNode struct {
@@ -52,6 +56,17 @@ type groundNode struct {
 	// loose: a front whose rules are not all known can send a request to a service
 	// behind it. read: all rules of every front that is listed are known.
 	loose, read bool
+	// open: there is a front that takes requests from outside and whose rules are not
+	// all known. targets are where the known ones lead off the machine.
+	open    bool
+	targets []Target
+}
+
+// listenKey is a question to Listening.
+type listenKey struct {
+	nodeID, proto string
+	addr          netip.Addr
+	port          int
 }
 
 // presented is a certificate that a service showed in a handshake.
@@ -82,11 +97,57 @@ func GroundOf(ctx context.Context, host Host, nodeIDs []string, earlier map[stri
 	return r.ground(nodes, earlier), nil
 }
 
+// FrontsOf is GroundOf for the question whether a machine can send a request on to
+// another one. Of a machine without a front it has the names of the services alone,
+// which settle that, because reading everything of a large fleet takes long.
+func FrontsOf(ctx context.Context, host Host, nodeIDs []string, earlier map[string]EarlierUse) (*Ground, error) {
+	nodes := visibleNodes(host, func(nodeID string) bool { return slices.Contains(nodeIDs, nodeID) })
+	snap, err := host.NodeEntities(ctx, reporting(nodes), EntityKind)
+	if err != nil {
+		return nil, fmt.Errorf("read fronts: %w", err)
+	}
+	r := roster{snap: snap, all: FromSnapshot(nodes, snap)}
+	g := r.ground(nodes, nil)
+	var fronts []string
+	for _, n := range nodes {
+		_, containers := g.lists.status[nodeSource{n.ID, SourceContainers}]
+		if slices.ContainsFunc(g.nodes[n.ID].services, func(s *Service) bool {
+			return s.whole || slices.Contains(choosers, s.Kind) || slices.Contains(otherFronts, s.Kind) || s.Kind == kindDocker && !containers
+		}) {
+			fronts = append(fronts, n.ID)
+		}
+	}
+	if len(fronts) == 0 {
+		return g, nil
+	}
+	read, err := GroundOf(ctx, host, fronts, earlier)
+	if err != nil {
+		return nil, err
+	}
+	g.Add(read)
+	return g, nil
+}
+
+// Add takes the machines of another ground into this one, in place of what it has about them.
+func (g *Ground) Add(more *Ground) {
+	for _, pair := range [][2]map[string][]link{{g.n.into, more.n.into}, {g.n.outOf, more.n.outOf}, {g.n.away, more.n.away}} {
+		maps.Copy(pair[0], pair[1])
+	}
+	maps.Copy(g.n.rows, more.n.rows)
+	maps.Copy(g.n.books, more.n.books)
+	maps.Copy(g.nodes, more.nodes)
+	maps.Copy(g.lists.status, more.lists.status)
+	maps.Copy(g.lists.scans, more.lists.scans)
+	maps.Copy(g.lists.reporting, more.lists.reporting)
+	maps.Copy(g.lists.withheld, more.lists.withheld)
+	clear(g.listening)
+}
+
 // Has reports whether the ground has the machine.
 func (g *Ground) Has(nodeID string) bool { return g != nil && g.nodes[nodeID] != nil }
 
 func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Ground {
-	g := &Ground{n: newNeighbours(model.Node{}, *r), lists: ListsOf(nodes, r.snap), nodes: map[string]*groundNode{}}
+	g := &Ground{n: newNeighbours(model.Node{}, *r), lists: ListsOf(nodes, r.snap), nodes: map[string]*groundNode{}, listening: map[listenKey][]*Service{}}
 	for _, n := range nodes {
 		g.nodes[n.ID] = &groundNode{}
 	}
@@ -254,7 +315,8 @@ func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 		if len(won) == 0 {
 			return open(cmp.Or(unclear, ReasonFrontNotListening))
 		}
-		return g.furthest(nodeID, host, won, maxFronts)
+		k := newWalk(nodeID, host)
+		return k.settle(g.furthest(k, won, nil))
 	}
 	unsure := ""
 	for _, p := range at.direct {
@@ -328,17 +390,23 @@ func (s *Service) accepts(port int, addr netip.Addr) bool {
 // At follows a request that a tunnel hands over at an address of the machine, which
 // is invalid for "localhost". hop has what is known about that step.
 func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop Hop) []Onward {
-	return g.at(nodeID, addr, port, host, hop, maxFronts)
+	k := newWalk(nodeID, host)
+	return k.settle(g.at(k, addr, port, hop, nil))
 }
 
-// Listening finds the services with a TCP port at an address of the machine, which
-// is invalid for "localhost".
-func (g *Ground) Listening(nodeID string, addr netip.Addr, port int) (found []*Service) {
+// Listening finds the services with a port at an address of the machine, which is
+// invalid for "localhost".
+func (g *Ground) Listening(nodeID, proto string, addr netip.Addr, port int) (found []*Service) {
+	key := listenKey{nodeID, proto, addr, port}
+	if found, asked := g.listening[key]; asked {
+		return found
+	}
+	defer func() { g.listening[key] = found }()
 	at := g.nodes[nodeID]
 	for _, s := range at.services {
 		if slices.ContainsFunc(s.Listeners(), func(raw string) bool {
 			l, ok := ParseListener(raw)
-			return ok && l.Proto == model.NetProtoTCP && l.First <= port && port <= l.Last && l.takes(addr)
+			return ok && l.Proto == proto && l.First <= port && port <= l.Last && l.takes(addr)
 		}) {
 			found = append(found, s)
 		}
@@ -350,8 +418,9 @@ func (g *Ground) Listening(nodeID string, addr netip.Addr, port int) (found []*S
 	return found
 }
 
-func (g *Ground) at(nodeID string, addr netip.Addr, port int, host string, hop Hop, left int) []Onward {
-	at, found := g.nodes[nodeID], g.Listening(nodeID, addr, port)
+func (g *Ground) at(k *walk, addr netip.Addr, port int, hop Hop, passed []stop) []Onward {
+	nodeID, host := k.nodeID, k.host
+	at, found := g.nodes[nodeID], g.Listening(nodeID, model.NetProtoTCP, addr, port)
 	switch {
 	case len(found) > 1:
 		return []Onward{{End: StateNotKnown, Reason: ReasonPortShared}}
@@ -364,7 +433,7 @@ func (g *Ground) at(nodeID string, addr netip.Addr, port int, host string, hop H
 	first := g.n.hop(found[0].ID)
 	first.How, first.At, first.Port = hop.How, hop.At, port
 	through := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Hops[0].ID != first.ID || rulePort(p.Hops[0].Listen) != port })
-	out := g.furthest(nodeID, host, slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !g.n.proves(p, host) }), left)
+	out := g.furthest(k, slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !g.n.proves(p, host) }), passed)
 	if len(out) == 0 {
 		reason := ""
 		for _, p := range through {

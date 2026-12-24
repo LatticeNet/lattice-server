@@ -83,15 +83,17 @@ func Refused(scope string) Section   { return Section{State: StateRefused, Scope
 // At describe what leads into it, and Reason stands in for How where nobody saw
 // that.
 type Hop struct {
-	Kind   string     `json:"kind,omitempty"`
-	ID     string     `json:"id,omitempty"`
-	Label  string     `json:"label,omitempty"`
-	Listen string     `json:"listen,omitempty"`
-	Port   int        `json:"port,omitempty"`
-	Lines  int        `json:"lines,omitempty"`
-	How    string     `json:"how,omitempty"`
-	At     *time.Time `json:"at,omitempty"`
-	Reason string     `json:"reason,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Listen string `json:"listen,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	Lines  int    `json:"lines,omitempty"`
+	// Protocol is "udp" for a port that is not one of TCP.
+	Protocol string     `json:"protocol,omitempty"`
+	How      string     `json:"how,omitempty"`
+	At       *time.Time `json:"at,omitempty"`
+	Reason   string     `json:"reason,omitempty"`
 	// WithinS is set for a handshake, which happened at most that long before At. It
 	// is absent when that is less than a second.
 	WithinS int `json:"within_s,omitempty"`
@@ -270,7 +272,8 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 		lacking = Section{State: StateNone}
 	}
 	item.ReachedBy = ReachedBy{lacking: lacking, NotVisible: []string{"clients"}}
-	if !item.Ground.readsFronts(node.ID) {
+	// A front of another machine can lead here as well, with or without a name.
+	if len(host.Nodes()) > 1 || !item.Ground.readsFronts(node.ID) {
 		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, "other_fronts")
 	}
 	item.Reaches = Reaches{lacking: lacking, NotVisible: []string{"outgoing"}}
@@ -351,9 +354,14 @@ func (s *Service) Container() bool {
 
 // PastInput reports that Docker can forward what arrives at a listener past the
 // input hook of the machine. An agent that does not say which ports are published
-// leaves that open for all of a container.
+// leaves that open for all of a container. The address does not count, because
+// Docker and the kernel can write the same one in two ways.
 func (s *Service) PastInput(listener string) bool {
-	return s.Container() && (s.Published == nil || len(Common([]string{listener}, s.Published)) > 0)
+	l, ok := ParseListener(listener)
+	return s.Container() && (s.Published == nil || !ok || slices.ContainsFunc(s.Published, func(raw string) bool {
+		p, ok := ParseListener(raw)
+		return !ok || p.Proto == l.Proto && p.First <= l.Last && l.First <= p.Last
+	}))
 }
 
 // Open reports that the service listens on a port beyond loopback. An empty proto
@@ -406,6 +414,7 @@ func newNeighbours(node model.Node, r roster) *neighbours {
 	for i := range r.all {
 		n.rows[r.all[i].ID] = &r.all[i]
 	}
+	forwards := n.readForwards()
 	for _, e := range r.snap.Edges {
 		from, to := n.rows[e.From], n.rows[e.To]
 		// A row has the links of its service only while they are current.
@@ -423,7 +432,11 @@ func newNeighbours(node model.Node, r roster) *neighbours {
 			n.outOf[e.From] = append(n.outOf[e.From], l)
 		}
 	}
-	n.readForwards()
+	for _, l := range forwards {
+		if n.enter(l) {
+			n.away[l.from] = append(n.away[l.from], l)
+		}
+	}
 	return n
 }
 
@@ -588,28 +601,33 @@ func (n *neighbours) waysTo(s string, ends []approach) (paths []Path, cut bool) 
 // service was seen connected to, each target and port once.
 func (n *neighbours) reachedFrom(s *Service) (out []Hop) {
 	type place struct {
-		id   string
-		port int
+		id       string
+		port     int
+		protocol string
 	}
 	had := map[place]bool{}
 	add := func(at place, h Hop) {
 		if !had[at] {
 			had[at] = true
-			h.Port = at.port
+			h.Port, h.Protocol = at.port, at.protocol
 			out = append(out, h)
 		}
 	}
 	for _, l := range n.outOf[s.ID] {
 		if l.to != s.ID {
-			add(place{l.to, l.port}, configured(n.hop(l.to), l.at))
+			add(place{l.to, l.port, ""}, configured(n.hop(l.to), l.at))
 		}
 	}
 	for _, l := range n.calls[s.ID] {
-		add(place{l.to, l.port}, seen(n.hop(l.to), l.at))
+		add(place{l.to, l.port, ""}, seen(n.hop(l.to), l.at))
 	}
 	for _, l := range n.away[s.ID] {
 		if l.away.outside() {
-			add(place{l.away.host, l.away.port}, configured(Hop{Kind: HopOutside, Label: l.away.host}, l.at))
+			protocol := ""
+			if l.udp {
+				protocol = model.NetProtoUDP
+			}
+			add(place{l.away.host, l.away.port, protocol}, configured(Hop{Kind: HopOutside, Label: l.away.host}, l.at))
 		}
 	}
 	slices.SortStableFunc(out, func(a, b Hop) int { return cmp.Or(cmp.Compare(a.Label, b.Label), cmp.Compare(a.Port, b.Port)) })

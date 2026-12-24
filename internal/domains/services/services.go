@@ -70,6 +70,8 @@ type Host interface {
 	WorkloadUnits() []model.WorkloadUnit
 	ServiceLedger() store.ServiceLedger
 	NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
+	// NodeEntities is NodeSnapshot without the facts and edges.
+	NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
 }
 
 // Service is one row of the roster.
@@ -283,14 +285,7 @@ type roster struct {
 // read also takes the entities of more kinds into the snapshot. They change
 // nothing about the services.
 func read(ctx context.Context, host Host, nodes []model.Node, more ...string) (roster, error) {
-	ids := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		// Rows from before the node began to withhold them say nothing now.
-		if !agentlevel.Withholds(n, model.AgentWithheldServices) {
-			ids = append(ids, n.ID)
-		}
-	}
-	snap, err := host.NodeSnapshot(ctx, ids, append([]string{EntityKind}, more...)...)
+	snap, err := host.NodeSnapshot(ctx, reporting(nodes), append([]string{EntityKind}, more...)...)
 	if err != nil {
 		return roster{}, fmt.Errorf("read services: %w", err)
 	}
@@ -298,6 +293,18 @@ func read(ctx context.Context, host Host, nodes []model.Node, more ...string) (r
 	r.absent = Weigh(nodes, snap, r.all, r.ledger)
 	r.nameRecords(nodes, host)
 	return r, nil
+}
+
+// reporting lists the nodes that do not withhold their services. Rows from before a
+// node began to do so say nothing now.
+func reporting(nodes []model.Node) []string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if !agentlevel.Withholds(n, model.AgentWithheldServices) {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
 }
 
 type specFact struct {

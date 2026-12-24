@@ -55,14 +55,30 @@ func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) 
 	default:
 		onward = ground.Named(w.NodeID, w.Host, w.Addr)
 	}
-	return r.goOn(w, row, onward, ground, may, maxMachines)
+	left := maxWays
+	if out := r.goOn(w, row, onward, ground, may, nil, &left); left >= 0 {
+		return out
+	}
+	row.End, row.Reason, row.loose = EndNotKnown, ReasonTooManyWays, true
+	return []Row{row}
+}
+
+// stop is a port of a service that a request passed.
+type stop struct {
+	service string
+	port    int
 }
 
 // goOn adds to a row what happens on the machine it arrived at, and follows a front
-// that leads to another machine of the fleet. left is how many more it follows.
-func (r *Resolver) goOn(w Way, row Row, onward []services.Onward, ground *services.Ground, may func(nodeID string) bool, left int) []Row {
+// that leads to an address of the fleet. passed is where the request was before. left
+// is how many ways it may still follow, below zero when that was not enough: each
+// machine can have many rules, and they multiply.
+func (r *Resolver) goOn(w Way, row Row, onward []services.Onward, ground *services.Ground, may func(nodeID string) bool, passed []stop, left *int) []Row {
 	out := make([]Row, 0, len(onward))
 	for _, on := range onward {
+		if *left < 0 {
+			return nil
+		}
 		one := row
 		one.ServiceID, one.loose = on.ServiceID, on.Loose
 		one.Path = slices.Concat(row.Path, on.Hops)
@@ -95,16 +111,22 @@ func (r *Resolver) goOn(w Way, row Row, onward []services.Onward, ground *servic
 			one.NodeID, one.Reason = "", ReasonForbidden
 		case !ground.Has(id):
 			one.Reason = services.ReasonNodeSilent
-		case left == 0:
-			one.Reason = ReasonLoop
 		default:
+			before := slices.Clone(passed)
+			for _, h := range on.Hops {
+				before = append(before, stop{h.ID, cmp.Or(h.Port, services.ListenPort(h.Listen))})
+			}
 			addr, _ := parseAddr(to.Label)
 			next := ground.At(id, addr, to.Port, w.Host, services.Hop{How: to.How, At: to.At})
 			if m := r.byID[id]; next[0].Reason == services.ReasonNobodyListens && !slices.Contains(slices.Concat(m.Mesh, m.Own, m.Outward), addr) {
 				// NAT in front of the machine can lead to another address and port.
 				next = []services.Onward{{End: EndNotKnown, Reason: services.ReasonNotVisible, Loose: true}}
 			}
-			out = append(out, r.goOn(w, one, next, ground, may, left-1)...)
+			if hops := next[0].Hops; len(hops) > 0 && slices.Contains(before, stop{hops[0].ID, to.Port}) {
+				next = []services.Onward{{End: EndNotKnown, Reason: ReasonLoop, Loose: true}}
+			}
+			*left -= len(next)
+			out = append(out, r.goOn(w, one, next, ground, may, before, left)...)
 			continue
 		}
 		out = append(out, one)
@@ -239,8 +261,10 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 type Page struct {
 	NodeID, Service string
 	Paths           []services.Path // from the rules on the machine
-	Ground          *services.Ground
-	May             func(nodeID string) bool
+	// Ground also has the machines that Missing names, those that the caller may not
+	// read too. A name that arrives there can go on to this one.
+	Ground *services.Ground
+	May    func(nodeID string) bool
 	// Confined: the caller may not read every machine.
 	Confined bool
 }
@@ -265,13 +289,22 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		}
 		return k
 	}
-	// add takes the ways that pass the service, and reports whether one did.
+	all := func(string) bool { return true }
+	// add takes the ways that pass the service, and reports whether one did. A front on
+	// a machine that the caller may not read is not shown, only that something lacks.
 	add := func(row Row) bool {
 		at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == page.Service })
 		if at < 0 {
 			return false
 		}
-		p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(row.Path[:at+1])}
+		if slices.ContainsFunc(row.Path[:at], func(h services.Hop) bool {
+			nodeID, _, ok := services.SplitID(h.ID)
+			return ok && !page.May(nodeID)
+		}) {
+			gap = cmp.Or(gap, ReasonUnfollowed)
+			return true
+		}
+		p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(hide(row.Path[:at+1], page.May))}
 		access := row.Access
 		p.Hops[0].Access = &access
 		if !have[whole(p)] {
@@ -286,7 +319,7 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	for _, p := range page.Paths {
 		looked[normal(p.Name)] = false
 	}
-	all := r.All(func(ways []Way) bool {
+	followed := r.All(func(ways []Way) bool {
 		if _, ruled := looked[ways[0].Name]; ruled {
 			looked[ways[0].Name] = true
 		}
@@ -300,16 +333,18 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 					gap = cmp.Or(gap, ReasonUnfollowed)
 				}
 			}
-			if w.NodeID != page.NodeID || w.End != "" {
+			// Most machines have no front, so what arrives there stays there.
+			if w.End != "" || w.NodeID != page.NodeID && !page.Ground.Open(w.NodeID) && len(page.Ground.Targets(w.NodeID)) == 0 {
 				continue
 			}
-			for _, row := range r.Join(w, page.Ground, page.May) {
+			for _, row := range r.Join(w, page.Ground, all) {
 				if add(row) {
 					listed = true
 					continue
 				}
 				if row.NodeID != page.NodeID {
-					continue // a front of this machine sent it to another one
+					open = open || r.canLeadOn(row, page)
+					continue
 				}
 				if row.End != EndService {
 					stuck[row.Name] = row.Reason
@@ -322,7 +357,7 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		}
 		return true
 	})
-	if !all {
+	if !followed {
 		gap = cmp.Or(gap, ReasonUnfollowed)
 	}
 	for _, p := range page.Paths {
@@ -336,7 +371,7 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		reason := stuck[normal(p.Name)]
 		if reason == "" {
 			reason = r.whyNot(p.Name)
-			if !all && !looked[normal(p.Name)] && reason != services.ReasonDNSNotRead {
+			if !followed && !looked[normal(p.Name)] && reason != services.ReasonDNSNotRead {
 				reason = ReasonUnfollowed
 			}
 			if reason == ReasonAddressUnknown {
@@ -358,6 +393,46 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
 	})
 	return out, gap
+}
+
+// canLeadOn reports whether a request that is on another machine can go on to the one
+// of the page although no rule that is known says so.
+func (r *Resolver) canLeadOn(row Row, page Page) bool {
+	open := page.Ground.Open(row.NodeID)
+	switch row.End {
+	case EndService:
+		return row.loose && open
+	case EndMachine:
+		return open || r.leads(page.Ground, row.NodeID, page.NodeID, false, map[string]bool{})
+	case EndNotKnown:
+		switch row.Reason {
+		case ReasonLoop, ReasonUnixSocket:
+			return false // it stays there
+		case services.ReasonFrontNotListening, services.ReasonRuleUnnamed:
+			return open || r.leads(page.Ground, row.NodeID, page.NodeID, true, map[string]bool{})
+		}
+		return true
+	}
+	return false
+}
+
+// leads reports whether a front on one machine can lead to another one, also through
+// more machines. Without named only the rules count that forward whatever comes.
+func (r *Resolver) leads(ground *services.Ground, from, to string, named bool, passed map[string]bool) bool {
+	passed[from] = true
+	return slices.ContainsFunc(ground.Targets(from), func(t services.Target) bool {
+		if !named && !t.Everything {
+			return false
+		}
+		id, reason := r.behind(t.Host, from)
+		switch {
+		case reason != "", id == to:
+			return true
+		case id == "" || passed[id]:
+			return false
+		}
+		return ground.Open(id) || r.leads(ground, id, to, true, passed)
+	})
 }
 
 // passesBy reports that a way ends at a private address which is not one of the

@@ -2,6 +2,7 @@ package services
 
 import (
 	"cmp"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -34,8 +35,10 @@ const (
 	ReasonHostElsewhere = "host_elsewhere"
 	// ReasonUnixSocket: the rule names a socket file on the machine.
 	ReasonUnixSocket = "unix_socket"
-	// ReasonLoop: the rules lead in a circle, or through too many fronts.
+	// ReasonLoop: the rules lead in a circle.
 	ReasonLoop = "loop"
+	// ReasonTooManyWays: there are more ways than are followed.
+	ReasonTooManyWays = "too_many_ways"
 	// ReasonTunnelNoRule and ReasonTunnelAnswers: cloudflared answers itself, because
 	// no rule names the host or because its rule says so.
 	ReasonTunnelNoRule  = "tunnel_no_rule"
@@ -45,7 +48,7 @@ const (
 // choosers are the kinds that take requests from outside and choose a service by the
 // name in them, and otherFronts those that lead to a service in another way.
 var (
-	choosers    = []string{"nginx", kindCaddy, "haproxy"}
+	choosers    = []string{"nginx", kindCaddy, "haproxy", "traefik", "envoy", "apache"}
 	otherFronts = []string{kindRealm, "frpc", kindCloudflared}
 )
 
@@ -91,12 +94,17 @@ func (t *target) outside() bool {
 	return t.host != "" && !local
 }
 
-// readForwards takes the rules that have no edge.
-func (n *neighbours) readForwards() {
+// readForwards reads the rules that have no edge. A front whose rules cannot be read
+// was not read whole, so this comes before any rule is entered.
+func (n *neighbours) readForwards() (out []link) {
 	for _, f := range n.snap.Facts {
 		from := n.rows[f.Entity]
+		if f.Key != factForwards || f.Origin != graph.OriginObserved || from == nil {
+			continue
+		}
 		var fact forwardsFact
-		if f.Key != factForwards || f.Origin != graph.OriginObserved || from == nil || !fresh(f, &fact) {
+		if !fresh(f, &fact) {
+			from.whole = false
 			continue
 		}
 		for _, r := range fact.Rules {
@@ -104,11 +112,10 @@ func (n *neighbours) readForwards() {
 			if from.Kind == kindRealm || (r.Proto == model.NetProtoTCP || l.udp) && r.ServerName == "" && from.Kind != kindCloudflared {
 				l.rel = relForwardsTo // it takes whatever comes
 			}
-			if n.enter(l) {
-				n.away[f.Entity] = append(n.away[f.Entity], l)
-			}
+			out = append(out, l)
 		}
 	}
+	return out
 }
 
 // bookKey names the rules of a front among which a request that arrives chooses.
@@ -274,10 +281,49 @@ func (at *groundNode) survey(g *Ground) {
 		}
 		chooses := g.choosesByName(s.ID)
 		runs := s.Health != HealthStopped
-		unread = unread || chooses || runs && (slices.Contains(choosers, s.Kind) || slices.Contains(otherFronts, s.Kind))
+		// What a service that nobody knows does with a request, nobody knows either.
+		unknown := s.Kind == "" && s.accepts(0, netip.Addr{})
+		unread = unread || chooses || runs && (unknown || slices.Contains(choosers, s.Kind) || slices.Contains(otherFronts, s.Kind))
 		open = open || chooses && s.Kind != kindCloudflared || runs && slices.Contains(choosers, s.Kind)
+		at.open = at.open || runs && s.Kind == kindRealm
 	}
-	at.read, at.loose = whole && !unread, !whole || open
+	at.read, at.loose, at.open = whole && !unread, !whole || open, at.open || open
+	for _, s := range at.services {
+		for _, l := range g.n.away[s.ID] {
+			if l.away.outside() && !l.udp {
+				at.targets = append(at.targets, Target{Host: l.away.host, Everything: l.rel == relForwardsTo})
+			}
+		}
+	}
+}
+
+// Target is a host to which a front of a machine leads, and that is not the machine
+// under a loopback address. Everything says that it forwards whatever comes.
+type Target struct {
+	Host       string
+	Everything bool
+}
+
+// Targets lists them for one machine.
+func (g *Ground) Targets(nodeID string) []Target {
+	if !g.Has(nodeID) {
+		return nil
+	}
+	return g.nodes[nodeID].targets
+}
+
+// Machines lists the machines of the ground.
+func (g *Ground) Machines() []string {
+	if g == nil {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(g.nodes))
+}
+
+// Open reports that a front of a machine can send a request where no rule that is
+// known leads.
+func (g *Ground) Open(nodeID string) bool {
+	return !g.Has(nodeID) || g.nodes[nodeID].open || g.ruleGap(nodeID) != ""
 }
 
 // readsFronts reports that every front on the lists of a machine was read whole.
@@ -307,13 +353,9 @@ func (g *Ground) tunnelFront(nodeID, tunnelID string) *Service {
 }
 
 // TunnelFile reports whether the rules of a tunnel that a file on the machine
-// configures are known, and whether one of them leaves the machine.
-func (g *Ground) TunnelFile(nodeID, tunnelID string) (known, leaves bool) {
-	s := g.tunnelFront(nodeID, tunnelID)
-	if s == nil {
-		return false, false
-	}
-	return true, slices.ContainsFunc(g.n.away[s.ID], func(l link) bool { return l.away.outside() })
+// configures are known.
+func (g *Ground) TunnelFile(nodeID, tunnelID string) bool {
+	return g.tunnelFront(nodeID, tunnelID) != nil
 }
 
 // Tunnelled follows a request that a tunnel hands to its connector on the machine,
@@ -327,13 +369,52 @@ func (g *Ground) Tunnelled(nodeID, tunnelID, host string) []Onward {
 	if len(won) == 0 {
 		return []Onward{{End: endNowhere, Reason: ReasonTunnelNoRule}}
 	}
-	return g.furthest(nodeID, host, won, maxFronts)
+	k := newWalk(nodeID, host)
+	return k.settle(g.furthest(k, won, nil))
+}
+
+// maxFollowed is how many rules without an edge one request is followed by, the
+// ends they lead to included. An agent decides how many there are, and they can
+// multiply.
+const maxFollowed = 50
+
+// walk is one request on its way through a machine. left is what remains of
+// maxFollowed, below zero when that was not enough.
+type walk struct {
+	nodeID, host string
+	left         int
+}
+
+func newWalk(nodeID, host string) *walk { return &walk{nodeID: nodeID, host: host, left: maxFollowed} }
+
+// settle gives one answer for a request that has more ways than are followed.
+func (k *walk) settle(out []Onward) []Onward {
+	if k.left < 0 {
+		return []Onward{{End: StateNotKnown, Reason: ReasonTooManyWays, Loose: true}}
+	}
+	return out
+}
+
+// stop is a port of a service that a request passed.
+type stop struct {
+	service string
+	port    int
+}
+
+func (p Path) stops() (out []stop) {
+	for i, h := range p.Hops {
+		if i == 0 {
+			h.Port = rulePort(h.Listen)
+		}
+		out = append(out, stop{h.ID, h.Port})
+	}
+	return out
 }
 
 // furthest leaves out the paths that another one of them continues, and follows
 // those that go on by a rule without an edge. One that only other rules continue
-// ends there loosely. left is how many more times such a rule is followed.
-func (g *Ground) furthest(nodeID, host string, paths []Path, left int) (out []Onward) {
+// ends there loosely. passed is where the request was before.
+func (g *Ground) furthest(k *walk, paths []Path, passed []stop) (out []Onward) {
 	begun := map[string]bool{}
 	for _, p := range paths {
 		for _, part := range p.begins() {
@@ -342,20 +423,32 @@ func (g *Ground) furthest(nodeID, host string, paths []Path, left int) (out []On
 	}
 	var answers []Onward // by a front itself
 	followed := map[string]bool{}
+	first := func(key string, p Path) bool {
+		for _, h := range p.Hops {
+			key += "|" + h.ID
+		}
+		had := followed[key]
+		followed[key] = true
+		return !had
+	}
 	for _, p := range paths {
+		if k.left < 0 {
+			return nil
+		}
 		last := p.Hops[len(p.Hops)-1]
 		switch {
 		case p.answers():
 			answers = append(answers, g.answer(p))
 		case p.away != nil:
 			// A front can have the same rule on several ports.
-			key := p.away.away.raw
-			for _, h := range p.Hops {
-				key += "|" + h.ID
+			if !first("to "+p.away.away.raw, p) {
+				continue
 			}
-			if !followed[key] {
-				followed[key] = true
-				out = append(out, g.follow(nodeID, host, p, left)...)
+			for _, on := range g.follow(k, p, passed) {
+				// Many rules in a circle are one end.
+				if on.Reason != ReasonLoop || first(ReasonLoop, Path{Hops: on.Hops}) {
+					out = append(out, on)
+				}
 			}
 		case !begun[p.first(len(p.Hops))]:
 			out = append(out, Onward{Hops: slices.Clone(p.Hops), End: HopService, ServiceID: last.ID, Doubt: p.Doubt, Loose: p.goesOn && !g.n.rows[last.ID].whole})
@@ -394,7 +487,8 @@ func (g *Ground) answer(p Path) Onward {
 
 // follow goes on by a rule without an edge. The way ends at a hop outside when its
 // target is not on the machine.
-func (g *Ground) follow(nodeID, host string, p Path, left int) []Onward {
+func (g *Ground) follow(k *walk, p Path, passed []stop) []Onward {
+	k.left--
 	to, read := p.away.away, p.away.at
 	on := Onward{Hops: slices.Clone(p.Hops), End: StateNotKnown, Doubt: p.Doubt, Loose: true}
 	addr, local := to.local()
@@ -406,10 +500,14 @@ func (g *Ground) follow(nodeID, host string, p Path, left int) []Onward {
 	case !local:
 		outside := configured(Hop{Kind: HopOutside, Label: to.host, Port: to.port}, read)
 		on.Hops, on.End, on.Reason, on.Loose = append(on.Hops, outside), HopOutside, ReasonHostElsewhere, false
-	case left == 0:
-		on.Reason = ReasonLoop
 	default:
-		list := g.at(nodeID, addr, to.port, host, configured(Hop{}, read), left-1)
+		passed = slices.Concat(passed, p.stops())
+		if found := g.Listening(k.nodeID, model.NetProtoTCP, addr, to.port); len(found) == 1 && slices.Contains(passed, stop{found[0].ID, to.port}) {
+			on.Reason = ReasonLoop
+			break
+		}
+		list := g.at(k, addr, to.port, configured(Hop{}, read), passed)
+		k.left -= len(list)
 		for i := range list {
 			list[i].Hops, list[i].Doubt = slices.Concat(p.Hops, list[i].Hops), slices.Concat(p.Doubt, list[i].Doubt)
 		}

@@ -135,10 +135,7 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		res.Connect(ground.Cloudflared, func(nodeID, tunnelID string) bool {
-			known, _ := ground.TunnelFile(nodeID, tunnelID)
-			return known
-		}, ground.Names())
+		res.Connect(ground.Cloudflared, ground.TunnelFile, ground.Names())
 		rows, whole = res.Rows(ground, may, rbac.Allows(p.Principal, "node:read", ""))
 	}
 	answer := map[string]any{"as_of": s.now().UTC(), "import": importStatus(p, res), "names": rows}
@@ -174,12 +171,10 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 }
 
 // connect lets the resolver follow tunnels: it needs to know which machines run
-// cloudflared, also those that are not in ground. With a machine it looks only at
-// what can lead there, and takes for granted that the other tunnels work.
-func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground, towards string) error {
+// cloudflared, also those that are not in ground.
+func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground) error {
 	var more *services.Ground
-	missing := slices.DeleteFunc(res.Connectors(towards), ground.Has)
-	if len(missing) > 0 {
+	if missing := slices.DeleteFunc(res.Connectors(), ground.Has); len(missing) > 0 {
 		var err error
 		if more, err = services.GroundOf(r.Context(), s.serviceHost(), missing, s.earlierUses()); err != nil {
 			return err
@@ -189,16 +184,31 @@ func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.
 		if ground.Has(nodeID) {
 			return ground.Cloudflared(nodeID)
 		}
-		return more.Cloudflared(nodeID) || towards != "" && !slices.Contains(missing, nodeID)
+		return more.Cloudflared(nodeID)
 	}, func(nodeID, tunnelID string) bool {
-		if ground.Has(nodeID) {
-			known, _ := ground.TunnelFile(nodeID, tunnelID)
-			return known
-		}
-		// A rule that leaves the other machine can lead to this one.
-		known, leaves := more.TunnelFile(nodeID, tunnelID)
-		return known && (towards == "" || !leaves)
+		return ground.TunnelFile(nodeID, tunnelID) || more.TunnelFile(nodeID, tunnelID)
 	}, ground.Names())
+	return nil
+}
+
+// maxLegs is how many machines in a row the fronts lead a name through. What goes
+// further is not known.
+const maxLegs = 4
+
+// widen adds the machines to ground on which a name can arrive, and those that their
+// fronts lead on to: each of them can lead to the machine of a page.
+func (s *Server) widen(r *http.Request, res *names.Resolver, ground *services.Ground) error {
+	for range maxLegs {
+		missing := res.Missing(ground)
+		if len(missing) == 0 {
+			return nil
+		}
+		more, err := services.FrontsOf(r.Context(), s.serviceHost(), missing, s.earlierUses())
+		if err != nil {
+			return err
+		}
+		ground.Add(more)
+	}
 	return nil
 }
 
@@ -214,7 +224,10 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 	res := s.names.Resolver()
 	gap := res.Unread()
 	if res.Status().ReadAt != nil {
-		if err := s.connect(r, res, item.Ground, node.ID); err != nil {
+		if err := s.widen(r, res, item.Ground); err != nil {
+			return err
+		}
+		if err := s.connect(r, res, item.Ground); err != nil {
 			return err
 		}
 		paths, more := res.OnPage(names.Page{NodeID: node.ID, Service: item.Service.ID, Paths: item.ReachedBy.Paths, Ground: item.Ground, Confined: principalHasNodeRestriction(p),
@@ -237,7 +250,7 @@ func (s *Server) indexNames(r *http.Request, p principal, cut *bool) func(*servi
 		return nil
 	}
 	return func(ground *services.Ground) (map[string][]string, error) {
-		if err := s.connect(r, res, ground, ""); err != nil {
+		if err := s.connect(r, res, ground); err != nil {
 			return nil, err
 		}
 		ending, whole := res.Ending(ground, func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) })

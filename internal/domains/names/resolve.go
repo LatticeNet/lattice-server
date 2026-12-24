@@ -2,6 +2,7 @@ package names
 
 import (
 	"cmp"
+	"maps"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -43,7 +44,7 @@ const (
 	ReasonUnixSocket       = services.ReasonUnixSocket
 	ReasonLoop             = services.ReasonLoop
 	ReasonForbidden        = "forbidden"
-	ReasonTooManyWays      = "too_many_ways"
+	ReasonTooManyWays      = services.ReasonTooManyWays
 	// ReasonUnfollowed: some name could not be followed to its end.
 	ReasonUnfollowed = "unfollowed"
 
@@ -56,7 +57,6 @@ const (
 	maxSteps     = 8     // CNAMEs of one name
 	maxWays      = 50    // of one name
 	maxRows      = 20000 // of one answer
-	maxMachines  = 4     // that fronts lead on to
 )
 
 // Was is the last machine an address belonged to.
@@ -183,22 +183,10 @@ func (im *Importer) Resolver() *Resolver {
 
 func (r *Resolver) Status() Status { return r.status }
 
-// Connectors lists the machines that connectors of tunnels seem to run on. With a
-// machine it leaves out the tunnels that cannot lead there: neither their connector
-// nor a rule has an address of it, and the rules are known here.
-func (r *Resolver) Connectors(towards string) (out []string) {
-	leads := func(host string) bool {
-		addr, _ := parseAddr(host)
-		return slices.Contains(r.byAddr[addr], towards)
-	}
+// Connectors lists the machines that connectors of tunnels seem to run on.
+func (r *Resolver) Connectors() (out []string) {
 	for _, a := range r.held.Accounts {
 		for _, t := range a.Tunnels {
-			if towards != "" && !t.Local && !slices.ContainsFunc(t.Origins, leads) && !slices.ContainsFunc(t.Rules, func(rule Rule) bool {
-				target, err := url.Parse(rule.Service)
-				return err == nil && leads(target.Hostname())
-			}) {
-				continue
-			}
 			for _, origin := range t.Origins {
 				addr, _ := parseAddr(origin)
 				for _, id := range r.byAddr[addr] {
@@ -210,6 +198,50 @@ func (r *Resolver) Connectors(towards string) (out []string) {
 		}
 	}
 	return out
+}
+
+// Missing lists the machines that the ground lacks to follow every name: those that a
+// record, a tunnel or a front of a machine in the ground leads to.
+func (r *Resolver) Missing(ground *services.Ground) []string {
+	found := map[string]bool{}
+	add := func(ids ...string) {
+		for _, id := range ids {
+			if id != "" && !ground.Has(id) {
+				found[id] = true
+			}
+		}
+	}
+	reach := func(host string) {
+		if addr, ok := parseAddr(host); ok {
+			add(r.byAddr[addr]...)
+		} else {
+			add(r.byHost[normal(host)]...)
+		}
+	}
+	for _, z := range r.held.Zones {
+		for _, rec := range z.Records {
+			if rec.leads() {
+				reach(rec.Content)
+			}
+		}
+	}
+	add(r.Connectors()...)
+	for _, a := range r.held.Accounts {
+		for _, t := range a.Tunnels {
+			for _, rule := range t.Rules {
+				if target, err := url.Parse(rule.Service); err == nil {
+					reach(target.Hostname())
+				}
+			}
+		}
+	}
+	for _, from := range ground.Machines() {
+		for _, t := range ground.Targets(from) {
+			id, _ := r.behind(t.Host, from)
+			add(id)
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
 }
 
 // Connect says which machines run cloudflared, so that a rule of a tunnel about

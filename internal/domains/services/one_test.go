@@ -68,6 +68,12 @@ func (h oneHost) NodeSnapshot(context.Context, []string, ...string) (graph.NodeS
 	return snap, nil
 }
 
+func (h oneHost) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	snap, err := h.NodeSnapshot(ctx, nodeIDs, kinds...)
+	snap.Facts, snap.Edges = nil, nil
+	return snap, err
+}
+
 func rule(from, rel, to, name, listen string, port int) graph.EdgeRecord {
 	attrs := map[string]string{"listen": listen, "target_port": fmt.Sprint(port)}
 	if name != "" {

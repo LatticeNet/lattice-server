@@ -171,8 +171,8 @@ func TestDDNSRunOutcomeLandsOnTheStoredProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ran := model.DDNSProfile{ID: "d1", Name: "frontier", NodeID: "n1", Provider: model.DDNSProviderCloudflare, CFAPIToken: "t",
-		Domains: []string{"frontier.example.com"}, RecordType: model.DDNSRecordCNAME, CNAMETarget: "nat-old.example.net"}
+	ran := model.DDNSProfile{ID: "d1", Name: "fiber", NodeID: "n1", Provider: model.DDNSProviderCloudflare, CFAPIToken: "t",
+		Domains: []string{"fiber.example.com"}, RecordType: model.DDNSRecordCNAME, CNAMETarget: "nat-old.example.net"}
 	if err := s.UpsertDDNSProfile(ran); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestDDNSRunOutcomeLandsOnTheStoredProfile(t *testing.T) {
 	// published the old target is still waiting on Cloudflare.
 	edited := ran
 	edited.CNAMETarget = "nat-new.example.net"
-	edited.Domains = []string{"frontier.example.com", "frontier2.example.com"}
+	edited.Domains = []string{"fiber.example.com", "fiber2.example.com"}
 	if err := s.UpsertDDNSProfile(edited); err != nil {
 		t.Fatal(err)
 	}

@@ -10,7 +10,7 @@ import (
 
 func TestProxyConfigDriftDetectionAndClear(t *testing.T) {
 	srv, handler, st := newInventoryServer(t)
-	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gmami-jp1"}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gate-jp1"}); err != nil {
 		t.Fatal(err)
 	}
 	cookies, csrf := loginSession(t, handler)
@@ -41,7 +41,7 @@ func TestProxyConfigDriftDetectionAndClear(t *testing.T) {
 		u.Body.Close()
 	}
 	prof := doJSON(t, handler, http.MethodPost, "/api/proxy/profiles",
-		`{"node_id":"node-a","inbound_ids":["in1"],"hostname":"gmami-jp1.example.com"}`, cookies, csrf)
+		`{"node_id":"node-a","inbound_ids":["in1"],"hostname":"gate-jp1.example.com"}`, cookies, csrf)
 	if prof.StatusCode != http.StatusOK {
 		t.Fatalf("create profile: %d", prof.StatusCode)
 	}

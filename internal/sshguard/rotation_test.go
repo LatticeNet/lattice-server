@@ -127,7 +127,7 @@ func TestRotationKeepsThePreviousSequenceUntilConfirm(t *testing.T) {
 // An entry the old sequence opened proves the old sequence works, which the
 // operator already knew. Confirm evidence has to come from the new one.
 func TestConfirmEvidenceIgnoresThePreviousSequence(t *testing.T) {
-	confirmPlan, _ := RenderConfirmPlan("gomami-hkg", "")
+	confirmPlan, _ := RenderConfirmPlan("gate-hkg", "")
 	script, err := ApplyScriptFromPlan(confirmPlan)
 	if err != nil {
 		t.Fatal(err)

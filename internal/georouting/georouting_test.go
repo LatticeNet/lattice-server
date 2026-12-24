@@ -15,7 +15,7 @@ func sampleNodes() []GeoNode {
 }
 
 func TestRenderGeoIPSelectsNearestPerContinent(t *testing.T) {
-	res, err := Render(Input{Hostname: "dns.roobli.org", Nodes: sampleNodes()})
+	res, err := Render(Input{Hostname: "dns.example.org", Nodes: sampleNodes()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,13 +48,13 @@ func TestRenderGeoIPSelectsNearestPerContinent(t *testing.T) {
 }
 
 func TestRenderIsDeterministic(t *testing.T) {
-	a, err := Render(Input{Hostname: "dns.roobli.org", Nodes: sampleNodes()})
+	a, err := Render(Input{Hostname: "dns.example.org", Nodes: sampleNodes()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Same nodes, shuffled order, must produce byte-identical output + sha.
 	shuffled := []GeoNode{sampleNodes()[2], sampleNodes()[0], sampleNodes()[1]}
-	b, err := Render(Input{Hostname: "dns.roobli.org", Nodes: shuffled})
+	b, err := Render(Input{Hostname: "dns.example.org", Nodes: shuffled})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestRenderIsDeterministic(t *testing.T) {
 func TestRenderOmitsUnhealthyAndShiftsTraffic(t *testing.T) {
 	nodes := sampleNodes()
 	nodes[1].Healthy = false // Tokyo offline
-	res, err := Render(Input{Hostname: "dns.roobli.org", Nodes: nodes})
+	res, err := Render(Input{Hostname: "dns.example.org", Nodes: nodes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestRenderOmitsUnhealthyAndShiftsTraffic(t *testing.T) {
 }
 
 func TestRenderAllHealthyStrategy(t *testing.T) {
-	res, err := Render(Input{Hostname: "dns.roobli.org", Strategy: StrategyAllHealthy, Nodes: sampleNodes()})
+	res, err := Render(Input{Hostname: "dns.example.org", Strategy: StrategyAllHealthy, Nodes: sampleNodes()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestRenderGeoIPFallsBackWhenNoCoordinates(t *testing.T) {
 		{ID: "n1", IPv4: "192.0.2.1", Healthy: true}, // no geo
 		{ID: "n2", IPv4: "192.0.2.2", Healthy: true}, // no geo
 	}
-	res, err := Render(Input{Hostname: "dns.roobli.org", Strategy: StrategyGeoIP, Nodes: nodes})
+	res, err := Render(Input{Hostname: "dns.example.org", Strategy: StrategyGeoIP, Nodes: nodes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,13 +133,13 @@ func TestRenderRejectsBadInput(t *testing.T) {
 	cases := []Input{
 		{Hostname: "", Nodes: sampleNodes()},
 		{Hostname: "bad host name", Nodes: sampleNodes()},
-		{Hostname: "dns.roobli.org", Strategy: "weird", Nodes: sampleNodes()},
-		{Hostname: "dns.roobli.org", Nodes: nil},                                               // no nodes
-		{Hostname: "dns.roobli.org", Nodes: []GeoNode{{ID: "x", Healthy: true}}},               // no IP
-		{Hostname: "dns.roobli.org", Nodes: []GeoNode{{ID: "x", IPv4: "nope", Healthy: true}}}, // invalid IP -> omitted -> none
-		{Hostname: "dns.roobli.org", GeoIPDBPath: "/etc/coredns/GeoLite2.mmdb\nreload", Nodes: sampleNodes()},
-		{Hostname: "dns.roobli.org", GeoIPDBPath: "/etc/coredns/../secret.mmdb", Nodes: sampleNodes()},
-		{Hostname: "dns.roobli.org", GeoIPDBPath: "/etc/coredns/Geo Lite.mmdb", Nodes: sampleNodes()},
+		{Hostname: "dns.example.org", Strategy: "weird", Nodes: sampleNodes()},
+		{Hostname: "dns.example.org", Nodes: nil},                                               // no nodes
+		{Hostname: "dns.example.org", Nodes: []GeoNode{{ID: "x", Healthy: true}}},               // no IP
+		{Hostname: "dns.example.org", Nodes: []GeoNode{{ID: "x", IPv4: "nope", Healthy: true}}}, // invalid IP -> omitted -> none
+		{Hostname: "dns.example.org", GeoIPDBPath: "/etc/coredns/GeoLite2.mmdb\nreload", Nodes: sampleNodes()},
+		{Hostname: "dns.example.org", GeoIPDBPath: "/etc/coredns/../secret.mmdb", Nodes: sampleNodes()},
+		{Hostname: "dns.example.org", GeoIPDBPath: "/etc/coredns/Geo Lite.mmdb", Nodes: sampleNodes()},
 	}
 	for i, in := range cases {
 		if _, err := Render(in); err == nil {
@@ -152,7 +152,7 @@ func TestRenderIncludesIPv6(t *testing.T) {
 	nodes := []GeoNode{
 		{ID: "eu1", IPv4: "192.0.2.1", IPv6: "2001:db8::1", Lat: 50, Lon: 8, HasGeo: true, Healthy: true},
 	}
-	res, err := Render(Input{Hostname: "dns.roobli.org", Nodes: nodes})
+	res, err := Render(Input{Hostname: "dns.example.org", Nodes: nodes})
 	if err != nil {
 		t.Fatal(err)
 	}

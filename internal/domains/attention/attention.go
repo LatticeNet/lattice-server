@@ -55,7 +55,7 @@ const (
 )
 
 // EntityKinds are the graph entities a snapshot has to hold.
-var EntityKinds = []string{services.EntityKind, certEntityKind}
+var EntityKinds = []string{services.EntityKind, services.CertEntityKind}
 
 // Text is what a message says about one problem: alone (Title and Detail) or as
 // one line of a digest.
@@ -158,11 +158,11 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	for i, inc := range in.Active {
 		switch inc.Kind {
 		case KindServiceFailed, KindServiceCrashLoop, KindControlLost, KindCertRenewalFailing:
-			open[subjectIDOf(inc)] = &in.Active[i]
+			open[SubjectIDOf(inc)] = &in.Active[i]
 		case KindLedgerDrift:
-			signed.drift[subjectIDOf(inc)] = &in.Active[i]
+			signed.drift[SubjectIDOf(inc)] = &in.Active[i]
 		case KindExposureUnexpected:
-			signed.exposure[subjectIDOf(inc)] = &in.Active[i]
+			signed.exposure[SubjectIDOf(inc)] = &in.Active[i]
 		}
 	}
 	out := Outcome{Cores: coreStates(l)}
@@ -171,21 +171,21 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	// does not renew, or by its unit when no certificate is due.
 	told, unitTold := map[string]bool{}, map[string]bool{}
 	for id, inc := range open {
-		if c := parseCertID(id); c.manager == managerCertbot {
-			told[c.nodeID] = true
+		if c := services.ParseCertID(id); c.Manager == managerCertbot {
+			told[c.NodeID] = true
 		}
 		if s := l.byID[id]; s != nil && s.Kind == kindCertbot {
 			unitTold[inc.NodeID] = true
 		}
 	}
 	for _, c := range l.certs {
-		problem, ending := w.certificate(l, c, open[c.id])
-		if problem != nil && open[c.id] == nil && c.manager == managerCertbot && unitTold[c.nodeID] && !problem.Critical {
+		problem, ending := w.certificate(l, c, open[c.ID])
+		if problem != nil && open[c.ID] == nil && c.Manager == managerCertbot && unitTold[c.NodeID] && !problem.Critical {
 			continue
 		}
 		out.add(problem, ending)
-		if problem != nil && c.manager == managerCertbot {
-			told[c.nodeID] = true
+		if problem != nil && c.Manager == managerCertbot {
+			told[c.NodeID] = true
 		}
 	}
 	failing := map[string]bool{}
@@ -200,7 +200,7 @@ func (w *Watch) Evaluate(in Input) Outcome {
 		}
 		// Without the whole list nobody can say which of the two it is.
 		if open[s.ID] == nil && s.Kind == kindCertbot &&
-			(told[s.NodeID] || l.holdsCertbot(s.NodeID) || !l.whole[[2]string{s.NodeID, sourceCerts}]) {
+			(told[s.NodeID] || l.holdsCertbot(s.NodeID) || !l.whole[[2]string{s.NodeID, services.SourceCerts}]) {
 			failing[s.ID] = s.Health == services.HealthFailed
 			continue
 		}
@@ -259,11 +259,11 @@ func (o *Outcome) add(p *Problem, e *Ending) {
 	}
 }
 
-// subjectIDOf rebuilds the entity id from the incident's key. The record has it
+// SubjectIDOf rebuilds the entity id from the incident's key. The record has it
 // too, but an older server that rewrites the record drops the fields it does not
 // know, and keeps the key.
-func subjectIDOf(inc store.Incident) string {
-	kind := map[string]string{KindControlLost: controlEntityKind, KindCertRenewalFailing: certEntityKind}[inc.Kind]
+func SubjectIDOf(inc store.Incident) string {
+	kind := map[string]string{KindControlLost: controlEntityKind, KindCertRenewalFailing: services.CertEntityKind}[inc.Kind]
 	return cmp.Or(kind, services.EntityKind) + ":" + strings.TrimPrefix(inc.Key, inc.Kind+"/")
 }
 
@@ -286,13 +286,11 @@ type ledger struct {
 	certReports map[string]graph.SourceRecord
 }
 
-const sourceCerts = "certs"
-
 func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledger {
 	l := &ledger{
 		now: now, nodeNames: map[string]string{}, services: services.FromSnapshot(nodes, snap),
 		byID: map[string]*services.Service{}, certByID: map[string]*certificate{}, linksOf: map[string][]int{},
-		whole: map[[2]string]bool{}, certReports: map[string]graph.SourceRecord{},
+		whole: map[[2]string]bool{},
 	}
 	for _, n := range nodes {
 		l.nodeNames[n.ID] = n.EffectiveDisplayName()
@@ -336,7 +334,7 @@ func (l *ledger) gone(id string, inc *store.Incident) bool {
 	case inc.Kind == KindControlLost:
 		return false
 	case inc.Kind == KindCertRenewalFailing:
-		source = sourceCerts
+		source = services.SourceCerts
 	case strings.HasPrefix(path, services.SupervisorCompose+"/"), strings.HasPrefix(path, services.SupervisorContainer+"/"):
 		source = services.SourceContainers
 	}

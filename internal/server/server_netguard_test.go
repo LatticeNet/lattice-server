@@ -367,7 +367,7 @@ func TestNetGuardAdoptThenPlan(t *testing.T) {
 	}
 }
 
-// The dmit-eb-wee guard: a plan with no management-port accept is refused
+// The door-lb-two guard: a plan with no management-port accept is refused
 // before it can ever reach a node, and only an explicit, audited override
 // lets it through.
 func TestNetGuardPlanBlocksLockoutRisk(t *testing.T) {

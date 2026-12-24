@@ -1,12 +1,12 @@
 case bare
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "84"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"9806b838aa219c2e94dade645d9e70d3\""
+  header Etag: "\"731b04a1ef33b658747aa3b4cf0e7e84\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -15,17 +15,17 @@ case bare
   header X-Frame-Options: "DENY"
   header X-Lattice-Request-Id: "<per-request>"
   body: "share=share_golden format=plain ua=surge target= iup=false py=false raw=golden-nodes"
-  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=plain share_id=share_golden slug=cd-self snapshot_age_seconds=0 source_ip=192.0.2.1 source_version=v-golden stale=false token_sha256=<redacted> ua_class=surge
+  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=plain share_id=share_golden slug=team-a-self snapshot_age_seconds=0 source_ip=192.0.2.1 source_version=v-golden stale=false token_sha256=<redacted> ua_class=surge
 
 case no user agent
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "85"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"69ba06b486f69fe585e718827ffa870d\""
+  header Etag: "\"53b88f1e261c51f7d072f6382d79540e\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -34,17 +34,17 @@ case no user agent
   header X-Frame-Options: "DENY"
   header X-Lattice-Request-Id: "<per-request>"
   body: "share=share_golden format=base64 ua=other target= iup=false py=false raw=golden-nodes"
-  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=base64 share_id=share_golden slug=cd-self snapshot_age_seconds=0 source_ip=192.0.2.2 source_version=v-golden stale=false token_sha256=<redacted> ua_class=other
+  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=base64 share_id=share_golden slug=team-a-self snapshot_age_seconds=0 source_ip=192.0.2.2 source_version=v-golden stale=false token_sha256=<redacted> ua_class=other
 
 case curl
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "85"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"69ba06b486f69fe585e718827ffa870d\""
+  header Etag: "\"53b88f1e261c51f7d072f6382d79540e\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -57,12 +57,12 @@ case curl
 case clash ua
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "84"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/yaml; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"621b23ec0e15a4be8c44e084634cf01e\""
+  header Etag: "\"7f401f0d621b50054e15fe5a9cd94a18\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -71,17 +71,17 @@ case clash ua
   header X-Frame-Options: "DENY"
   header X-Lattice-Request-Id: "<per-request>"
   body: "share=share_golden format=plain ua=clash target= iup=false py=false raw=golden-nodes"
-  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=plain share_id=share_golden slug=cd-self snapshot_age_seconds=0 source_ip=192.0.2.4 source_version=v-golden stale=false token_sha256=<redacted> ua_class=clash
+  audit subscription.share.fetch/allow reason=first fetch from this client family cache=false format=plain share_id=share_golden slug=team-a-self snapshot_age_seconds=0 source_ip=192.0.2.4 source_version=v-golden stale=false token_sha256=<redacted> ua_class=clash
 
 case explicit format plain
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "84"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"35bc56a209897772798afeb5799136a8\""
+  header Etag: "\"aba85f561c2a55716a4dc2ac30fc4c09\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -94,12 +94,12 @@ case explicit format plain
 case target stash
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "89"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/yaml; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"d45ef034e8677ca14767e2b3d6d38efa\""
+  header Etag: "\"d72f274db6e61767d983702495287735\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -112,12 +112,12 @@ case target stash
 case target singbox
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "92"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "application/json; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"dc1db79b596ceb53fcf2113e2975f970\""
+  header Etag: "\"87881f2fc81983b8258aeae463eb149e\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -130,12 +130,12 @@ case target singbox
 case platform alias
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "89"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/yaml; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"d45ef034e8677ca14767e2b3d6d38efa\""
+  header Etag: "\"d72f274db6e61767d983702495287735\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -148,12 +148,12 @@ case platform alias
 case include unsupported
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "88"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/yaml; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"0d8936579cd6fefb38b2b1cb9ef8ad54\""
+  header Etag: "\"547576ab21fd6fd69cc59d49a6e009b6\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -166,12 +166,12 @@ case include unsupported
 case pretty yaml
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "88"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/yaml; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"45c5b20ea9424804c725fcc237007cfc\""
+  header Etag: "\"7566b24c6ae9f3e999b884ac133b1e51\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -184,12 +184,12 @@ case pretty yaml
 case no flow
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "85"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"81bc064d56490c94b2cbcb0a12a748c4\""
+  header Etag: "\"64ee71f7dd4c4bca495619bd0255dd65\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -201,12 +201,12 @@ case no flow
 case other host
   status: 200
   header Cache-Control: "no-store"
-  header Content-Disposition: "attachment; filename=\"cd-self\"; filename*=UTF-8''cd-self"
+  header Content-Disposition: "attachment; filename=\"team-a-self\"; filename*=UTF-8''team-a-self"
   header Content-Length: "85"
   header Content-Security-Policy: "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"
   header Content-Type: "text/plain; charset=utf-8"
   header Cross-Origin-Opener-Policy: "same-origin"
-  header Etag: "\"69ba06b486f69fe585e718827ffa870d\""
+  header Etag: "\"53b88f1e261c51f7d072f6382d79540e\""
   header Permissions-Policy: "accelerometer=(), autoplay=(), camera=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(self), screen-wake-lock=(), usb=(), xr-spatial-tracking=()"
   header Profile-Update-Interval: "2"
   header Referrer-Policy: "no-referrer"
@@ -225,7 +225,7 @@ case deny unknown token
   header X-Content-Type-Options: "nosniff"
   header X-Frame-Options: "DENY"
   body: ""
-  audit subscription.share.fetch/deny reason=subscription not found slug=cd-self source_ip=192.0.2.13 token_sha256=<redacted>
+  audit subscription.share.fetch/deny reason=subscription not found slug=team-a-self source_ip=192.0.2.13 token_sha256=<redacted>
 
 case deny wrong slug
   status: 404
@@ -285,7 +285,7 @@ case deny bad format
   header X-Content-Type-Options: "nosniff"
   header X-Frame-Options: "DENY"
   body: ""
-  audit subscription.share.fetch/deny reason=invalid subscription format slug=cd-self source_ip=192.0.2.17 token_sha256=<redacted>
+  audit subscription.share.fetch/deny reason=invalid subscription format slug=team-a-self source_ip=192.0.2.17 token_sha256=<redacted>
 
 case deny bad target
   status: 404
@@ -296,7 +296,7 @@ case deny bad target
   header X-Content-Type-Options: "nosniff"
   header X-Frame-Options: "DENY"
   body: ""
-  audit subscription.share.fetch/deny reason=invalid subscription target share_id=share_golden slug=cd-self source_ip=192.0.2.18 token_sha256=<redacted>
+  audit subscription.share.fetch/deny reason=invalid subscription target share_id=share_golden slug=team-a-self source_ip=192.0.2.18 token_sha256=<redacted>
 
 case deny post
   status: 404

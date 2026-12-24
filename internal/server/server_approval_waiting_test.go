@@ -59,7 +59,7 @@ func waitFor(t *testing.T, srv *Server, approval model.Approval) *approvalWaitVi
 func TestApprovalWaitOfflineNodeNamesMachineAndInstant(t *testing.T) {
 	srv, st := newWaitingTestServer(t)
 	lastSeen := time.Now().UTC().Add(-72 * time.Hour)
-	if err := st.UpsertNode(model.Node{ID: "node-1", Name: "[OpenJobs-Data]-tmp", Online: false, LastSeen: lastSeen, CreatedAt: lastSeen.Add(-24 * time.Hour)}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-1", Name: "[Workshop-Data]-tmp", Online: false, LastSeen: lastSeen, CreatedAt: lastSeen.Add(-24 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	approval := approvedTestApproval("approval-1", "node-1", agentUpdatePlugin, agentUpdateAction, time.Now().UTC().Add(-time.Hour))
@@ -79,7 +79,7 @@ func TestApprovalWaitOfflineNodeNamesMachineAndInstant(t *testing.T) {
 	if !wait.NodeStatusSince.Equal(lastSeen) {
 		t.Fatalf("node_status_since = %v, want %v", wait.NodeStatusSince, lastSeen)
 	}
-	if !strings.Contains(wait.Reason, "[OpenJobs-Data]-tmp") {
+	if !strings.Contains(wait.Reason, "[Workshop-Data]-tmp") {
 		t.Fatalf("reason does not name the node: %q", wait.Reason)
 	}
 	if !strings.Contains(wait.Reason, stamp(lastSeen)) {
@@ -378,7 +378,7 @@ func TestApprovedApprovalOnOfflineNodeIsExplainedAndDismissible(t *testing.T) {
 	}
 	// The node goes quiet after the decision, which is the shape of the case.
 	lastSeen := time.Now().UTC().Add(-96 * time.Hour)
-	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "[OpenJobs-Data]-tmp", AgentVersion: "0.1.0", LastSeen: lastSeen}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "[Workshop-Data]-tmp", AgentVersion: "0.1.0", LastSeen: lastSeen}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -401,7 +401,7 @@ func TestApprovedApprovalOnOfflineNodeIsExplainedAndDismissible(t *testing.T) {
 	if wait.Code != ApprovalWaitNodeOffline || !wait.Blocked {
 		t.Fatalf("unexpected explanation: %+v", wait)
 	}
-	if !strings.Contains(wait.Reason, "[OpenJobs-Data]-tmp") {
+	if !strings.Contains(wait.Reason, "[Workshop-Data]-tmp") {
 		t.Fatalf("reason does not name the machine: %q", wait.Reason)
 	}
 	if !wait.Dismissible {

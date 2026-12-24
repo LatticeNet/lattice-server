@@ -49,7 +49,7 @@ func TestNodeGeoUpdateListAndClear(t *testing.T) {
 	if !ok {
 		t.Fatal("enrolled node not stored")
 	}
-	node.Tags = []string{"gomami", "openjobs-vpn"}
+	node.Tags = []string{"gate", "workshop-vpn"}
 	node.InternalIP = "10.0.0.8"
 	node.WireGuardIP = "10.66.0.8"
 	node.HostFacts = model.HostFacts{Hostname: "node-a-host", OS: "linux", Platform: "debian", Arch: "amd64"}
@@ -122,7 +122,7 @@ func TestNodeGeoUpdateListAndClear(t *testing.T) {
 	if len(geoViews) != 1 || geoViews[0].ID != "node-a" || geoViews[0].Geo == nil {
 		t.Fatalf("bad geo list: %+v", geoViews)
 	}
-	if len(geoViews[0].Tags) != 2 || geoViews[0].Tags[0] != "gomami" || geoViews[0].Tags[1] != "openjobs-vpn" {
+	if len(geoViews[0].Tags) != 2 || geoViews[0].Tags[0] != "gate" || geoViews[0].Tags[1] != "workshop-vpn" {
 		t.Fatalf("geo list did not expose node tags for map filters: %+v", geoViews[0].Tags)
 	}
 	if geoViews[0].InternalIP != "10.0.0.8" || geoViews[0].WireGuardIP != "10.66.0.8" {

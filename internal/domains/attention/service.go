@@ -305,7 +305,7 @@ func (l *ledger) affectedByService(s *services.Service) store.IncidentAffects {
 		e := l.links[i]
 		if e.Rel == services.RelSecuredBy {
 			if c := l.certByID[e.To]; c != nil {
-				found.hostnames(c.names(), c.id)
+				found.hostnames(c.Names(), c.ID)
 			}
 			continue
 		}

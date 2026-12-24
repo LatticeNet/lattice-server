@@ -54,7 +54,7 @@ func TestShareProjectsOntoTheReservedMountOnAnyHost(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	serverClock(t, s).set(now)
 	mustUpsertShare(t, st, model.SubscriptionShare{
-		ID: "share_1", Slug: "cd-self", Token: strings.Repeat("a", 32), Enabled: true,
+		ID: "share_1", Slug: "team-a-self", Token: strings.Repeat("a", 32), Enabled: true,
 		Source: model.ShareSource{Kind: model.ShareSourcePlugin, PluginID: "p", SubscriptionID: "sub"},
 	})
 
@@ -63,14 +63,14 @@ func TestShareProjectsOntoTheReservedMountOnAnyHost(t *testing.T) {
 		t.Fatalf("got %d plugin records, want 1", len(records))
 	}
 	record := records[0]
-	if record.PathPrefix != "sub/cd-self" {
-		t.Errorf("path prefix = %q, want sub/cd-self", record.PathPrefix)
+	if record.PathPrefix != "sub/team-a-self" {
+		t.Errorf("path prefix = %q, want sub/team-a-self", record.PathPrefix)
 	}
 	if record.Hostname != "" || !record.AnyHost || !record.Reserved || record.ShareID != "share_1" {
 		t.Errorf("unexpected record: %+v", record)
 	}
 	for _, host := range []string{"lattice.example", "somewhere.else.example", ""} {
-		if _, ok := s.publishingRecordForRequest(originPlugin, host, "/sub/cd-self/"+strings.Repeat("a", 32)); !ok {
+		if _, ok := s.publishingRecordForRequest(originPlugin, host, "/sub/team-a-self/"+strings.Repeat("a", 32)); !ok {
 			t.Errorf("share route did not match on host %q", host)
 		}
 	}
@@ -117,7 +117,7 @@ func TestPublishingRecordsListFiltersByOriginScope(t *testing.T) {
 	serverClock(t, s).set(now)
 
 	mustUpsertShare(t, st, model.SubscriptionShare{
-		ID: "share_1", Slug: "cd-self", Token: strings.Repeat("a", 32), Enabled: true,
+		ID: "share_1", Slug: "team-a-self", Token: strings.Repeat("a", 32), Enabled: true,
 		Source: model.ShareSource{Kind: model.ShareSourcePlugin, PluginID: "p", SubscriptionID: "sub"},
 	})
 	if err := st.UpsertStorageBucket(model.StorageBucket{ID: "kv_b", Kind: originKV, Name: "b"}); err != nil {

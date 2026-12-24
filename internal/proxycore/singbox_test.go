@@ -336,7 +336,7 @@ func baseProfile() model.ProxyNodeProfile {
 		NodeID:     "node-1",
 		Core:       model.ProxyCoreSingbox,
 		InboundIDs: []string{"in-reality-443"},
-		Hostname:   "jp1.dns.roobli.org",
+		Hostname:   "jp1.dns.example.org",
 	}
 }
 

@@ -35,22 +35,22 @@ func TestPortRanges(t *testing.T) {
 	}
 }
 
-// The dmit-eb-wee incident fixture: 15 mirrored TCP+UDP baseline ports on
+// The door-lb-two incident fixture: 15 mirrored TCP+UDP baseline ports on
 // eth0 / 10.66.0.0/24. The converted view must compress the croc run
 // 9009-9013 into one range, reference the builtin zones, and stay
 // observe-only (Managed=false, wireguard never a trusted zone).
 func TestLegacyBaselineConvertsRealBaseline(t *testing.T) {
 	ports := []int{115, 3433, 7443, 7500, 7780, 9009, 9010, 9011, 9012, 9013, 17891, 17893, 42622, 48358, 57289}
 	view := LegacyBaseline(model.NFTInputs{
-		ID:            "dmit-eb-wee",
-		NodeID:        "dmit-eb-wee",
+		ID:            "door-lb-two",
+		NodeID:        "door-lb-two",
 		InterfaceName: "eth0",
 		WireGuardCIDR: "10.66.0.0/24",
 		PublicTCP:     ports,
 		PublicUDP:     ports,
 	})
 
-	if view.Group.ID != "sg-legacy-dmit-eb-wee" {
+	if view.Group.ID != "sg-legacy-door-lb-two" {
 		t.Fatalf("group id = %q", view.Group.ID)
 	}
 	if len(view.Group.Rules) != 2 {
@@ -81,7 +81,7 @@ func TestLegacyBaselineConvertsRealBaseline(t *testing.T) {
 	if len(view.Binding.ZoneIDs) != 0 {
 		t.Fatalf("legacy binding must not trust any zone, got %v", view.Binding.ZoneIDs)
 	}
-	if !reflect.DeepEqual(view.Binding.GroupIDs, []string{"sg-legacy-dmit-eb-wee"}) {
+	if !reflect.DeepEqual(view.Binding.GroupIDs, []string{"sg-legacy-door-lb-two"}) {
 		t.Fatalf("binding groups = %v", view.Binding.GroupIDs)
 	}
 

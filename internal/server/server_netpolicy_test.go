@@ -684,7 +684,7 @@ func auditActionSeen(st *store.Store, action string) bool {
 // endpoint returns. Authorization covers the target node only, so an operator
 // allowlisted to one node could name any node id and read its addresses back
 // out of the returned plan. Knowing an id is not entitlement to an address, and
-// ids in this fleet are guessable (node-a, dmit-1).
+// ids in this fleet are guessable (node-a, door-1).
 func TestNetPolicyPlanRefusesRemotesTheSessionCannotRead(t *testing.T) {
 	handler, st := newTestServerWithPublicURL(t, "https://203.0.113.99")
 	cookies, csrf := loginSession(t, handler)

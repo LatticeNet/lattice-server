@@ -17,7 +17,7 @@ var commentClock = time.Date(2026, 10, 8, 9, 30, 45, 0, time.UTC)
 
 func fakeCloudflare(t *testing.T) (*cffake.Server, *Cloudflare) {
 	t.Helper()
-	fake := cffake.New(t, "example.com", "roobli.org")
+	fake := cffake.New(t, "example.com", "example.org")
 	return fake, &Cloudflare{Token: "t", BaseURL: fake.URL, Client: fake.Client()}
 }
 
@@ -203,15 +203,15 @@ func TestCloudflareUnchangedAddressRewritesCommentOnlyOnRefresh(t *testing.T) {
 	}
 }
 
-// The real case: frontier.nat.aaitr.roobli.org is a CNAME to a NAT provider
+// The real case: fiber.nat.cache.example.org is a CNAME to a NAT provider
 // edge, so Cloudflare refuses an A record there with 81054. The operator must
 // read what is in the way, once, and the refusal is not retried.
 func TestCloudflareCNAMEConflictSaysWhatIsInTheWay(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
-	fake.Seed(cffake.Record{Type: "CNAME", Name: "frontier.nat.aaitr.roobli.org", Content: "nat-us-28tz.aproxy.top", TTL: 1})
-	profile := model.DDNSProfile{Domains: []string{"frontier.nat.aaitr.roobli.org"}, EnableIPv4: true, EnableIPv6: true, MaxRetries: 3}
+	fake.Seed(cffake.Record{Type: "CNAME", Name: "fiber.nat.cache.example.org", Content: "nat-us-28tz.example.net", TTL: 1})
+	profile := model.DDNSProfile{Domains: []string{"fiber.nat.cache.example.org"}, EnableIPv4: true, EnableIPv6: true, MaxRetries: 3}
 	err := Apply(context.Background(), cf, profile, "203.0.113.5", "2001:db8::5", commentRun())
-	want := "frontier.nat.aaitr.roobli.org already has a CNAME record pointing to nat-us-28tz.aproxy.top; a name cannot hold both. Remove that record in Cloudflare or use another name."
+	want := "fiber.nat.cache.example.org already has a CNAME record pointing to nat-us-28tz.example.net; a name cannot hold both. Remove that record in Cloudflare or use another name."
 	if err == nil || err.Error() != want {
 		t.Fatalf("error\n got %v\nwant %s", err, want)
 	}

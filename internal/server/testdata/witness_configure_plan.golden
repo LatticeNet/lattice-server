@@ -1,4 +1,4 @@
-Control-plane witness: configure on [cd]-gomami-jpn-pulse-nano (node-w)
+Control-plane witness: configure on [team-a]-gate-jpn-light-nano (node-w)
 
 The witness is `lattice-agent -witness`, its own process under
 lattice-witness.service on this node. Every 30 s it asks:
@@ -17,7 +17,7 @@ device_key_channel_id: nc-bark
 device_key_channel: Bark urgent (bark)
 device_key_sha256_prefix: 41b88fb74e0a
 device_key_file: /etc/lattice-witness/bark-device-key (0600, root)
-config_sha256: 40a2a8d5bc9daf3a1d4c7fa4a01a2bb8f9f7791b4d9c116c0cdbd469d42be30a
+config_sha256: 20af8ca5f50a9625813c7cb9fab70e6df4f4f74b16c1231bce58a7c72f2d6868
 
 The key is not in this plan. Approving re-reads the channel above and refuses
 when its key no longer matches that prefix; the apply task writes the key to
@@ -36,7 +36,7 @@ Steps on the node:
 --- file /etc/lattice-witness/witness.json
 {
   "version": 1,
-  "node_name": "[cd]-gomami-jpn-pulse-nano",
+  "node_name": "[team-a]-gate-jpn-light-nano",
   "health_url": "https://lattice.example.test/readyz",
   "reference_urls": [
     "https://www.cloudflare.com/cdn-cgi/trace",

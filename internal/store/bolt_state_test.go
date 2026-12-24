@@ -26,7 +26,7 @@ func TestBoltStateRoundTripBucketizedAndEncrypted(t *testing.T) {
 	st.Audit = []model.AuditEvent{{ID: "audit-1", At: now, Action: "test.audit", Decision: "allow"}}
 	st.DDNS["d1"] = model.DDNSProfile{ID: "d1", Name: "dns", Provider: "cloudflare", CFAPIToken: cfTokenPlain, WebhookHeaders: webhookHdrPlain}
 	st.NotifyChannels["ch1"] = model.NotifyChannel{ID: "ch1", Name: "tg", Kind: "telegram", Config: map[string]string{"bot_token": botTokenPlain, "chat_id": chatIDPlain}}
-	st.MachineProfiles["mp1"] = model.MachineProfile{ID: "mp1", NodeID: "n1", Vendor: "DMIT", ConsoleURL: consoleURLPlain, DetailURL: detailURLPlain}
+	st.MachineProfiles["mp1"] = model.MachineProfile{ID: "mp1", NodeID: "n1", Vendor: "DOOR", ConsoleURL: consoleURLPlain, DetailURL: detailURLPlain}
 	st.NFTInputs["n1"] = model.NFTInputs{ID: "n1", NodeID: "n1", InterfaceName: "ens3", WireGuardCIDR: "10.66.0.0/24", PublicTCP: []int{80, 443}, PublicUDP: []int{53}}
 	st.DNSDeployments["dns1"] = model.DNSDeployment{ID: "dns1", Name: "private dns", NodeID: "n1", Engine: model.DNSEngineCoreDNS, ListenPort: 53, EnableUDP: true, Exposure: model.DNSExposureMesh, Zones: []model.DNSZone{{Suffix: ".", Mode: model.DNSZoneForward, Upstreams: []string{"1.1.1.1"}}}, Hostname: "n1.dns.example.com", CFAPIToken: dnsCFTokenPlain, Status: model.DNSStatusPending, CreatedAt: now}
 	st.NetPolicies["n1"] = model.NetPolicy{ID: "n1", TargetNodeID: "n1", Enabled: true, Rules: []model.NetRule{{ID: "r1", Action: model.NetRuleDeny, Direction: model.NetDirEgress, Protocol: model.NetProtoTCP, Ports: []int{1234}, Remote: model.NetEndpoint{Kind: model.NetRefAny}}}}
@@ -59,7 +59,7 @@ func TestBoltStateRoundTripBucketizedAndEncrypted(t *testing.T) {
 			t.Fatalf("plaintext secret leaked into bbolt file: %q", leak)
 		}
 	}
-	for _, plain := range []string{"admin", "node one", "cloudflare", "Google", "DMIT", "vless reality", "alice"} {
+	for _, plain := range []string{"admin", "node one", "cloudflare", "Google", "DOOR", "vless reality", "alice"} {
 		if !strings.Contains(disk, plain) {
 			t.Fatalf("expected non-secret field %q to remain inspectable in bucketized storage", plain)
 		}
@@ -909,7 +909,7 @@ func TestBoltStateRecordLevelSecretBucketsEncryptedAndRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := bs.UpsertMachineProfile(model.MachineProfile{
-		ID: "mp1", NodeID: "n1", Vendor: "DMIT", ConsoleURL: consoleURLPlain, DetailURL: detailURLPlain, CreatedAt: now,
+		ID: "mp1", NodeID: "n1", Vendor: "DOOR", ConsoleURL: consoleURLPlain, DetailURL: detailURLPlain, CreatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -971,7 +971,7 @@ func TestBoltStateRecordLevelSecretBucketsEncryptedAndRoundTrip(t *testing.T) {
 			t.Fatalf("secret leaked into bbolt file: %q", leak)
 		}
 	}
-	for _, plain := range []string{"Admin@Example.com", "automation", "cloudflare", "Google", "DMIT"} {
+	for _, plain := range []string{"Admin@Example.com", "automation", "cloudflare", "Google", "DOOR"} {
 		if !strings.Contains(disk, plain) {
 			t.Fatalf("expected non-secret field %q to remain readable", plain)
 		}

@@ -188,7 +188,7 @@ func TestNodeTaggedNoOfflineAlertStaysSilent(t *testing.T) {
 	cookies, csrf := loginSession(t, handler)
 	token := enrollAndBeat(t, handler, cookies, csrf, "n-laptop", "laptop")
 	res := doJSON(t, handler, http.MethodPost, "/api/nodes/update",
-		`{"node_id":"n-laptop","name":"laptop","tags":["cd","No-Offline-Alert"]}`, cookies, csrf)
+		`{"node_id":"n-laptop","name":"laptop","tags":["team-a","No-Offline-Alert"]}`, cookies, csrf)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("tag update: %d", res.StatusCode)
 	}
@@ -250,7 +250,7 @@ func TestNodeOfflineDelayTagWaitsItsOwnTime(t *testing.T) {
 	cookies, csrf := loginSession(t, handler)
 	token := enrollAndBeat(t, handler, cookies, csrf, "n-roam", "roam")
 	res := doJSON(t, handler, http.MethodPost, "/api/nodes/update",
-		`{"node_id":"n-roam","name":"roam","tags":["cd","offline-alert-after:3h"]}`, cookies, csrf)
+		`{"node_id":"n-roam","name":"roam","tags":["team-a","offline-alert-after:3h"]}`, cookies, csrf)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("tag update: %d", res.StatusCode)
 	}
@@ -282,7 +282,7 @@ func TestNodeOfflineDelayReadsTags(t *testing.T) {
 		pages bool
 	}{
 		{nil, nodeOfflineAlertAfter, true},
-		{[]string{"cd", "Mac"}, nodeOfflineAlertAfter, true},
+		{[]string{"team-a", "Mac"}, nodeOfflineAlertAfter, true},
 		{[]string{"offline-alert-after:3h"}, 3 * time.Hour, true},
 		{[]string{" Offline-Alert-After:45m "}, 45 * time.Minute, true},
 		{[]string{"offline-alert-after:2m"}, 2 * time.Minute, true},

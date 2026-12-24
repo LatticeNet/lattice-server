@@ -220,10 +220,7 @@ func List(ctx context.Context, host Host, visible func(nodeID string) bool, q Qu
 		r.all[i].offer(r.ledger)
 	}
 	for i := range r.absent {
-		r.absent[i].SignableReason = RefusedNotFound
-		if r.absent[i].BalanceReason == ReasonWithheld {
-			r.absent[i].SignableReason = ReasonWithheld
-		}
+		r.absent[i].withdraw()
 	}
 	report := Report{Services: []Service{}, Coverage: CoverageOf(nodes, r.snap), Baselines: baselinesOf(nodes, r), Pending: r.pending}
 	if q.Fleet {
@@ -270,7 +267,9 @@ type roster struct {
 	records map[string][]string // ids of the adopted records that name a service, by LedgerKey
 }
 
-func read(ctx context.Context, host Host, nodes []model.Node) (roster, error) {
+// read also takes the entities of more kinds into the snapshot. They change
+// nothing about the services.
+func read(ctx context.Context, host Host, nodes []model.Node, more ...string) (roster, error) {
 	ids := make([]string, 0, len(nodes))
 	for _, n := range nodes {
 		// Rows from before the node began to withhold them say nothing now.
@@ -278,7 +277,7 @@ func read(ctx context.Context, host Host, nodes []model.Node) (roster, error) {
 			ids = append(ids, n.ID)
 		}
 	}
-	snap, err := host.NodeSnapshot(ctx, ids, EntityKind)
+	snap, err := host.NodeSnapshot(ctx, ids, append([]string{EntityKind}, more...)...)
 	if err != nil {
 		return roster{}, fmt.Errorf("read services: %w", err)
 	}

@@ -53,11 +53,11 @@ func Cleanup(ctx context.Context, host Host, now time.Time, inUse map[string]boo
 	l := newLedger(now, nodes, snap)
 	items := []CleanupItem{}
 	for _, c := range l.certs {
-		if !c.known || c.used() || inUse[c.id] || c.left(now) >= -leftOverAge || !l.whole[[2]string{c.nodeID, sourceCerts}] {
+		if !c.Known || c.used() || inUse[c.ID] || c.left(now) >= -leftOverAge || !l.whole[[2]string{c.NodeID, services.SourceCerts}] {
 			continue
 		}
-		items = append(items, CleanupItem{Kind: CleanupCertificate, NodeID: c.nodeID, ID: c.id, Name: c.name,
-			Since: c.fact.NotAfter.UTC().Format(time.RFC3339), Detail: "expired, no use seen"})
+		items = append(items, CleanupItem{Kind: CleanupCertificate, NodeID: c.NodeID, ID: c.ID, Name: c.Name,
+			Since: c.NotAfter.UTC().Format(time.RFC3339), Detail: "expired, no use seen"})
 	}
 	for i := range l.services {
 		s := &l.services[i]

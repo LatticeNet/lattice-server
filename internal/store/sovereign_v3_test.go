@@ -24,27 +24,27 @@ func TestRekeyMalformedNodesAndAliasLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	badID := "[openjobs-curvtrail]-xz-can-nat"
-	goodID := "dmit-1"
+	badID := "[workshop-courier]-wk-can-nat"
+	goodID := "door-1"
 	if err := s.UpsertNode(model.Node{
 		ID:        badID,
 		Name:      badID,
 		TokenHash: "hash-bad",
-		Tags:      []string{"curvtrail", "nat"},
+		Tags:      []string{"courier", "nat"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UpsertNode(model.Node{
 		ID:        goodID,
-		Name:      "DMIT-1",
+		Name:      "DOOR-1",
 		TokenHash: "hash-good",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UpsertGroup(model.Group{
 		ID:      "grp_1",
-		Name:    "CurvTrail",
-		Slug:    "curvtrail",
+		Name:    "Courier",
+		Slug:    "courier",
 		Color:   "sky",
 		Members: []string{badID, goodID},
 	}); err != nil {
@@ -69,7 +69,7 @@ func TestRekeyMalformedNodesAndAliasLookup(t *testing.T) {
 	if res.OldID != badID || !sdkid.IsCanonical(res.NewID, sdkid.PrefixNode) {
 		t.Fatalf("unexpected rekey result: %+v", res)
 	}
-	if res.Slug != "openjobs-curvtrail-xz-can-nat" {
+	if res.Slug != "workshop-courier-wk-can-nat" {
 		t.Fatalf("unexpected normalized slug: %q", res.Slug)
 	}
 

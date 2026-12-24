@@ -12,7 +12,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/ddns/cffake"
 )
 
-const frontierCNAMEError = "frontier.nat.aaitr.roobli.org already has a CNAME record pointing to nat-us-28tz.aproxy.top; a name cannot hold both. Remove that record in Cloudflare or use another name."
+const fiberCNAMEError = "fiber.nat.cache.example.org already has a CNAME record pointing to nat-us-28tz.example.net; a name cannot hold both. Remove that record in Cloudflare or use another name."
 
 type ddnsSaveResponse struct {
 	ID            string   `json:"id"`
@@ -162,12 +162,12 @@ func TestDDNSOldProfileGetsDefaultComment(t *testing.T) {
 func TestDDNSCNAMEConflictIsAPlainLastError(t *testing.T) {
 	_, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	if err := st.UpsertNode(model.Node{ID: "n1", Name: "frontier", PublicIP: "203.0.113.42"}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "n1", Name: "fiber", PublicIP: "203.0.113.42"}); err != nil {
 		t.Fatal(err)
 	}
-	fake.Seed(cffake.Record{Type: "CNAME", Name: "frontier.nat.aaitr.roobli.org", Content: "nat-us-28tz.aproxy.top", TTL: 1})
+	fake.Seed(cffake.Record{Type: "CNAME", Name: "fiber.nat.cache.example.org", Content: "nat-us-28tz.example.net", TTL: 1})
 	code, made, raw := saveDDNS(t, handler,
-		`{"name":"frontier","node_id":"n1","provider":"cloudflare","domains":["frontier.nat.aaitr.roobli.org"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf)
+		`{"name":"fiber","node_id":"n1","provider":"cloudflare","domains":["fiber.nat.cache.example.org"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("create: %d %s", code, raw)
 	}
@@ -177,8 +177,8 @@ func TestDDNSCNAMEConflictIsAPlainLastError(t *testing.T) {
 		t.Fatalf("run now against a CNAME: %d, want 409", res.StatusCode)
 	}
 	views := listDDNS(t, handler, cookies)
-	if len(views) != 1 || views[0].LastError != frontierCNAMEError {
-		t.Fatalf("last_error\n got %+v\nwant %s", views, frontierCNAMEError)
+	if len(views) != 1 || views[0].LastError != fiberCNAMEError {
+		t.Fatalf("last_error\n got %+v\nwant %s", views, fiberCNAMEError)
 	}
 }
 
@@ -187,15 +187,15 @@ func TestDDNSCNAMEConflictIsAPlainLastError(t *testing.T) {
 func TestDDNSSaveWarnings(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	if err := st.UpsertNode(model.Node{ID: "n1", Name: "frontier", PublicIP: "203.0.113.43"}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "n1", Name: "fiber", PublicIP: "203.0.113.43"}); err != nil {
 		t.Fatal(err)
 	}
-	fake.Seed(cffake.Record{Type: "CNAME", Name: "frontier.nat.aaitr.roobli.org", Content: "nat-us-28tz.aproxy.top", TTL: 1})
-	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: "nat-us-28tz.aproxy.top",
+	fake.Seed(cffake.Record{Type: "CNAME", Name: "fiber.nat.cache.example.org", Content: "nat-us-28tz.example.net", TTL: 1})
+	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: "nat-us-28tz.example.net",
 		Nodes: []model.SingBoxNode{{Name: "in", Protocol: "vless", Port: "443"}}})
 
 	code, made, raw := saveDDNS(t, handler,
-		`{"name":"frontier","node_id":"n1","provider":"cloudflare","domains":["frontier.nat.aaitr.roobli.org","clean.example.com"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf)
+		`{"name":"fiber","node_id":"n1","provider":"cloudflare","domains":["fiber.nat.cache.example.org","clean.example.com"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("a warning must not refuse the save: %d %s", code, raw)
 	}
@@ -203,11 +203,11 @@ func TestDDNSSaveWarnings(t *testing.T) {
 		t.Fatalf("want a NAT and a CNAME warning, got %q", made.Warnings)
 	}
 	nat, cname := made.Warnings[0], made.Warnings[1]
-	if !strings.Contains(nat, "frontier is behind NAT and is reached through nat-us-28tz.aproxy.top") || !strings.Contains(nat, "only where its traffic leaves") {
+	if !strings.Contains(nat, "fiber is behind NAT and is reached through nat-us-28tz.example.net") || !strings.Contains(nat, "only where its traffic leaves") {
 		t.Fatalf("NAT warning: %q", nat)
 	}
-	if cname != frontierCNAMEError {
-		t.Fatalf("CNAME warning\n got %q\nwant %q", cname, frontierCNAMEError)
+	if cname != fiberCNAMEError {
+		t.Fatalf("CNAME warning\n got %q\nwant %q", cname, fiberCNAMEError)
 	}
 	if n := len(st.DDNSProfiles()); n != 1 {
 		t.Fatalf("profile not saved: %d", n)
@@ -221,14 +221,14 @@ func TestDDNSSaveWarnings(t *testing.T) {
 	// A direct node and a clean name: nothing to warn about.
 	setTestInventory(srv, nil)
 	code, _, raw = saveDDNS(t, handler,
-		`{"id":"`+made.ID+`","name":"frontier","node_id":"n1","provider":"cloudflare","domains":["clean.example.com"],"enable_ipv4":true}`, cookies, csrf)
+		`{"id":"`+made.ID+`","name":"fiber","node_id":"n1","provider":"cloudflare","domains":["clean.example.com"],"enable_ipv4":true}`, cookies, csrf)
 	if code != http.StatusOK || strings.Contains(raw, "warnings") {
 		t.Fatalf("clean save: %d %s", code, raw)
 	}
 
 	// A name outside every zone the credential can see is worth saying too.
 	code, warned, raw := saveDDNS(t, handler,
-		`{"id":"`+made.ID+`","name":"frontier","node_id":"n1","provider":"cloudflare","domains":["x.unknown.net"],"enable_ipv4":true}`, cookies, csrf)
+		`{"id":"`+made.ID+`","name":"fiber","node_id":"n1","provider":"cloudflare","domains":["x.unknown.net"],"enable_ipv4":true}`, cookies, csrf)
 	if code != http.StatusOK || len(warned.Warnings) != 1 || !strings.Contains(warned.Warnings[0], "could not read the existing records for x.unknown.net") {
 		t.Fatalf("unknown zone: %d %s", code, raw)
 	}

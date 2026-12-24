@@ -122,7 +122,7 @@ func ValidateHostname(name string) error {
 	}
 	labels := strings.Split(name, ".")
 	if len(labels) < 2 {
-		return fmt.Errorf("must be a fully qualified hostname such as nat-us-28tz.aproxy.top, not %q", name)
+		return fmt.Errorf("must be a fully qualified hostname such as nat-us-28tz.example.net, not %q", name)
 	}
 	for _, label := range labels {
 		if label == "" {

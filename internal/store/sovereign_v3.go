@@ -524,7 +524,7 @@ func slugInUseLocked(nodes map[string]model.Node, slug, ignoreID string) bool {
 }
 
 // RekeyMalformedNodes scans State.Nodes and atomically rekeys any node whose ID
-// fails sdkid.ValidNodeID (for instance "[openjobs-curvtrail]-xz-can-nat") into
+// fails sdkid.ValidNodeID (for instance "[workshop-courier]-wk-can-nat") into
 // a canonical node_<base32> ID while preserving its display name, normalized
 // slug, and NodeAliases entry.
 func (s *Store) RekeyMalformedNodes() ([]RekeyNodeResult, error) {

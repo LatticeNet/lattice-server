@@ -232,7 +232,7 @@ func (p Profile) RenderKnockRuleset() (string, error) {
 // RenderKnockdConf produces the knockd sequence definition.
 //
 // The sequence is UDP because a TCP knock does not survive the kernel's own
-// retransmission: a capture on gomami-hkg showed nine SYN retransmissions to a
+// retransmission: a capture on gate-hkg showed nine SYN retransmissions to a
 // single unanswered port, which advances knockd's state machine on the wrong
 // port and strands it at stage one forever.
 //

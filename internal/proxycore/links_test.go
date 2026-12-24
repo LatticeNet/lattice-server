@@ -45,7 +45,7 @@ func TestVLESSRealityLinksRenderPlainAndBase64Subscriptions(t *testing.T) {
 	if got := parsed.User.Username(); got != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("uuid = %q", got)
 	}
-	if parsed.Hostname() != "jp1.dns.roobli.org" || parsed.Port() != "443" {
+	if parsed.Hostname() != "jp1.dns.example.org" || parsed.Port() != "443" {
 		t.Fatalf("host/port = %s", parsed.Host)
 	}
 	q := parsed.Query()
@@ -135,7 +135,7 @@ func TestVLESSRealitySubscriptionFormatsRenderSingBoxAndClash(t *testing.T) {
 		t.Fatalf("outbounds len = %d, want 1", len(singBox.Outbounds))
 	}
 	out := singBox.Outbounds[0]
-	if out.Type != model.ProxyProtocolVLESS || out.Tag != "Node A - VLESS Reality 443" || out.Server != "jp1.dns.roobli.org" || out.ServerPort != 443 {
+	if out.Type != model.ProxyProtocolVLESS || out.Tag != "Node A - VLESS Reality 443" || out.Server != "jp1.dns.example.org" || out.ServerPort != 443 {
 		t.Fatalf("unexpected sing-box outbound: %+v", out)
 	}
 	if out.UUID != "11111111-1111-4111-8111-111111111111" || out.Flow != "xtls-rprx-vision" || out.Network != "tcp" {
@@ -156,7 +156,7 @@ func TestVLESSRealitySubscriptionFormatsRenderSingBoxAndClash(t *testing.T) {
 		`proxies:`,
 		`name: "Node A - VLESS Reality 443"`,
 		`type: vless`,
-		`server: "jp1.dns.roobli.org"`,
+		`server: "jp1.dns.example.org"`,
 		`port: 443`,
 		`uuid: "11111111-1111-4111-8111-111111111111"`,
 		`network: tcp`,
@@ -224,7 +224,7 @@ func TestVLESSRealityLinksIncludeAppliedXrayProfiles(t *testing.T) {
 	if len(warnings) != 0 || len(links) != 1 {
 		t.Fatalf("unexpected xray link render: links=%v warnings=%v", links, warnings)
 	}
-	if !strings.Contains(links[0], "vless://11111111-1111-4111-8111-111111111111@jp1.dns.roobli.org:443?") ||
+	if !strings.Contains(links[0], "vless://11111111-1111-4111-8111-111111111111@jp1.dns.example.org:443?") ||
 		!strings.Contains(links[0], "#Xray%20JP%20-%20VLESS%20Reality%20443") {
 		t.Fatalf("xray profile did not produce normal VLESS REALITY link: %s", links[0])
 	}

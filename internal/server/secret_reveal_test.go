@@ -259,7 +259,7 @@ func TestEveryRevealDoorAsksTheOneGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		create := doJSON(t, h.handler, http.MethodPost, "/api/machines",
-			`{"node_id":"node-a","vendor":"DMIT","console_url":"https://console.example.com/secret-9c1"}`, h.cookies, h.csrf)
+			`{"node_id":"node-a","vendor":"DOOR","console_url":"https://console.example.com/secret-9c1"}`, h.cookies, h.csrf)
 		var created machineView
 		if err := json.NewDecoder(create.Body).Decode(&created); err != nil {
 			t.Fatal(err)

@@ -38,7 +38,7 @@ const (
 )
 
 // goldenSubServer reproduces the shape of the one share that exists in
-// production: slug cd-self, a plugin source, no default format, enabled, no
+// production: slug team-a-self, a plugin source, no default format, enabled, no
 // expiry. Two extra shares cover the disabled and expired denials, and one core
 // proxy-user share covers renderShare's other branch.
 func goldenSubServer(t *testing.T) (*Server, *store.Store) {
@@ -53,7 +53,7 @@ func goldenSubServer(t *testing.T) (*Server, *store.Store) {
 	const subscriptionID = "imported-file-for-cdcd-self-use"
 
 	mustUpsertShare(t, st, model.SubscriptionShare{
-		ID: "share_golden", Slug: "cd-self", Token: goldenShareToken, Enabled: true,
+		ID: "share_golden", Slug: "team-a-self", Token: goldenShareToken, Enabled: true,
 		Source: model.ShareSource{Kind: model.ShareSourcePlugin, PluginID: pluginID, SubscriptionID: subscriptionID},
 	})
 	mustUpsertShare(t, st, model.SubscriptionShare{
@@ -107,7 +107,7 @@ type subWireCase struct {
 // subWireCases covers what a client, a prober and a plugin author can each reach:
 // the serving paths with every render parameter, and every denial shape.
 func subWireCases() []subWireCase {
-	ok := "/sub/cd-self/" + goldenShareToken
+	ok := "/sub/team-a-self/" + goldenShareToken
 	return []subWireCase{
 		{name: "bare", method: http.MethodGet, path: ok, ua: "Surge/2000"},
 		{name: "no user agent", method: http.MethodGet, path: ok},
@@ -122,7 +122,7 @@ func subWireCases() []subWireCase {
 		{name: "no flow", method: http.MethodGet, path: ok + "?noFlow=1", ua: "curl/8"},
 		{name: "other host", method: http.MethodGet, path: ok, ua: "curl/8", host: "somewhere.else.example"},
 
-		{name: "deny unknown token", method: http.MethodGet, path: "/sub/cd-self/" + strings.Repeat("z", 32), ua: "curl/8"},
+		{name: "deny unknown token", method: http.MethodGet, path: "/sub/team-a-self/" + strings.Repeat("z", 32), ua: "curl/8"},
 		{name: "deny wrong slug", method: http.MethodGet, path: "/sub/nope/" + goldenShareToken, ua: "curl/8"},
 		{name: "placeholder disabled", method: http.MethodGet, path: "/sub/off/" + goldenDisabledToken, ua: "curl/8"},
 		{name: "placeholder expired", method: http.MethodGet, path: "/sub/old/" + goldenExpiredToken, ua: "curl/8"},
@@ -133,7 +133,7 @@ func subWireCases() []subWireCase {
 		{name: "deny single segment", method: http.MethodGet, path: "/sub/" + goldenShareToken, ua: "curl/8"},
 		{name: "deny three segments", method: http.MethodGet, path: "/sub/a/b/c", ua: "curl/8"},
 		{name: "deny bare prefix", method: http.MethodGet, path: "/sub/", ua: "curl/8"},
-		{name: "deny uppercase slug", method: http.MethodGet, path: "/sub/CD-Self/" + goldenShareToken, ua: "curl/8"},
+		{name: "deny uppercase slug", method: http.MethodGet, path: "/sub/TEAM-A-Self/" + goldenShareToken, ua: "curl/8"},
 		{name: "deny traversal", method: http.MethodGet, path: "/sub/../" + goldenShareToken, ua: "curl/8"},
 		{name: "deny empty render", method: http.MethodGet, path: "/sub/core/" + goldenCoreToken, ua: "curl/8"},
 	}

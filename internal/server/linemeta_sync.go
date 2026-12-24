@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 	// lineMetaApplyScript / handleLineMetaTaskResult.
 	singBoxLineMetaPlugin     = "singbox-linemeta"
 	lineMetaApplyActionPrefix = "apply-metadata:"
+	lineMetaRetiredReason     = "nothing left to change: the last approved line metadata plan of this node says the same"
 )
 
 func lineMetaSHA(payload []byte) string {
@@ -48,6 +50,28 @@ func lineMetaSemanticSHA(payload []byte) string {
 	}
 	sum := sha256.Sum256(semantic)
 	return hex.EncodeToString(sum[:])
+}
+
+// lineMetaContentSHA is lineMetaSemanticSHA without the downstream_node labels.
+// The discovery path compares plans by it, so a plan that would change only a
+// label is not worth filing.
+func lineMetaContentSHA(payload []byte) string {
+	var doc map[string]any
+	if json.Unmarshal(payload, &doc) != nil {
+		return lineMetaSemanticSHA(payload)
+	}
+	inbounds, _ := doc["inbounds"].([]any)
+	for _, entry := range inbounds {
+		inbound, _ := entry.(map[string]any)
+		if chain, ok := inbound["chain"].(map[string]any); ok {
+			delete(chain, "downstream_node")
+		}
+	}
+	normalized, err := json.Marshal(doc)
+	if err != nil {
+		return lineMetaSemanticSHA(payload)
+	}
+	return lineMetaSemanticSHA(normalized)
 }
 
 // vpnCoreLinesSyncMetadata queues one sidecar apply for review. It is
@@ -81,28 +105,17 @@ func (s *Server) queueLineMetaSync(p principal, nodeID string) ([]byte, error) {
 // write guarantees at most one pending metadata approval per node even when a
 // manual sync races discovery.
 func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, error) {
-	payload, err := s.renderLineMetadataJSON(nodeID)
+	doc, err := s.renderLineMetadataDoc(nodeID)
 	if err != nil {
 		return nil, err
 	}
-	action := lineMetaApplyActionPrefix + lineMetaSHA(payload)
-	semanticSHA := lineMetaSemanticSHA(payload)
-	var pending *model.Approval
-	// The newest plan this node actually has on disk. It is what decides whether
+	approvals := s.store.Approvals()
+	// The plan this node has on disk, or will have. It is what decides whether
 	// a fresh render is worth an operator's attention at all.
-	var applied *model.Approval
-	for _, ap := range s.store.Approvals() {
-		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
-			continue
-		}
-		if ap.Status == model.ApprovalApplied {
-			if applied == nil || ap.UpdatedAt.After(applied.UpdatedAt) {
-				candidate := ap
-				applied = &candidate
-			}
-			continue
-		}
-		if ap.Status != model.ApprovalPending {
+	last := s.lastLineMetaPlan(approvals, nodeID)
+	var pending *model.Approval
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID || ap.Status != model.ApprovalPending {
 			continue
 		}
 		if pending == nil {
@@ -117,49 +130,98 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 			return nil, fmt.Errorf("reject superseded linemeta approval %s: %w", ap.ID, err)
 		}
 	}
+	// A manual sync renders the fleet as it is known now and compares every
+	// field. Discovery runs while the nodes report one after the other, so its
+	// plan must not depend on which of them already have.
+	automatic := p.ActorID == systemActorID
+	contentSHA := lineMetaSemanticSHA
+	if automatic {
+		contentSHA = lineMetaContentSHA
+		s.nameLineMetaExits(&doc, last)
+	}
+	payload, err := doc.encode()
+	if err != nil {
+		return nil, err
+	}
+	action := lineMetaApplyActionPrefix + lineMetaSHA(payload)
+	freshSHA := contentSHA(payload)
+	if automatic && pending != nil && last != nil && contentSHA([]byte(pending.Plan)) == contentSHA([]byte(last.Plan)) {
+		if pending, err = s.retireLineMetaPlan(*pending); err != nil {
+			return nil, err
+		}
+	}
 	// A plan that would erase something the box already has is never worth
-	// filing, whatever produced it. The render resolves downstream_node from a
-	// fleet-wide walk of every node's lines, so a render that runs before the
-	// other nodes have posted their inventory names no downstream at all, and
-	// the resulting plan is strictly worse than the one already applied.
-	// Approving it would write the loss to the box.
+	// filing, whatever produced it. An inventory posted while the node could
+	// not read its own sidecar has no downstream_line_uuid, and a manual sync
+	// that runs before the exits have posted names no downstream_node; either
+	// plan is strictly worse than the one already applied. Approving it would
+	// write the loss to the box.
 	//
 	// The guard is deliberately here rather than at the render. "Is the fleet
 	// view complete" cannot be decided: no node can be proven to have finished
 	// posting. "Is this plan strictly worse than what is on the box" is decided
-	// from the applied approval already loaded above, and it holds against every
+	// from the last plan already loaded above, and it holds against every
 	// cause of loss rather than the one cause we happen to have diagnosed.
 	//
 	// Refusing is safe on both call sites. The discovery path leaves its
 	// fingerprint uncommitted, so the next inventory post retries with a
 	// warmer view, and logs the refusal once per change rather than per retry;
 	// the operator path gets told which field would have gone.
-	if applied != nil {
-		if lost := lineMetaPlanRegression([]byte(applied.Plan), payload); lost != "" {
+	if last != nil {
+		if lost := lineMetaPlanRegression([]byte(last.Plan), payload); lost != "" {
 			return nil, &lineMetaRegressionError{nodeID: nodeID, lost: lost}
 		}
 	}
-	if pending != nil {
-		queued := lineMetaSemanticSHA([]byte(pending.Plan)) != semanticSHA
-		if !queued {
-			// Keep the already-reviewed bytes when only updated_at changed.
-			payload = []byte(pending.Plan)
-			action = pending.Action
+	// Nothing to change on the node: the render is the last plan.
+	settled := automatic && last != nil && contentSHA([]byte(last.Plan)) == freshSHA
+	if settled && pending != nil {
+		if pending, err = s.retireLineMetaPlan(*pending); err != nil {
+			return nil, err
 		}
-		pending.Action = action
-		pending.Plan = string(payload)
-		pending.ActorID = p.ActorID
-		pending.Reason = ""
-		pending.UpdatedAt = s.now().UTC()
+	}
+	if pending != nil {
+		changed := contentSHA([]byte(pending.Plan)) != freshSHA
+		// The guard above saw the fresh render. The waiting bytes can still lack
+		// a label the last plan has.
+		worse := last != nil && lineMetaPlanRegression([]byte(last.Plan), []byte(pending.Plan)) != ""
 		// Re-persist even an identical pending record. A previous Save may have
 		// failed after mutating the in-memory store, and retry must make it durable.
-		if err := s.store.UpsertApproval(*pending); err != nil {
+		stored, ok, err := s.store.MutateApproval(pending.ID, func(ap *model.Approval) bool {
+			if ap.Status != model.ApprovalPending {
+				return false
+			}
+			// Keep the already-reviewed bytes when the content is the same.
+			if changed || worse {
+				ap.Action, ap.Plan = action, string(payload)
+			}
+			if changed {
+				ap.ApprovedBy = "" // nobody has decided on this content
+			}
+			// Discovery takes a plan over only to change the node. An identical
+			// one keeps its requester and the reason of a failed run, and an
+			// operator's request to push the last plan again stays theirs.
+			if !automatic || changed {
+				ap.Reason = ""
+			}
+			if !automatic || (changed && !settled) {
+				ap.ActorID = p.ActorID
+			}
+			ap.UpdatedAt = time.Time{}
+			return true
+		})
+		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("linemeta approval %s was decided during the sync", pending.ID)
+		}
+		if automatic && lineMetaPlanUndecided(stored) {
+			stored = s.evaluateApprovalAutoRules(context.Background(), stored)
 		}
 		return json.Marshal(struct {
 			Approval model.Approval `json:"approval"`
 			Queued   bool           `json:"queued"`
-		}{Approval: *pending, Queued: queued})
+		}{Approval: stored, Queued: changed})
 	}
 	// Nothing is pending, so this render would open a fresh review. Only do that
 	// when it would actually change the box.
@@ -177,11 +239,19 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	// a sync may be repairing a box whose sidecar drifted from what the control
 	// plane believes it applied, and answering "nothing to do" would take that
 	// repair away.
-	if p.ActorID == systemActorID && applied != nil && lineMetaSemanticSHA([]byte(applied.Plan)) == semanticSHA {
+	if settled {
 		return json.Marshal(struct {
 			Approval model.Approval `json:"approval"`
 			Queued   bool           `json:"queued"`
-		}{Approval: *applied, Queued: false})
+		}{Approval: *last, Queued: false})
+	}
+	if automatic {
+		if rejected := s.rejectedLineMetaPlan(approvals, nodeID, freshSHA); rejected != nil {
+			return json.Marshal(struct {
+				Approval model.Approval `json:"approval"`
+				Queued   bool           `json:"queued"`
+			}{Approval: *rejected, Queued: false})
+		}
 	}
 	now := s.now().UTC()
 	approval := model.Approval{
@@ -208,6 +278,122 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 		Approval model.Approval `json:"approval"`
 		Queued   bool           `json:"queued"`
 	}{Approval: approval, Queued: true})
+}
+
+// lineMetaPlanUndecided reports whether discovery filed the pending plan and
+// neither a rule nor a person has approved it yet. A plan that was approved and
+// failed on the node is pending too, and waits for a person.
+func lineMetaPlanUndecided(ap model.Approval) bool {
+	return ap.Status == model.ApprovalPending && ap.ActorID == systemActorID && ap.ApprovedBy == ""
+}
+
+// retireLineMetaPlan rejects a pending plan of discovery that has nothing left
+// to change on the node, and returns the plan that is still pending: nil, or
+// the one passed in when a person asked for it, since that is how a node whose
+// file drifted is written again.
+func (s *Server) retireLineMetaPlan(pending model.Approval) (*model.Approval, error) {
+	if pending.ActorID != systemActorID {
+		return &pending, nil
+	}
+	_, retired, err := s.store.MutateApproval(pending.ID, func(ap *model.Approval) bool {
+		if ap.Status != model.ApprovalPending {
+			return false
+		}
+		ap.Status = model.ApprovalRejected
+		ap.Reason = lineMetaRetiredReason
+		ap.UpdatedAt = time.Time{}
+		return true
+	})
+	if err != nil {
+		return nil, fmt.Errorf("retire linemeta approval %s: %w", pending.ID, err)
+	}
+	if !retired {
+		return nil, fmt.Errorf("linemeta approval %s was decided during the sync", pending.ID)
+	}
+	s.logger.Printf("linemeta: retired approval %s for %s: %s", pending.ID, pending.NodeID, lineMetaRetiredReason)
+	return nil, nil
+}
+
+// rejectedLineMetaPlan returns the plan of this content that a person rejected,
+// or nil when there is none or the node has been given a plan of other content
+// since. Discovery files nothing while it holds; a manual sync still does. The
+// store records a rejection only when a principal made it, so a plan the server
+// retired is not one.
+func (s *Server) rejectedLineMetaPlan(approvals []model.Approval, nodeID, contentSHA string) *model.Approval {
+	var rejected *model.Approval
+	var rejectedAt, otherAt time.Time
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
+			continue
+		}
+		if lineMetaContentSHA([]byte(ap.Plan)) != contentSHA {
+			if ap.CreatedAt.After(otherAt) {
+				otherAt = ap.CreatedAt
+			}
+			continue
+		}
+		if ap.Status != model.ApprovalRejected {
+			continue
+		}
+		if record, ok := s.store.ApprovalRejection(ap.ID); ok && record.At.After(rejectedAt) {
+			rejected, rejectedAt = &ap, record.At
+		}
+	}
+	if otherAt.After(rejectedAt) {
+		return nil
+	}
+	return rejected
+}
+
+// lineMetaPlanAwaitsRule reports whether the node has an undecided plan that an
+// auto-approve rule matches and did not approve, because of its daily cap or a
+// refusal of the decision path.
+func (s *Server) lineMetaPlanAwaitsRule(nodeID string) bool {
+	return slices.ContainsFunc(s.store.OpenPluginApprovals(singBoxLineMetaPlugin)[nodeID], func(ap model.Approval) bool {
+		return lineMetaPlanUndecided(ap) &&
+			slices.ContainsFunc(s.approvalAutoRules, func(rule approvalAutoRule) bool { return rule.matches(ap) })
+	})
+}
+
+// lastLineMetaPlan returns the plan the node will have once everything already
+// approved has run: the newest approved plan whose task is still to run, else
+// the newest of the others. An approved plan without a queued, leased or
+// finished task never reached the node and does not count.
+func (s *Server) lastLineMetaPlan(approvals []model.Approval, nodeID string) *model.Approval {
+	var last *model.Approval
+	lastToRun := false
+	var taskStatus map[string]string // approval id -> status of its newest task
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
+			continue
+		}
+		toRun := false
+		switch ap.Status {
+		case model.ApprovalApplied:
+		case model.ApprovalApproved:
+			if taskStatus == nil {
+				taskStatus = map[string]string{}
+				for _, task := range s.store.Tasks() { // newest first
+					if _, seen := taskStatus[task.ApprovalID]; !seen {
+						taskStatus[task.ApprovalID] = task.Status
+					}
+				}
+			}
+			switch taskStatus[ap.ID] {
+			case model.TaskQueued, model.TaskLeased:
+				toRun = true
+			case model.TaskFinished:
+			default:
+				continue
+			}
+		default:
+			continue
+		}
+		if last == nil || (toRun && !lastToRun) || (toRun == lastToRun && ap.UpdatedAt.After(last.UpdatedAt)) {
+			last, lastToRun = &ap, toRun
+		}
+	}
+	return last
 }
 
 // lineMetaPlanRegression reports what a fresh plan would take away from the
@@ -271,7 +457,8 @@ func lineMetaPlanRegression(applied, fresh []byte) string {
 // discovered line set changed since the last queued report (tracked by its own
 // fingerprint map, independent of the 6h audit throttle). Queueing is
 // system-actor, idempotent, and still requires operator approval — discovery
-// itself never mutates a node.
+// itself never mutates a node. A plan a rule left waiting is looked at again on
+// the first post of the next UTC day, when the daily caps start over.
 func (s *Server) maybeQueueLineMetaSyncOnDiscovery(nodeID string, inv model.SingBoxInventory) {
 	if len(inv.Nodes) == 0 || inv.Status == "error" {
 		return
@@ -282,8 +469,8 @@ func (s *Server) maybeQueueLineMetaSyncOnDiscovery(nodeID string, inv model.Sing
 	if s.linemetaSyncFP == nil {
 		s.linemetaSyncFP = map[string]string{}
 	}
-	prev, seen := s.linemetaSyncFP[nodeID]
-	if seen && prev == fingerprint {
+	waitingToday := fingerprint + "@" + s.now().UTC().Format(time.DateOnly)
+	if prev := s.linemetaSyncFP[nodeID]; prev == fingerprint || prev == waitingToday {
 		return // unchanged inventory: nothing new to describe on-box
 	}
 	if _, err := s.queueLineMetaSyncLocked(principal{Principal: rbac.Principal{ActorID: systemActorID}}, nodeID); err != nil {
@@ -301,6 +488,9 @@ func (s *Server) maybeQueueLineMetaSyncOnDiscovery(nodeID string, inv model.Sing
 	}
 	// Commit only after UpsertApproval succeeded. A persistence failure leaves
 	// the fingerprint unchanged so the next discovery can retry.
+	if s.lineMetaPlanAwaitsRule(nodeID) {
+		fingerprint = waitingToday
+	}
 	s.linemetaSyncFP[nodeID] = fingerprint
 }
 
@@ -358,8 +548,8 @@ func (s *Server) logLineMetaRefusalLocked(nodeID string, refusal *lineMetaRegres
 	s.linemetaRefusals[nodeID] = lineMetaRefusalLog{lost: refusal.lost, loggedAt: now}
 }
 
-// forgetLineMetaSync drops a deleted node's discovery fingerprint and its
-// refusal log entry.
+// forgetLineMetaSync drops a node's discovery fingerprint and its refusal log
+// entry, for a node that is deleted or that the next post must compare again.
 func (s *Server) forgetLineMetaSync(nodeID string) {
 	s.linemetaSyncMu.Lock()
 	defer s.linemetaSyncMu.Unlock()
@@ -406,6 +596,9 @@ func (s *Server) handleLineMetaTaskResult(r *http.Request, approval model.Approv
 		if err := s.store.UpsertApproval(approval); err != nil {
 			return fmt.Errorf("return failed linemeta approval to pending: %w", err)
 		}
+		// A newer plan may have been approved since this one: let the next post
+		// decide whether it is still worth a review.
+		s.forgetLineMetaSync(approval.NodeID)
 		s.recordRequestAudit(r, model.AuditEvent{
 			ID: id.New("audit"), NodeID: approval.NodeID, Action: "linemeta.sync.failed",
 			Decision: "deny", Reason: reason, Metadata: metadata,

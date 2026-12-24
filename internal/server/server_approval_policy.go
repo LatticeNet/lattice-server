@@ -19,6 +19,9 @@ import (
 // countable for the per-rule daily cap.
 const approvalPolicyActorPrefix = "policy:"
 
+// approvalAutoApproveAction is the audit action of one decision of a rule.
+const approvalAutoApproveAction = "approval.auto_approve"
+
 // approvalAutoRule is one operator-configured auto-approve rule. Rules are
 // opt-in (empty config = fully manual approvals) and match freshly submitted
 // pending approvals; the first matching rule wins.
@@ -101,8 +104,9 @@ func (r approvalAutoRule) matches(a model.Approval) bool {
 // it. It returns the approval as stored after evaluation so HTTP callers
 // answer the terminal state (e.g. already auto-approved) instead of the
 // pre-evaluation pending one. Status transitions of existing approvals
-// (approve/reject/dismiss/apply) keep calling store.UpsertApproval directly —
-// policies only ever act on fresh pending submissions.
+// (approve/reject/dismiss/apply) keep calling store.UpsertApproval directly.
+// The one pending approval policies see again is a line metadata plan of
+// discovery that is replaced in place or waits for a rule (linemeta_sync.go).
 func (s *Server) submitApproval(ctx context.Context, a model.Approval) (model.Approval, error) {
 	if err := s.store.UpsertApproval(a); err != nil {
 		return model.Approval{}, err
@@ -117,7 +121,7 @@ func (s *Server) submitApproval(ctx context.Context, a model.Approval) (model.Ap
 }
 
 // evaluateApprovalAutoRules runs the first matching auto-approve rule against
-// a freshly submitted approval. With no rules configured (the default) it is
+// a pending approval. With no rules configured (the default) it is
 // a pure pass-through, so an unconfigured server behaves exactly as before.
 func (s *Server) evaluateApprovalAutoRules(ctx context.Context, a model.Approval) model.Approval {
 	if a.Status != model.ApprovalPending || len(s.approvalAutoRules) == 0 {
@@ -143,7 +147,15 @@ func (s *Server) evaluateApprovalAutoRules(ctx context.Context, a model.Approval
 // pending for a human; a policy engine must never lose a submitted plan.
 func (s *Server) applyApprovalAutoRule(ctx context.Context, a model.Approval, rule approvalAutoRule) model.Approval {
 	actor := approvalPolicyActorPrefix + rule.Name
-	if rule.DailyCap > 0 && s.countPolicyApprovalsToday(actor, s.now()) >= rule.DailyCap {
+	decided := 0
+	if rule.DailyCap > 0 {
+		var err error
+		if decided, err = s.countPolicyApprovalsToday(actor, s.now()); err != nil {
+			s.logger.Printf("approval auto-approve policy %q left approval %s pending: count today's approvals: %v", rule.Name, a.ID, err)
+			return a
+		}
+	}
+	if rule.DailyCap > 0 && decided >= rule.DailyCap {
 		s.recordAudit(model.AuditEvent{
 			ID:       id.New("audit"),
 			NodeID:   a.NodeID,
@@ -177,31 +189,41 @@ func (s *Server) applyApprovalAutoRule(ctx context.Context, a model.Approval, ru
 	// by ApprovedBy instead.
 	s.recordAudit(model.AuditEvent{
 		ID:       id.New("audit"),
+		At:       s.now().UTC(), // the daily cap counts this event by its day
 		NodeID:   updated.NodeID,
 		ActorID:  actor,
-		Action:   "approval.auto_approve",
+		Action:   approvalAutoApproveAction,
 		Scope:    approvalDecisionAuditScope(updated),
 		Metadata: map[string]string{"policy": rule.Name, "approval_id": updated.ID, "queued": fmt.Sprintf("%t", rule.Queue)},
 	})
 	return updated
 }
 
-// countPolicyApprovalsToday counts approvals the policy actor already decided
-// on the same UTC day as now. Decisions are attributed by ApprovedBy — ActorID
-// stays with the plan's creator. It is an O(N) scan over the approvals table;
-// acceptable at the current scale of tens of approvals, and worth revisiting
-// only if approval volume grows substantially.
-func (s *Server) countPolicyApprovalsToday(actor string, now time.Time) int {
-	year, month, day := now.UTC().Date()
+// countPolicyApprovalsToday counts the approvals the policy actor decided on
+// the UTC day of now. An approval can be decided on a later day than it was
+// created, so the decisions are counted by their audit events. The walk goes
+// from the newest back a day past midnight, since the log is in append order
+// and an event can carry an earlier time than the one appended before it. An
+// approval created today whose event is missing counts
+// too: a failed audit append must not widen the cap. Decisions are attributed
+// by ApprovedBy, since ActorID stays with the plan's creator.
+func (s *Server) countPolicyApprovalsToday(actor string, now time.Time) (int, error) {
+	midnight := now.UTC().Truncate(24 * time.Hour)
 	count := 0
-	for _, a := range s.store.Approvals() {
-		if a.ApprovedBy != actor {
-			continue
+	audited := map[string]bool{}
+	if err := s.store.ScanAuditEventsDesc(func(ev model.AuditEvent) bool {
+		if ev.Action == approvalAutoApproveAction && ev.ActorID == actor && !ev.At.Before(midnight) {
+			count++
+			audited[ev.Metadata["approval_id"]] = true
 		}
-		ay, am, ad := a.CreatedAt.UTC().Date()
-		if ay == year && am == month && ad == day {
+		return !ev.At.Before(midnight.Add(-24 * time.Hour))
+	}); err != nil {
+		return 0, err
+	}
+	for _, a := range s.store.Approvals() {
+		if a.ApprovedBy == actor && !audited[a.ID] && a.CreatedAt.UTC().Truncate(24*time.Hour).Equal(midnight) {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }

@@ -38,7 +38,7 @@ func sshGuardPlanBody(nodeID string, extra map[string]any) string {
 	body := map[string]any{
 		"node_id":      nodeID,
 		"ssh_port":     58394,
-		"mgmt_sources": []string{"154.17.12.165"},
+		"mgmt_sources": []string{"192.0.2.103"},
 	}
 	for k, v := range extra {
 		body[k] = v

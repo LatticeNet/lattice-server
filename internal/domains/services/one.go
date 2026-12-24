@@ -58,7 +58,7 @@ const (
 	relForwardsTo = "forwards_to"
 
 	// handshakeWithin is how old the answers of the listeners may be when an agent
-	// reports them. It repeats the last ones in every report.
+	// reports them without their time. It repeats the last ones in every report.
 	handshakeWithin = 6 * time.Hour
 
 	maxPaths  = 200
@@ -92,7 +92,8 @@ type Hop struct {
 	How    string     `json:"how,omitempty"`
 	At     *time.Time `json:"at,omitempty"`
 	Reason string     `json:"reason,omitempty"`
-	// WithinS is set for a handshake, which happened at most that long before At.
+	// WithinS is set for a handshake, which happened at most that long before At. It
+	// is absent when that is less than a second.
 	WithinS int `json:"within_s,omitempty"`
 
 	// For a name that was read from Cloudflare. Wildcard is the record that answers
@@ -659,12 +660,12 @@ func (n *neighbours) certificates(s *Service, paths []Path, certs Certificates, 
 		byID[c.ID] = c
 	}
 	out := CertSection{}
-	add := func(c Certificate, from string, port int, still *bool, at time.Time) {
+	add := func(c Certificate, from string, port int, still *bool, at time.Time, within time.Duration) {
 		if !concerns(from, c, port) {
 			return
 		}
 		use := CertUse{ID: c.ID, Renewal: CertRenewal{Manager: c.Manager, Scheduled: c.Scheduled}, UsedBy: from, Port: port,
-			Current: still, How: HowSeen, At: at, WithinS: int(handshakeWithin.Seconds())}
+			Current: still, How: HowSeen, At: at, WithinS: int(within.Seconds())}
 		if c.Known {
 			use.Names, use.NotAfter = c.Names(), &c.NotAfter
 		}
@@ -681,12 +682,13 @@ func (n *neighbours) certificates(s *Service, paths []Path, certs Certificates, 
 		if v, err := strconv.ParseBool(e.Attrs["current"]); err == nil {
 			still = &v
 		}
-		add(c, e.From, port, still, e.ObservedAt)
+		at, within := handshake(e)
+		add(c, e.From, port, still, at, within)
 	}
 	for _, c := range certs.List {
 		if !used[c.ID] {
 			for _, from := range earlier[c.ID].By {
-				add(c, from, 0, nil, earlier[c.ID].At)
+				add(c, from, 0, nil, earlier[c.ID].At, handshakeWithin)
 			}
 		}
 	}

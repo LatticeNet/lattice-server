@@ -114,6 +114,7 @@ type testCert struct {
 	consumers     string   // JSON of tls.consumers, which agents no longer send
 	servedBy      []string // service ids after "service:<node>/"
 	unreadable    bool     // its file gave no tls.cert
+	at, within    string   // of the handshakes, from an agent that sends them
 }
 
 // postCerts returns the hash of the batch, which is all an agent sends while
@@ -137,7 +138,11 @@ func (f *attentionFixture) postCerts(nodeID string) (hash string) {
 			b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(c.consumers)})
 		}
 		for _, from := range c.servedBy {
-			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: map[string]string{"how": "handshake", "current": "true"}})
+			attrs := map[string]string{"how": "handshake", "current": "true"}
+			if c.at != "" {
+				attrs["at"], attrs["within_s"] = c.at, c.within
+			}
+			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: attrs})
 		}
 	}
 	if f.shortCertFacts {

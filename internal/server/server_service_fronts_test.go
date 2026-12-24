@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
@@ -245,6 +246,30 @@ func TestTheFirewallAndTheHostPortsOfAContainer(t *testing.T) {
 		}
 		if text := strings.Join(got, ", "); text != c.want {
 			t.Errorf("%s: %q, want %q", c.what, text, c.want)
+		}
+	}
+}
+
+func TestTheTimeOfAHandshakeOnThePage(t *testing.T) {
+	f := newPageFixture(t)
+	page, _ := f.page(pageNginx)
+	for _, c := range page.Certificates.Items {
+		if c.WithinS != 21600 {
+			t.Errorf("from an older agent: %+v", c)
+		}
+	}
+	at := f.clock.now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	for i := range f.certs["node-a"] {
+		f.certs["node-a"][i].at, f.certs["node-a"][i].within = at.Format(time.RFC3339), "20"
+	}
+	f.minutes(2)
+	page, _ = f.page(pageNginx)
+	if len(page.Certificates.Items) != 2 {
+		t.Fatalf("certificates = %+v", page.Certificates)
+	}
+	for _, c := range page.Certificates.Items {
+		if !c.At.Equal(at) || c.WithinS != 20 {
+			t.Errorf("at %s within %d, want %s", c.At, c.WithinS, at)
 		}
 	}
 }

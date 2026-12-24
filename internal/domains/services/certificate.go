@@ -3,6 +3,7 @@ package services
 import (
 	"cmp"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -118,6 +119,23 @@ func CertificatesOf(snap graph.NodeSnapshot) Certificates {
 		}
 	}
 	return out
+}
+
+// handshake is when a service presented the certificate of a secured_by edge: at
+// most within before at. An agent repeats what its last round of handshakes showed
+// in every report, and one that does not say when that was leaves it open for as
+// long as a round is good for.
+func handshake(e graph.EdgeRecord) (at time.Time, within time.Duration) {
+	at, err := time.Parse(time.RFC3339, e.Attrs["at"])
+	seconds, errWithin := strconv.Atoi(cmp.Or(e.Attrs["within_s"], "0"))
+	if err != nil || errWithin != nil || seconds < 0 {
+		return e.ObservedAt, handshakeWithin
+	}
+	// The clock of the machine can be ahead. Nothing happened after its report.
+	if at = at.UTC(); at.After(e.ObservedAt) {
+		at = e.ObservedAt
+	}
+	return at, time.Duration(seconds) * time.Second
 }
 
 // EarlierUse are the services that presented a certificate in a report before the

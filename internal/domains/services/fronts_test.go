@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/graph"
 )
@@ -277,6 +278,39 @@ func TestWhoConnectsToWhom(t *testing.T) {
 	// A connection is no rule: it leads no name to a service.
 	if g := h.ground(t); g.Behind("service:n/systemd/db.service") {
 		t.Error("a connection counts as a front")
+	}
+}
+
+func TestTheTimeOfAHandshake(t *testing.T) {
+	for _, c := range []struct {
+		what, at, within string
+		want             time.Time
+		seconds          int
+	}{
+		{"an older agent", "", "", oneNow, 21600},
+		{"a round of 20 seconds", "2026-12-24T07:30:00Z", "20", oneNow.Add(-90 * time.Minute), 20},
+		{"another zone", "2026-12-24T08:30:00+01:00", "20", oneNow.Add(-90 * time.Minute), 20},
+		{"no duration", "2026-12-24T07:30:00Z", "", oneNow.Add(-90 * time.Minute), 0},
+		{"a clock that is ahead", "2026-12-24T12:00:00Z", "20", oneNow, 20},
+		{"no time", "yesterday", "20", oneNow, 21600},
+		{"no number", "2026-12-24T07:30:00Z", "-5", oneNow, 21600},
+	} {
+		e := graph.EdgeRecord{From: "service:n/systemd/app.service", Rel: RelSecuredBy, To: "cert:n/lineage/certbot/x", ObservedAt: oneNow, Attrs: map[string]string{"port": "443", "current": "true"}}
+		if c.at != "" {
+			e.Attrs["at"] = c.at
+		}
+		if c.within != "" {
+			e.Attrs["within_s"] = c.within
+		}
+		h := oneHost{units: []string{"app.service"}, ports: map[string]string{"app.service": `"tcp/0.0.0.0:443"`}, certs: []graph.EdgeRecord{e}}
+		items := h.one(t, "app.service").Certificates.Items
+		if len(items) != 1 || !items[0].At.Equal(c.want) || items[0].WithinS != c.seconds {
+			t.Errorf("%s: %+v", c.what, items)
+		}
+		on := h.ground(t).Named("n", "a.example.org", recordA)
+		if hop := on[0].Hops[0]; on[0].End != HopService || !hop.At.Equal(c.want) || hop.WithinS != c.seconds {
+			t.Errorf("%s: hop %+v", c.what, hop)
+		}
 	}
 }
 

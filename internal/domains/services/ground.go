@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -160,13 +161,13 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 			byID[c.ID] = c
 		}
 	}
-	add := func(c Certificate, from string, port int, use EarlierUse) {
+	add := func(c Certificate, from string, port int, when time.Time, within time.Duration) {
 		row := g.n.rows[from]
 		if row == nil || g.nodes[row.NodeID] == nil {
 			return
 		}
 		h := g.n.hop(from)
-		h.How, h.At, h.WithinS = HowSeen, &use.At, int(handshakeWithin.Seconds())
+		h.How, h.At, h.WithinS = HowSeen, &when, int(within.Seconds())
 		at := g.nodes[row.NodeID]
 		at.uses = append(at.uses, presented{names: c.Names(), hop: h, port: port})
 	}
@@ -174,13 +175,14 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 		if c, listed := byID[e.To]; listed && e.Rel == RelSecuredBy {
 			used[c.ID] = true
 			port, _ := strconv.Atoi(e.Attrs["port"])
-			add(c, e.From, port, EarlierUse{At: e.ObservedAt})
+			when, within := handshake(e)
+			add(c, e.From, port, when, within)
 		}
 	}
 	for id, c := range byID {
 		if !used[id] {
 			for _, from := range earlier[id].By {
-				add(c, from, 0, earlier[id])
+				add(c, from, 0, earlier[id].At, handshakeWithin)
 			}
 		}
 	}

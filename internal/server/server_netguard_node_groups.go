@@ -357,7 +357,7 @@ func (s *Server) handleNetGuardNodeGroupPlan(w http.ResponseWriter, r *http.Requ
 		for _, d := range derivedNow {
 			node.Order = append(node.Order, planGroup(d))
 		}
-		plans = append(plans, store.GuardPlan{Binding: planned, Approval: approval})
+		plans = append(plans, store.GuardPlan{Binding: planned, Approval: s.attributeToken(p, approval)})
 		affected = append(affected, node)
 		if s.nodeGroupPlanHook != nil {
 			s.nodeGroupPlanHook(nodeID)

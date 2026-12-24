@@ -26,13 +26,16 @@ type approvalView struct {
 	// is nearly all of the bytes; the per-id read and the decision responses
 	// always carry it. PlanSHA256 is always present so a client can tell a
 	// plan changed, and can bind an approve call to it, without the body.
-	Plan       string    `json:"plan,omitempty"`
-	PlanSHA256 string    `json:"plan_sha256"`
-	Status     string    `json:"status"`
-	Reason     string    `json:"reason,omitempty"`
-	Stale      bool      `json:"stale,omitempty"`
-	StaleCode  string    `json:"stale_code,omitempty"`
-	ActorID    string    `json:"actor_id"`
+	Plan       string `json:"plan,omitempty"`
+	PlanSHA256 string `json:"plan_sha256"`
+	Status     string `json:"status"`
+	Reason     string `json:"reason,omitempty"`
+	Stale      bool   `json:"stale,omitempty"`
+	StaleCode  string `json:"stale_code,omitempty"`
+	ActorID    string `json:"actor_id"`
+	// TokenID and TokenName are the API token that proposed the plan.
+	TokenID    string    `json:"token_id,omitempty"`
+	TokenName  string    `json:"token_name,omitempty"`
 	ApprovedBy string    `json:"approved_by,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
@@ -103,6 +106,7 @@ func toApprovalView(a model.Approval) approvalView {
 		// Reason is derived at read time (never migrated into stored rows) so
 		// pre-reason approvals also answer a human-readable sentence.
 		Plan: plan, PlanSHA256: approvalPlanSHA256(plan), Status: a.Status, Reason: approvalDisplayReason(a), Stale: stale, StaleCode: staleCode, ActorID: approvalActorView(a.ActorID),
+		TokenID: a.TokenID, TokenName: a.TokenName,
 		ApprovedBy: a.ApprovedBy, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		PluginVersion: a.PluginVersion, ArtifactDigest: a.ArtifactDigest,
 		Service: a.Service, Method: a.Method, Targets: a.Targets,

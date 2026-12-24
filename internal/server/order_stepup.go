@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -52,6 +53,48 @@ func (s *Server) refuseAutomationTier(w http.ResponseWriter, p principal, ev mod
 	s.recordPrincipalAudit(p, ev)
 	writeError(w, http.StatusForbidden, apiError(model.APIErrorCapabilityDenied, "an automation token cannot do this; it takes a session or a token of another tier"))
 	return true
+}
+
+type principalContextKey struct{}
+
+// withPrincipal lets submitApproval see who made the request, so that no handler
+// can forget to say that a token did.
+func withPrincipal(ctx context.Context, p principal) context.Context {
+	return context.WithValue(ctx, principalContextKey{}, p)
+}
+
+// attributeToken names on an approval the API token that proposes it.
+func (s *Server) attributeToken(p principal, a model.Approval) model.Approval {
+	if !p.viaBearer || p.TokenID == "" {
+		return a
+	}
+	if a.ActorID == "" {
+		a.ActorID = "token:" + p.TokenID
+	}
+	a.TokenID = p.TokenID
+	if token, ok := s.store.Token(p.TokenID); ok {
+		a.TokenName = token.Name
+	}
+	return a
+}
+
+// apiErrorSessionRequired refuses a token what only a person at the console may
+// decide.
+const apiErrorSessionRequired = "session_required"
+
+// approvalNeedsSession reports whether only a person at the console may approve a:
+// a plan for a service, and everything that a token proposed. Neither a token nor
+// an auto-approve rule does.
+func approvalNeedsSession(a model.Approval) bool { return a.Plugin == servicePlugin || a.TokenID != "" }
+
+func (s *Server) requireDecisionSession(w http.ResponseWriter, p principal, a model.Approval) bool {
+	if !p.viaBearer || !approvalNeedsSession(a) {
+		return true
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: a.NodeID, Action: "network." + a.Plugin + ".approve",
+		Scope: approvalDecisionAuditScope(a), Decision: "deny", Reason: "a token cannot approve this plan", Metadata: map[string]string{"approval_id": a.ID}})
+	writeError(w, http.StatusForbidden, apiError(apiErrorSessionRequired, "this plan is approved in a console session, not with a token"))
+	return false
 }
 
 // approvalTakesEffectAtOnce reports whether approving a is itself the change,

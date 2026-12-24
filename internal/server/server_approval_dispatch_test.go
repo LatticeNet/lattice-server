@@ -31,7 +31,7 @@ var approvalPlugins = []string{
 	"nft", "nftpolicy", "wireguard", "cftunnel", "selfdns",
 	agentUpdatePlugin, proxyCorePlugin,
 	singBoxLineUserPlugin, singBoxLineMetaPlugin, singBoxManagedLinePlugin,
-	lineChainPlugin, sshGuardPlugin,
+	lineChainPlugin, sshGuardPlugin, servicePlugin,
 }
 
 func TestEveryApprovalPluginHasADecidedDecisionScope(t *testing.T) {
@@ -70,7 +70,7 @@ func TestEveryApprovalPluginHasADecidedApplyTimeout(t *testing.T) {
 	}
 	for _, plugin := range approvalPlugins {
 		t.Run(plugin, func(t *testing.T) {
-			got := approvalApplyTaskTimeoutSec(plugin)
+			got := approvalApplyTaskTimeoutSec(plugin, "")
 			if got == defaultTaskTimeoutSec {
 				if _, ok := intentionallyDefault[plugin]; !ok {
 					t.Fatalf("%s gets the %ds default. Either give it a timeout that covers what its apply actually does, or record here why the default is right.",
@@ -101,6 +101,7 @@ func TestEveryApprovalPluginHasADecidedDecisionReadGate(t *testing.T) {
 		agentUpdatePlugin:     "a release and its checksum, decided under node:admin",
 		singBoxLineMetaPlugin: "line metadata, with no identities in it",
 		lineChainPlugin:       "line topology, with no identities in it",
+		servicePlugin:         "one unit or one hostname of the node, decided under service:write",
 		sshGuardPlugin:        "the knock sequence, decided under sshguard:admin, which implies sshguard:read",
 	}
 	for _, plugin := range approvalPlugins {

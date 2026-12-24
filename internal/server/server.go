@@ -1975,7 +1975,7 @@ func (s *Server) withAuth(scope string, next func(http.ResponseWriter, *http.Req
 				return
 			}
 		}
-		next(w, r, p)
+		next(w, r.WithContext(withPrincipal(r.Context(), p)), p)
 	}
 }
 
@@ -7814,13 +7814,16 @@ func (s *Server) approvalPrimaryScopeAllows(p principal, approval model.Approval
 		// ports of the knock sequence (approvalShownPlan).
 		return rbac.Allows(p.Principal, "sshguard:read", approval.NodeID) &&
 			rbac.Allows(p.Principal, "network:plan", approval.NodeID)
+	case servicePlugin:
+		return rbac.Allows(p.Principal, "node:read", approval.NodeID) &&
+			(rbac.Allows(p.Principal, "service:write", approval.NodeID) || rbac.Allows(p.Principal, "network:plan", approval.NodeID))
 	default:
 		return rbac.Allows(p.Principal, "network:plan", approval.NodeID)
 	}
 }
 
-func approvalApplyTaskTimeoutSec(plugin string) int {
-	if spec, ok := defaultPlanKindRegistry.Lookup(model.Approval{Plugin: plugin}); ok {
+func approvalApplyTaskTimeoutSec(plugin, action string) int {
+	if spec, ok := defaultPlanKindRegistry.Lookup(model.Approval{Plugin: plugin, Action: action}); ok {
 		return spec.ApplyTimeoutSec
 	}
 	return defaultTaskTimeoutSec
@@ -8102,6 +8105,11 @@ func applyScriptForWithServer(approval model.Approval, serverURL string) string 
 		// The configure script carries a key only the server can read.
 		return "set -e\n" +
 			"echo " + shellQuote("lattice witness: server-backed apply context required; re-approve through /api/network/approvals/approve") + " >&2\n" +
+			"exit 1\n"
+	case servicePlugin:
+		// Made of what the ledger has about the plan, not of its text.
+		return "set -e\n" +
+			"echo " + shellQuote("lattice service: server-backed apply context required; re-approve through /api/network/approvals/approve") + " >&2\n" +
 			"exit 1\n"
 	case agentUpdatePlugin:
 		script, err := agentUpdateApplyScript(approval, serverURL)
@@ -8717,10 +8725,10 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 		writeError(w, http.StatusNotFound, errors.New("approval not found"))
 		return
 	}
-	if !s.requireApprovalDecisionScopes(w, p, approval) {
+	if !s.requireDecisionSession(w, p, approval) || !s.requireApprovalDecisionScopes(w, p, approval) {
 		return
 	}
-	if (req.QueueApply || approvalTakesEffectAtOnce(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
+	if (req.QueueApply || approvalTakesEffectAtOnce(approval) || approvalNeedsSession(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
 		Scope: approvalDecisionAuditScope(approval), Metadata: map[string]string{"approval_id": approval.ID}}) {
 		return
 	}
@@ -8947,6 +8955,11 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 				"node agent has not advertised "+witnessCapability+"; update or reconnect the agent before applying")}
 		}
 	}
+	if approval.Plugin == servicePlugin {
+		if err := s.requireServiceApproval(ctx, approval, queueApply); err != nil {
+			return approval, err
+		}
+	}
 	if queueApply && isNetGuardApproval(approval) && !s.agentHasCapability(approval.NodeID, netGuardManagedSHACapability) {
 		return approval, &approvalDecisionError{
 			status: http.StatusConflict,
@@ -9048,6 +9061,11 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 			applyScript = s.managedLineApplyScript(approval)
 		case lineChainPlugin:
 			applyScript = lineChainScript
+		case servicePlugin:
+			var err error
+			if applyScript, err = s.serviceApplyScript(approval); err != nil {
+				return approval, &approvalDecisionError{status: http.StatusConflict, err: apiError(model.APIErrorApprovalStale, err.Error())}
+			}
 		case witnessPlugin:
 			var err error
 			applyScript, err = s.witnessApplyScript(approval)
@@ -9062,7 +9080,7 @@ func (s *Server) approveApprovalCore(ctx context.Context, p principal, approval 
 	approval.ApprovedBy = p.ActorID
 	var task model.Task
 	if queueApply {
-		timeoutSec := approvalApplyTaskTimeoutSec(approval.Plugin)
+		timeoutSec := approvalApplyTaskTimeoutSec(approval.Plugin, approval.Action)
 		task = model.Task{
 			ID:          id.New("task"),
 			ApprovalID:  approval.ID,
@@ -9959,6 +9977,9 @@ func (s *Server) handleApprovalTaskResult(r *http.Request, task model.Task, resu
 	}
 	if isBeaconApproval(approval) {
 		return s.handleBeaconTaskResult(r, approval, task, result)
+	}
+	if approval.Plugin == servicePlugin {
+		return s.handleServiceTaskResult(r, approval, task, result)
 	}
 	if isPluginOperationApproval(approval) {
 		return s.handlePluginOperationTaskResult(r, approval, task, result)

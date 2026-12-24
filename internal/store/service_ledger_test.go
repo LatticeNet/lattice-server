@@ -39,6 +39,12 @@ func openWithLedger(t *testing.T) (path string, s *Store) {
 			l.Baselines[nodeID] = ServiceBaseline{NodeID: nodeID, SignedBy: "admin", SystemListen: map[string][]string{"systemd/rpcbind.service": {"tcp/*:111"}}}
 			l.Undeclared[nodeID+"/systemd/old.service"] = 7
 			l.DecidedRecords["wl_"+nodeID] = true
+			trial := ServiceTrial{ID: "trial_1", NodeID: nodeID, Service: "systemd/web.service", ApprovalID: "approval_1", Status: TrialActive,
+				Spec:    model.ServiceTrialProposalRequest{NodeID: nodeID, Unit: "web.service", Environment: map[string]string{"MARK": "trial-secret-marker"}},
+				Promote: &TrialDecision{ApprovalID: "approval_2", Name: "Web"}}
+			l.Trials[trial.Key()] = trial
+			l.Published[nodeID+".example.org"] = PublishedName{Hostname: nodeID + ".example.org", NodeID: nodeID, Service: "systemd/web.service", RecordID: "rec1",
+				Live: &PublishSpec{ID: "pub_1", Request: model.ServicePublishProposalRequest{ServiceID: "service:" + nodeID + "/systemd/web.service"}}}
 		}
 		return nil
 	})
@@ -69,11 +75,19 @@ func TestServiceLedgerFollowsItsNode(t *testing.T) {
 		len(l.Declarations) != 2 || len(l.Baselines) != 2 || len(l.Undeclared) != 2 || l.Revision != 2 {
 		t.Fatalf("after the rekey: %+v", l)
 	}
+	trial, name := l.Trials[newID+"/systemd/web.service"], l.Published["old-node.example.org"]
+	if trial.NodeID != newID || trial.Spec.NodeID != newID || trial.Promote == nil || len(l.Trials) != 2 ||
+		name.NodeID != newID || name.RecordID != "rec1" || name.Live.Request.ServiceID != "service:"+newID+"/systemd/web.service" || len(l.Published) != 2 {
+		t.Fatalf("trials and names after the rekey: %+v %+v", l.Trials, l.Published)
+	}
+	if want.Published["old-node.example.org"].Live.Request.ServiceID != "service:old-node/systemd/web.service" {
+		t.Fatal("the rekey wrote into a ledger that was handed out")
+	}
 
 	if _, _, err := s.DeleteNode(newID); err != nil {
 		t.Fatal(err)
 	}
-	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Undeclared) != 1 || len(l.DecidedRecords) != 2 || l.Revision != 2 {
+	if l := s.ServiceLedger(); len(l.Declarations) != 1 || len(l.Baselines) != 1 || len(l.Undeclared) != 1 || len(l.DecidedRecords) != 2 || l.Revision != 2 || len(l.Trials) != 1 || len(l.Published) != 1 {
 		t.Fatalf("a deleted node left something: %+v", l)
 	}
 }
@@ -178,7 +192,7 @@ func TestTheLedgerIsEncryptedAtRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, marker := range []string{"marker-note", "192.0.2.77", "nginx.service", "rpcbind"} {
+	for _, marker := range []string{"marker-note", "trial-secret-marker", "192.0.2.77", "nginx.service", "rpcbind"} {
 		if strings.Contains(string(raw), marker) {
 			t.Errorf("the state file has %q in plain text", marker)
 		}
@@ -283,6 +297,8 @@ func TestTheLedgerSurvivesTheBoltRoundTrip(t *testing.T) {
 			l.Baselines["old-node"] = ServiceBaseline{NodeID: "old-node", SignedBy: "admin"}
 			l.Undeclared["old-node/systemd/old.service"] = 1
 			l.DecidedRecords["wl_1"] = true
+			l.Trials["old-node/systemd/web.service"] = ServiceTrial{ID: "trial_1", NodeID: "old-node", Service: "systemd/web.service", Status: TrialReverted}
+			l.Published["www.example.org"] = PublishedName{Hostname: "www.example.org", NodeID: "old-node", RecordID: "rec1", Record: &DNSRecord{Type: "A"}}
 			return nil
 		}); err != nil {
 			t.Fatal(err)

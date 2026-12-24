@@ -759,6 +759,7 @@ func (s *Server) persistLineChainPlan(p principal, compiled lineChainCompiledArt
 		Plan: string(planJSON), Status: model.ApprovalPending, ActorID: p.ActorID,
 		CreatedAt: s.now(), UpdatedAt: s.now(),
 	}
+	approval = s.attributeToken(p, approval)
 	attempt := store.LineChainAttempt{
 		ApprovalID: approval.ID, Operation: operation, SourceLineUUID: compiled.Plan.SourceLineUUID,
 		SourceNodeID: compiled.Plan.SourceNodeID, CandidateTargetLineUUID: compiled.Plan.TargetLineUUID,

@@ -118,6 +118,10 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 	mux.HandleFunc("/api/services/retire", s.withAuth("workload:admin", s.handleServiceRetire))
 	mux.HandleFunc("/api/services/undeclare", s.withAuth("workload:admin", s.handleServiceUndeclare))
 	mux.HandleFunc("/api/services/baseline", s.withAuth("workload:admin", s.handleServiceBaseline))
+	mux.HandleFunc("/api/services/trial", s.withAuth(scopeServiceWrite, s.handleServiceTrial))
+	mux.HandleFunc("/api/services/promote", s.withAuth(scopeServiceWrite, s.handleServicePromote))
+	mux.HandleFunc("/api/services/revert", s.withAuth(scopeServiceWrite, s.handleServiceRevert))
+	mux.HandleFunc("/api/services/publish", s.withAuth(scopeServiceWrite, s.handleServicePublish))
 	mux.HandleFunc("/api/cleanup", s.withAuth("node:read", s.handleCleanup))
 	s.registerNameRoutes(mux)
 }

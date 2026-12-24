@@ -205,6 +205,7 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 			}
 			if !automatic || (changed && !settled) {
 				ap.ActorID = p.ActorID
+				*ap = s.attributeToken(p, *ap)
 			}
 			ap.UpdatedAt = time.Time{}
 			return true
@@ -267,7 +268,7 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	}
 	// The plugin-RPC dispatch layer carries no request context; policy
 	// evaluation here is synchronous and not request-bound.
-	if _, err := s.submitApproval(context.Background(), approval); err != nil {
+	if _, err := s.submitApproval(withPrincipal(context.Background(), p), approval); err != nil {
 		return nil, err
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{

@@ -754,7 +754,7 @@ func (s *Server) fileLineUserPlan(ctxPrincipal principal, plan lineUserPlan, ext
 	}
 	// The plugin-RPC dispatch layer carries no request context; policy
 	// evaluation here is synchronous and not request-bound.
-	if _, err := s.submitApproval(context.Background(), approval); err != nil {
+	if _, err := s.submitApproval(withPrincipal(context.Background(), ctxPrincipal), approval); err != nil {
 		return nil, err
 	}
 	metadata := map[string]string{

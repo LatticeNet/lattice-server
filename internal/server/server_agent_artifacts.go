@@ -859,7 +859,7 @@ func (s *Server) handleAgentBinary(w http.ResponseWriter, r *http.Request) {
 	s.serveAgentArtifact(w, r, agentArtifactServe{
 		action: "agent.binary.serve", node: node, ref: ref,
 		idKey: "task_id", id: task.ID,
-		deadline: time.Duration(approvalApplyTaskTimeoutSec(agentUpdatePlugin)) * time.Second,
+		deadline: time.Duration(approvalApplyTaskTimeoutSec(agentUpdatePlugin, "")) * time.Second,
 	})
 }
 

@@ -466,6 +466,7 @@ func TestEveryCoreApplyScriptIsClassifiedForReveal(t *testing.T) {
 		"lineChainPlugin":       {lineChainPlugin, "*"},
 		"singBoxLineMetaPlugin": {singBoxLineMetaPlugin, ""},
 		"agentUpdatePlugin":     {agentUpdatePlugin, ""},
+		"servicePlugin":         {servicePlugin, ""},
 		`"selfdns"`:             {"selfdns", ""},
 		`"cftunnel"`:            {"cftunnel", ""},
 		`"wireguard"`:           {"wireguard", ""},

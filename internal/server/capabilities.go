@@ -184,6 +184,17 @@ func deriveWitness(s *Server, nodeID string) (bool, bool) {
 	return a.Action == witnessConfigureAction, true
 }
 
+// deriveService: an operator who signed for services of the node takes care of
+// them there.
+func deriveService(s *Server, nodeID string) (bool, bool) {
+	ledger := s.store.ServiceLedger()
+	_, signed := ledger.Baselines[nodeID]
+	for _, d := range ledger.Declarations {
+		signed = signed || d.NodeID == nodeID
+	}
+	return signed, signed
+}
+
 // deriveCFTunnel: any tunnel profile bound to this node means the operator
 // put a tunnel here.
 func deriveCFTunnel(s *Server, nodeID string) (bool, bool) {
@@ -246,6 +257,7 @@ var capabilitySpecs = map[string]capabilitySpec{
 	"singbox-linechain":   {Mutates: true, Derive: deriveSingBox},
 	"singbox:discover":    {Mutates: false, Derive: deriveSingBox},
 	"terminal":            {Mutates: true, Derive: deriveTerminal},
+	servicePlugin:         {Mutates: true, Derive: deriveService},
 	"metrics":             {Mutates: false},
 	"inventory":           {Mutates: false},
 	"trace":               {Mutates: false},

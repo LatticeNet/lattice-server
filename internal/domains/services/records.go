@@ -119,7 +119,12 @@ func (r *roster) nameRecords(nodes []model.Node, host Host) {
 			key := LedgerKey(s.ID)
 			r.records[key] = append(r.records[key], m.record.ID)
 			s.WorkloadID = cmp.Or(s.WorkloadID, m.record.ID)
-			if s.Declaration != nil {
+			s.recorded = cmp.Or(s.recorded, m.record.Name)
+			if d := s.Declaration; d != nil {
+				// A signature without a name of its own goes by the one in the record.
+				if d.Name == s.LocalName {
+					d.Name = s.recorded
+				}
 				continue
 			}
 			p.ServiceID, p.Reason = s.ID, PendingSignature

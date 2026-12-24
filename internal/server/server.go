@@ -425,9 +425,8 @@ type Server struct {
 	latencySyncStopOnce sync.Once
 	latencySyncLoops    sync.WaitGroup
 	// selfmon records the control plane's own history into metrics.db; nil
-	// when no metrics store is wired. selfmonStarted says its sampler runs.
-	selfmon        *selfMonitor
-	selfmonStarted bool
+	// when no metrics store is wired.
+	selfmon *selfMonitor
 	// selfmonUnavailable is why there is no metrics store although a data
 	// directory was configured; the self-monitoring reads answer 503 with it.
 	selfmonUnavailable string
@@ -963,7 +962,6 @@ func New(opts Options) (*Server, error) {
 		s.startStateWriteSummary()
 		if s.selfmon != nil {
 			s.selfmon.start()
-			s.selfmonStarted = true
 		}
 	}
 	if s.auditHeadShipper != nil {
@@ -1684,7 +1682,7 @@ func (s *Server) Close(ctx context.Context) error {
 	waitWithin(&s.latencySyncLoops)
 	// The self-monitor writes the minute it was collecting, so a restart
 	// loses no more than the seconds since that write.
-	s.selfmon.close(ctx, s.selfmonStarted)
+	s.selfmon.close(ctx)
 	s.flushShareFetchStats(s.now(), true)
 	s.flushShareRefusalAudit(s.now())
 	waitWithin(&s.shareFetchAudits)

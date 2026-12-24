@@ -31,6 +31,9 @@ const (
 	// lookEvery is how often the token file is looked at. It has to be gone from
 	// the server within a minute after it is gone from the disk.
 	lookEvery = 20 * time.Second
+	// emptyFor is how long the token file can be empty before the cache is deleted.
+	// Writing a new token into the file empties it for a moment.
+	emptyFor = time.Minute
 	// blockedFor is how long Cloudflare blocks every call of a user after a 429.
 	blockedFor = 5 * time.Minute
 	stopWithin = time.Second
@@ -73,7 +76,9 @@ type Importer struct {
 	now      func() time.Time
 	logf     func(string, ...any)
 	path     string // of the cache, or ""
-	loaded   bool   // used by the one goroutine that calls Step
+	// Used by the one goroutine that calls Step.
+	loaded     bool
+	emptySince time.Time // when the token file was first seen empty
 
 	held atomic.Pointer[Held]
 
@@ -150,10 +155,21 @@ func (im *Importer) Step(ctx context.Context) {
 	im.state, im.code = state, code
 	im.mu.Unlock()
 	if state == ImportOff {
-		im.forget()
+		if code == codeEmpty && im.emptySince.IsZero() {
+			im.emptySince = im.now()
+		}
+		if im.emptySince.IsZero() || im.now().Sub(im.emptySince) >= emptyFor {
+			im.forget()
+		} else {
+			// The next token can be another one, so it reads at once.
+			im.mu.Lock()
+			im.nextAt = time.Time{}
+			im.mu.Unlock()
+		}
 		im.tell("off (" + code + ")")
 		return
 	}
+	im.emptySince = time.Time{}
 	if !im.loaded {
 		im.loaded = true
 		im.load()
@@ -260,7 +276,7 @@ func (im *Importer) expire(now time.Time) {
 	}
 }
 
-// addressesNow notes to whom each public address belongs, and keeps the last
+// addressesNow notes to whom each public address belongs and until when, and keeps the last
 // machine of those that belong to nobody any more.
 func addressesNow(before map[string]Holder, machines []Machine, now time.Time) map[string]Holder {
 	out := maps.Clone(before)
@@ -268,8 +284,18 @@ func addressesNow(before map[string]Holder, machines []Machine, now time.Time) m
 		out = map[string]Holder{}
 	}
 	for _, m := range machines {
+		// The address of a machine that is offline is the one it had when it was seen.
+		until := m.Seen
+		if until.IsZero() {
+			continue
+		}
+		if until.After(now) {
+			until = now
+		}
 		for _, addr := range m.Public {
-			out[addr.String()] = Holder{NodeID: m.ID, Label: m.Label, Until: now}
+			if last, had := out[addr.String()]; !had || !until.Before(last.Until) {
+				out[addr.String()] = Holder{NodeID: m.ID, Label: m.Label, Until: until}
+			}
 		}
 	}
 	if len(out) > maxAddresses {
@@ -287,7 +313,7 @@ func (im *Importer) forget() {
 	im.mu.Lock()
 	im.nextAt = time.Time{}
 	im.mu.Unlock()
-	im.loaded = true
+	im.loaded = true // there is nothing to load any more
 	if im.path == "" {
 		return
 	}
@@ -363,7 +389,7 @@ func (im *Importer) tell(line string) {
 }
 
 func (h *Held) summary(now time.Time) string {
-	line := fmt.Sprintf("%d zones, %d names", len(h.Zones), len(h.byName))
+	line := fmt.Sprintf("%d zones, %d names", len(h.Zones), len(h.names))
 	for _, p := range h.parts(now) {
 		if p.Status != PartOK {
 			line += fmt.Sprintf("; %s %s (%d %s)", p.Part, p.Status, p.Code, p.Message)
@@ -441,6 +467,15 @@ type Status struct {
 	NextAt    *time.Time `json:"next_at,omitempty"`
 	WaitUntil *time.Time `json:"wait_until,omitempty"`
 	Parts     []PartView `json:"parts,omitempty"`
+}
+
+// WithoutTunnels is the status for a caller that may not know the tunnels.
+func (s Status) WithoutTunnels() Status {
+	s.Parts = slices.Clone(s.Parts)
+	for i := range s.Parts {
+		s.Parts[i].Tunnel = nil
+	}
+	return s
 }
 
 func (im *Importer) status(h *Held, now time.Time) Status {

@@ -1,0 +1,119 @@
+package services
+
+import (
+	"net/netip"
+	"testing"
+
+	"github.com/LatticeNet/lattice-server/internal/graph"
+)
+
+func (h oneHost) ground(t *testing.T) *Ground {
+	t.Helper()
+	g, err := GroundOf(t.Context(), h, []string{"n"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// ends writes where a request goes: "service app.service", "not_known rule_by_wildcard".
+func ends(list []Onward) (out string) {
+	for _, on := range list {
+		if out != "" {
+			out += ", "
+		}
+		if on.End == HopService {
+			out += on.ServiceID[len("service:n/systemd/"):]
+		} else {
+			out += on.End + " " + on.Reason
+		}
+	}
+	return out
+}
+
+var (
+	recordA    = netip.MustParseAddr("203.0.113.10")
+	recordAAAA = netip.MustParseAddr("2001:db8::10")
+)
+
+func TestAFrontHasToTakeTheRequest(t *testing.T) {
+	const yes, no = "app.service", "not_known front_not_listening"
+	for _, c := range []struct {
+		what, listen, ports string
+		v4, v6              string
+	}{
+		{"the usual pair of nginx", "443", `"tcp/0.0.0.0:443","tcp/[::]:443"`, yes, yes},
+		{"the same, IPv6 first", "[::]:443", `"tcp/0.0.0.0:443","tcp/[::]:443"`, yes, yes},
+		{"port 80 first", "80", `"tcp/0.0.0.0:443","tcp/0.0.0.0:80","tcp/[::]:443","tcp/[::]:80"`, yes, yes},
+		{"one socket for both", "443", `"tcp/*:443"`, yes, yes},
+		{"IPv4 alone", "443", `"tcp/0.0.0.0:443"`, yes, no},
+		{"IPv6 alone", "[::]:443", `"tcp/[::]:443"`, no, yes},
+		{"an address behind NAT", "10.0.0.5:443", `"tcp/10.0.0.5:443"`, yes, no},
+		{"no port, which is 80", "10.0.0.5", `"tcp/10.0.0.5:80"`, yes, no},
+		{"no listen at all, which is 80", "", `"tcp/0.0.0.0:80"`, yes, no},
+		{"loopback", "127.0.0.1:8443", `"tcp/127.0.0.1:8443"`, no, no},
+		{"loopback, with another block outside", "127.0.0.1:443", `"tcp/0.0.0.0:443"`, no, no},
+		{"another port", "8443", `"tcp/0.0.0.0:443"`, no, no},
+		{"UDP", "443", `"udp/0.0.0.0:443"`, no, no},
+		{"a socket", "unix:/run/nginx.sock", `"tcp/0.0.0.0:443"`, no, no},
+		{"nothing", "443", ``, no, no},
+	} {
+		g := oneHost{units: []string{"nginx.service", "app.service"}, ports: map[string]string{"nginx.service": c.ports},
+			edges: []graph.EdgeRecord{rule("nginx.service", "proxies_to", "app.service", "a.example.org", c.listen, 7001)}}.ground(t)
+		if v4, v6 := ends(g.Named("n", "a.example.org", recordA)), ends(g.Named("n", "a.example.org", recordAAAA)); v4 != c.v4 || v6 != c.v6 {
+			t.Errorf("%s: A %q, AAAA %q", c.what, v4, v6)
+		}
+	}
+}
+
+func TestOnlyARuleThatNamesTheHostProvesItsService(t *testing.T) {
+	const wild, none = "not_known rule_by_wildcard", "machine no_rule"
+	for _, c := range []struct{ rule, host, want string }{
+		{"a.example.org", "a.example.org", "app.service"},
+		{"A.example.org.", "a.example.org", "app.service"},
+		{"*.example.org", "a.example.org", wild},
+		{"*.example.org", "a.b.example.org", wild},
+		{"*.example.org", "example.org", none},
+		{"*.example.org", "*.example.org", wild}, // a wildcard record stands for every host
+		{".example.org", "example.org", wild},
+		{".example.org", "a.example.org", wild},
+		{"www.example.*", "www.example.org", wild},
+		{"~^a", "a.example.org", none},
+		{"b.example.org", "a.example.org", none},
+		{"", "a.example.org", none},
+	} {
+		g := oneHost{units: []string{"nginx.service", "app.service"}, ports: map[string]string{"nginx.service": `"tcp/0.0.0.0:443"`},
+			edges: []graph.EdgeRecord{rule("nginx.service", "proxies_to", "app.service", c.rule, "443", 7001)}}.ground(t)
+		if got := ends(g.Named("n", c.host, recordA)); got != c.want {
+			t.Errorf("%q for %s: %q, want %q", c.rule, c.host, got, c.want)
+		}
+	}
+}
+
+func TestEveryRuleOnTheWayHasToNameTheHost(t *testing.T) {
+	h := oneHost{units: []string{"outer.service", "inner.service", "one.service", "two.service", "realm.service"},
+		ports: map[string]string{"outer.service": `"tcp/0.0.0.0:443"`, "inner.service": `"tcp/127.0.0.1:8080"`, "realm.service": `"tcp/0.0.0.0:9000"`},
+		edges: []graph.EdgeRecord{
+			rule("outer.service", "proxies_to", "inner.service", "a.example.org", "443", 8080),
+			rule("inner.service", "proxies_to", "one.service", "a.example.org", "127.0.0.1:8080", 7001),
+			rule("inner.service", "proxies_to", "two.service", "c.example.org", "127.0.0.1:8080", 7001),
+			rule("realm.service", "forwards_to", "inner.service", "", "0.0.0.0:9000", 8080),
+		}}
+	g := h.ground(t)
+	if got := ends(g.Named("n", "a.example.org", recordA)); got != "one.service, one.service" { // over 443 and over 9000
+		t.Errorf("a = %q", got)
+	}
+	if got := ends(g.At("n", netip.Addr{}, 9000, "c.example.org", Hop{})); got != "two.service" {
+		t.Errorf("c over realm = %q", got)
+	}
+	for id, want := range map[string]bool{"outer.service": true, "inner.service": true, "one.service": true, "two.service": true, "realm.service": false} {
+		if g.Behind("service:n/systemd/"+id) != want {
+			t.Errorf("behind %s = %t", id, !want)
+		}
+	}
+	h.edges[1].Attrs["server_name"] = "b.example.org"
+	h.edges = h.edges[:3]
+	if got := h.ground(t).Named("n", "a.example.org", recordA); ends(got) != "inner.service" || !got[0].Loose {
+		t.Errorf("a without an inner rule = %+v", got)
+	}
+}

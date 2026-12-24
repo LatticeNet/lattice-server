@@ -89,8 +89,8 @@ Zone, DNS, Cloudflare Tunnel, and Access: Apps and Policies. Only GET requests t
 server's user with mode 0400; one that others can read is refused. In a container,
 mount the directory that holds the file and not the file itself, or a new token is
 not seen until the container is made again. What was read is kept encrypted in
-`cloudflare.json` beside the state, and is deleted within a minute after the token
-file is gone.
+`cloudflare.json` beside the state. It is deleted within a minute after the token
+file is gone, and after it was empty for a minute.
 
 The outbound probe is a separate program, `lattice-probe`, that runs beside
 the server and listens on a unix socket, `/run/lattice-probe/probe.sock` by

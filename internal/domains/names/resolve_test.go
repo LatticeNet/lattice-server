@@ -1,6 +1,7 @@
 package names
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -37,6 +38,19 @@ func (f *fixture) resolver() *Resolver {
 	r := f.Resolver()
 	r.Connect(func(nodeID string) bool { return nodeID == "a" }, nil)
 	return r
+}
+
+// complete is why a machine without any name of the tests can have one.
+func (f *fixture) complete() string {
+	r := f.resolver()
+	_, gap := r.OnPage(Page{NodeID: "z", May: func(string) bool { return true }})
+	return cmp.Or(r.Unread(), gap)
+}
+
+// all follows every name.
+func (f *fixture) all() (out []Way) {
+	f.resolver().All(func(ways []Way) bool { out = append(out, ways...); return true })
+	return out
 }
 
 // way writes a way in one line: "end reason node hop>hop".
@@ -142,11 +156,11 @@ func TestAWildcardAnswersAsInDNS(t *testing.T) {
 	if ways, _ := f.resolver().Name("any.example.org"); ways[0].Hops[0].Wildcard != "*.example.org" || ways[0].Name != "any.example.org" {
 		t.Errorf("the name hop = %+v", ways[0].Hops[0])
 	}
-	f.resolver().All(func(w Way) {
+	for _, w := range f.all() {
 		if w.Name == "x.other.example.org" && w.Reason != ReasonDelegated {
 			t.Errorf("a record below a delegation = %s", way(w))
 		}
-	})
+	}
 
 	// A record that was not read can hide the wildcard.
 	f.fake.Configure(func(c *cffake.Setup) { c.SetMissing(1) })
@@ -167,7 +181,9 @@ func TestZonesThatCloudflareDoesNotAnswerFor(t *testing.T) {
 	f.run()
 	f.leads("a.pending.example", "- zone_not_served")
 	seen := map[string]Way{}
-	f.resolver().All(func(w Way) { seen[w.Name] = w })
+	for _, w := range f.all() {
+		seen[w.Name] = w
+	}
 	for _, name := range []string{"a.pending.example", "a.partial.example"} {
 		if w := seen[name]; w.End != EndNotKnown || w.Reason != ReasonZoneNotServed || f.resolver().Access(w).Reason != ReasonZoneNotServed {
 			t.Errorf("%s = %+v", name, w)
@@ -179,47 +195,109 @@ func TestZonesThatCloudflareDoesNotAnswerFor(t *testing.T) {
 }
 
 func TestAnAddressThatBelongedToUs(t *testing.T) {
+	const name, outside = "old.example.org", "outside address_unknown | outside:203.0.113.20"
 	f := newFleet(t, "example.org")
-	f.record("A", "old.example.org", "203.0.113.20")
+	f.record("A", name, "203.0.113.20")
 	f.run()
-	f.leads("old.example.org", "arrives b | machine:edge-02")
+	f.leads(name, "arrives b | machine:edge-02")
 	last := f.clock()
+	was := func(want *Was) {
+		t.Helper()
+		ways, _ := f.resolver().Name(name)
+		if got := ways[0].Was; fmt.Sprint(got) != fmt.Sprint(want) && *got != *want {
+			t.Errorf("was = %+v, want %+v", got, want)
+		}
+	}
+	reporting := func(interfaces ...string) Machine {
+		m := machine("b", "edge-02", "203.0.113.21")
+		m.Reported = true
+		m.AddInterfaces(interfaces, false, true)
+		return m
+	}
 
-	// The machine reports another address.
-	f.machines[1] = machine("b", "edge-02", "203.0.113.21")
+	// Its interfaces have another public address.
+	f.machines[1] = reporting("203.0.113.21/24", "10.0.0.5/8")
 	f.later(time.Hour)
 	f.run()
-	f.leads("old.example.org", "nowhere address_released |")
-	ways, _ := f.resolver().Name("old.example.org")
-	if was := ways[0].Was; was == nil || was.NodeID != "b" || was.Label != "edge-02" || !was.Until.Equal(last) {
-		t.Errorf("was = %+v", was)
-	}
+	f.leads(name, "nowhere address_released |")
+	was(&Was{NodeID: "b", Label: "edge-02", Until: last})
 	f.open() // the date outlives a restart
 	f.Step(t.Context())
-	f.leads("old.example.org", "nowhere address_released |")
+	f.leads(name, "nowhere address_released |")
 
-	// It says nothing about its address: it can still be this one.
-	f.machines[1] = machine("b", "edge-02")
-	f.leads("old.example.org", "not_known node_silent |")
+	// Behind NAT the server sees only where its requests come from, which changes
+	// when they go through a tunnel while the old address still leads to it.
+	f.machines[1] = reporting("10.0.0.5/8", "2001:db8::20/64")
+	f.leads(name, "not_known not_visible |")
+	f.machines[1] = machine("b", "edge-02", "203.0.113.21") // no report of its interfaces
+	f.leads(name, "not_known node_silent |")
+	was(nil)
+	f.machines[1].AddInterfaces([]string{"203.0.113.20/24", "10.7.7.7/8"}, false, false) // an old one
+	f.leads(name, "not_known node_silent |")
 	f.machines[1] = Machine{ID: "b", Label: "edge-02", Withheld: true}
-	f.leads("old.example.org", "not_known withheld |")
-	f.machines = f.machines[:1] // deleted
-	f.leads("old.example.org", "nowhere address_released |")
-	// Another machine that withholds its addresses can have it now.
-	f.machines = append(f.machines, Machine{ID: "e", Label: "edge-05", Withheld: true})
-	f.leads("old.example.org", "not_known withheld |")
+	f.leads(name, "not_known withheld |")
+
+	// Removed from Lattice, it can run and answer all the same.
 	f.machines = f.machines[:1]
+	f.leads(name, outside)
+	was(&Was{NodeID: "b", Label: "edge-02", Until: last})
+	// Another machine that withholds its addresses can have it now.
+	f.machines = []Machine{f.machines[0], {ID: "e", Label: "edge-05", Withheld: true}}
+	f.leads(name, outside)
+	if ways, _ := f.resolver().Name(name); !slices.Equal(ways[0].Doubt, []string{DoubtWithheld}) {
+		t.Errorf("doubt = %q", ways[0].Doubt)
+	}
+	f.machines[1] = reporting("203.0.113.21/24")
+	f.machines = append(f.machines, Machine{ID: "e", Label: "edge-05", Withheld: true})
+	f.leads(name, "not_known withheld |")
+	f.machines = f.machines[:2]
+	f.leads(name, "nowhere address_released |")
 
 	// Neither an old nor a failed nor a cut list of records proves it.
 	f.later(46 * time.Minute)
-	f.leads("old.example.org", "not_known part_old |")
+	f.leads(name, "not_known part_old |")
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{Status: 500, Body: "x"})
 	f.run()
-	f.leads("old.example.org", "not_known part_failed |")
+	f.leads(name, "not_known part_failed |")
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{})
 	f.fake.Configure(func(c *cffake.Setup) { c.SetMissing(1) })
 	f.run()
-	f.leads("old.example.org", "not_known part_cut |")
+	f.leads(name, "not_known part_cut |")
+}
+
+func TestTheDateOfAnAddressIsWhenItsMachineWasSeen(t *testing.T) {
+	f := newFleet(t, "example.org")
+	seen := f.clock().Add(-3 * time.Hour)
+	f.machines[1].Seen = seen
+	f.run()
+	f.later(time.Hour)
+	f.run()
+	if got := f.view().Addresses["203.0.113.20"].Until; !got.Equal(seen) {
+		t.Errorf("until = %s, want %s", got, seen)
+	}
+	if got := f.view().Addresses["203.0.113.10"].Until; !got.Equal(f.clock()) {
+		t.Errorf("until = %s for a machine that is online", got)
+	}
+	// Another machine that has it now and was seen later.
+	f.machines[0] = machine("a", "edge-01", "203.0.113.20")
+	f.run()
+	if got := f.view().Addresses["203.0.113.20"]; got.NodeID != "a" || !got.Until.Equal(f.clock()) {
+		t.Errorf("holder = %+v", got)
+	}
+}
+
+func TestAnAddressInAnOldReportIsNotCalledSomebodyElses(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.record("A", "second.example.org", "198.51.100.8")
+	f.record("A", "lan.example.org", "10.5.5.5")
+	f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+	f.machines[1].AddInterfaces([]string{"198.51.100.8/24", "10.5.5.5/8"}, false, false)
+	f.tunnel(nil, cffake.Rule{Service: "http://198.51.100.8:80"})
+	f.leads("second.example.org", "not_known node_silent |")
+	f.leads("lan.example.org", "not_known node_silent |")
+	f.leads("app.example.org", "not_known node_silent a | tunnel:home > machine:edge-01")
+	f.machines[1].AddInterfaces([]string{"198.51.100.8/24"}, false, true)
+	f.leads("second.example.org", "arrives b | machine:edge-02")
 }
 
 func TestAnUnknownAddressWhileAMachineWithholdsItsOwn(t *testing.T) {
@@ -385,7 +463,7 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 	r := f.Resolver()
 	r.Connect(func(string) bool { return true }, []string{"front.example.org", "~^regex", "_", ""})
 	got := map[string]string{}
-	r.All(func(w Way) { got[w.Name] = w.End + w.NodeID })
+	r.All(func(ways []Way) bool { got[ways[0].Name] = ways[0].End + ways[0].NodeID; return true })
 	want := map[string]string{"*.example.org": "nowhere", "app.example.org": "a", "front.example.org": "nowhere", "own.example.org": "b"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -394,34 +472,34 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 
 func TestWhetherAllNamesAreKnown(t *testing.T) {
 	f := newFleet(t, "example.org")
-	if got := f.resolver().Complete(); got != ReasonNever {
+	if got := f.complete(); got != ReasonNever {
 		t.Errorf("before the first run: %q", got)
 	}
 	f.record("A", "www.example.org", "203.0.113.10")
 	f.record("CNAME", "loop.example.org", "loop.example.org")
 	f.run()
-	if got := f.resolver().Complete(); got != "" {
+	if got := f.complete(); got != "" {
 		t.Errorf("a whole import: %q", got)
 	}
 	f.record("A", "lan.example.org", "192.168.1.1")
 	f.run()
-	if got := f.resolver().Complete(); got != ReasonUnfollowed {
+	if got := f.complete(); got != ReasonUnfollowed {
 		t.Errorf("a private address: %q", got)
 	}
 	f.proxied("CNAME", "t.example.org", tunnelA+".cfargotunnel.com")
 	f.fake.Fault("/accounts/acc1/cfd_tunnel", cffake.Fault{Status: 403, Code: 1, Message: "x"})
 	f.run()
-	if got := f.resolver().Complete(); got != ReasonPermission {
+	if got := f.complete(); got != ReasonPermission {
 		t.Errorf("without the permission for tunnels: %q", got)
 	}
 	f.later(46 * time.Minute)
-	if got := f.resolver().Complete(); got != ReasonPartOld {
+	if got := f.complete(); got != ReasonPartOld {
 		t.Errorf("old: %q", got)
 	}
 	f.file = ""
 	f.open()
 	f.Step(t.Context())
-	if got := f.resolver().Complete(); got != ImportOff {
+	if got := f.complete(); got != ImportOff {
 		t.Errorf("off: %q", got)
 	}
 }
@@ -461,14 +539,14 @@ func TestAccessBeforeAName(t *testing.T) {
 			`{"state":"app","app":"App","host":"app.example.org","decisions":["allow"],"paths":["app.example.org/api"]}`},
 		{"a public path", []map[string]any{with(app("App", nil, "allow"), "destinations", overrides)},
 			`{"state":"app","app":"App","host":"app.example.org","decisions":["allow"],"paths":["app.example.org/health"]}`},
-		{"the older list of hosts", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": "x.example.org", "self_hosted_domains": []string{"y.example.org", name}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
-		{"the oldest field", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": name}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
+		{"the older list of hosts", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": "x.example.org", "self_hosted_domains": []string{"y.example.org", name}, "policies": []any{}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
+		{"the oldest field", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": name, "policies": []any{}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
 		{"destinations count before both", []map[string]any{with(app("App", []string{"z.example.org"}), "self_hosted_domains", []string{name})}, `{"state":"none"}`},
 		{"a bookmark", []map[string]any{{"id": "1", "type": "bookmark", "domain": name}}, `{"state":"none"}`},
 		{"an app for Workers", []map[string]any{with(app("W", nil, "allow"), "destinations", []map[string]any{{"type": "all_workers"}})}, `{"state":"not_known","reason":"worker_app"}`},
 		{"a private network", []map[string]any{with(app("P", nil, "allow"), "destinations", []map[string]any{{"type": "private", "cidr": "10.0.0.0/8"}})}, `{"state":"none"}`},
 		{"an unknown destination", []map[string]any{with(app("N", nil, "allow"), "destinations", []map[string]any{{"type": "new"}})}, `{"state":"not_known","reason":"app_unclear"}`},
-		{"an unknown type", []map[string]any{{"id": "1", "type": "new", "domain": name}}, `{"state":"not_known","reason":"app_unclear"}`},
+		{"an unknown type", []map[string]any{{"id": "1", "type": "new", "domain": name, "policies": []any{}}}, `{"state":"not_known","reason":"app_unclear"}`},
 	} {
 		f := newFleet(t, "example.org")
 		f.proxied("A", name, "203.0.113.10")
@@ -499,7 +577,7 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	f.record("CNAME", "chain.example.org", name)
 	f.proxied("A", "*.wild.example.org", "203.0.113.10")
 	f.fake.Configure(func(c *cffake.Setup) {
-		c.SetApps("acc1", map[string]any{"type": "self_hosted", "domain": "one.wild.example.org"})
+		c.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": "one.wild.example.org", "policies": []any{}})
 	})
 	f.run()
 	check(f, name, services.Access{State: AccessNone})
@@ -516,10 +594,136 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	check(f, name, unknown(ReasonPermission))
 	f.fake.Fault("/accounts/acc1/access/apps", cffake.Fault{})
 	many := []map[string]any{}
-	for range maxApps + 1 {
-		many = append(many, map[string]any{"type": "bookmark"})
+	for i := range maxApps + 1 {
+		many = append(many, map[string]any{"id": fmt.Sprint(i), "type": "bookmark"})
 	}
 	f.fake.Configure(func(c *cffake.Setup) { c.SetApps("acc1", many...) })
 	f.run()
 	check(f, name, unknown(ReasonPartCut))
+}
+
+// Records multiply: many names to one that has many addresses.
+func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
+	f := newFleet(t, "example.org")
+	for i := range maxWays {
+		f.record("A", "wide.example.org", fmt.Sprintf("198.51.100.%d", i))
+		f.record("A", "wider.example.org", fmt.Sprintf("198.51.100.%d", i))
+	}
+	f.record("A", "wider.example.org", "203.0.113.10")
+	f.record("CNAME", "to-wide.example.org", "wide.example.org")
+	f.record("CNAME", "to-wider.example.org", "wider.example.org")
+	f.record("CNAME", "on.example.org", "to-wider.example.org")
+	f.proxied("CNAME", "tunnel.example.org", tunnelA+".cfargotunnel.com")
+	rules := []cffake.Rule{}
+	for i := range maxWays + 1 {
+		rules = append(rules, cffake.Rule{Hostname: "tunnel.example.org", Path: fmt.Sprintf("^/%d", i), Service: "http_status:404"})
+	}
+	f.tunnel(nil, rules...)
+	if got := f.ways("wide.example.org"); len(got) != maxWays {
+		t.Errorf("%d ways", len(got))
+	}
+	if got := f.ways("to-wide.example.org"); len(got) != maxWays {
+		t.Errorf("%d ways over a CNAME", len(got))
+	}
+	for _, name := range []string{"wider.example.org", "to-wider.example.org", "on.example.org", "tunnel.example.org"} {
+		f.leads(name, "not_known too_many_ways |")
+	}
+	ways, _ := f.resolver().Name("to-wider.example.org")
+	if a := f.resolver().Access(ways[0]); a.State != EndNotKnown || a.Reason != ReasonTooManyWays {
+		t.Errorf("access = %+v", a)
+	}
+	rows, whole := f.resolver().Rows(nil, func(string) bool { return true }, true)
+	if !whole || len(rows) != 2*maxWays+4 {
+		t.Errorf("%d rows, whole %t", len(rows), whole)
+	}
+
+	for i := range maxRows/maxWays + 1 {
+		f.record("CNAME", fmt.Sprintf("many%d.example.org", i), "wide.example.org")
+	}
+	f.run()
+	rows, whole = f.resolver().Rows(nil, func(string) bool { return true }, true)
+	of := map[string]int{}
+	for _, row := range rows {
+		of[row.Name]++
+	}
+	if whole || len(rows) > maxRows || len(rows) < maxRows-maxWays {
+		t.Errorf("%d rows, whole %t", len(rows), whole)
+	}
+	for name, n := range of {
+		if strings.HasPrefix(name, "many") && n != maxWays {
+			t.Errorf("%s has %d rows", name, n)
+		}
+	}
+	if got := f.complete(); got != ReasonUnfollowed {
+		t.Errorf("complete = %q", got)
+	}
+}
+
+// "If you have multiple A or AAAA records on the same name and at least one of them
+// is proxied, Cloudflare will treat all A or AAAA records on this name as being
+// proxied."
+func TestOneProxiedAddressMakesAllOfANameProxied(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.proxied("A", "www.example.org", "203.0.113.10")
+	f.record("AAAA", "www.example.org", "2001:db8::10")
+	f.record("A", "plain.example.org", "203.0.113.10")
+	f.fake.Configure(func(c *cffake.Setup) {
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Site", "type": "self_hosted", "domain": "www.example.org", "policies": []any{}})
+	})
+	f.run()
+	rows, _ := f.resolver().Rows(nil, func(string) bool { return true }, true)
+	if len(rows) != 3 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for _, row := range rows {
+		www := row.Name == "www.example.org"
+		if row.Proxied != www || *row.Path[0].Proxied != www || slices.Contains(row.Doubt, DoubtProxied) != www || www != (row.Access.State == AccessApp) {
+			t.Errorf("%s %s = %+v", row.Name, row.Type, row)
+		}
+	}
+}
+
+func TestAccessNeverCoversAWholeWildcard(t *testing.T) {
+	for _, c := range []struct{ host, decision, star, deep, open string }{
+		{"*.example.org", "allow", "not_known wildcard_name", "none ", "app "},
+		{"open.example.org", "bypass", "not_known wildcard_name", "none ", "bypass "},
+		{"*.example.org/admin", "allow", "not_known wildcard_name", "none ", "paths "},
+		{"*.deep.example.org", "allow", "not_known wildcard_name", "none ", "none "},
+		{"open.example.net", "allow", "none ", "none ", "none "},
+	} {
+		f := newFleet(t, "example.org")
+		f.proxied("A", "*.example.org", "203.0.113.10")
+		f.fake.Configure(func(s *cffake.Setup) {
+			s.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": c.host, "policies": []map[string]any{{"decision": c.decision}}})
+		})
+		f.run()
+		for name, want := range map[string]string{"*.example.org": c.star, "a.b.example.org": c.deep, "open.example.org": c.open} {
+			ways, _ := f.resolver().Name(name)
+			if a := f.resolver().Access(ways[0]); a.State+" "+a.Reason != want {
+				t.Errorf("an app for %s before %s = %+v", c.host, name, a)
+			}
+		}
+	}
+}
+
+func TestARecordCountsBeforeAStatedHostName(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.machines[1].Hosts = append(f.machines[1].Hosts, "home.example.org", "gone.example.org")
+	f.proxied("A", "home.example.org", "203.0.113.10") // edge-01 now
+	f.record("CNAME", "push.example.org", "home.example.org")
+	f.record("CNAME", "old.example.org", "gone.example.org")
+	f.record("CNAME", "nat.example.org", "edge-02.provider.example")
+	f.run()
+	f.leads("home.example.org", "arrives a | machine:edge-01")
+	f.leads("push.example.org", "arrives a | name:home.example.org > machine:edge-01")
+	f.leads("old.example.org", "nowhere no_record |")
+	f.leads("nat.example.org", "arrives b | machine:edge-02")
+	ways, _ := f.resolver().Name("push.example.org")
+	if a := f.resolver().Access(ways[0]); a.Reason != ReasonChainProxied {
+		t.Errorf("access = %+v", a)
+	}
+	ways, _ = f.resolver().Name("nat.example.org")
+	if h := ways[0].Hops[1]; h.How != services.HowStated || h.At == nil {
+		t.Errorf("the step to a stated host = %+v", h)
+	}
 }

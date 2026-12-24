@@ -5,6 +5,7 @@
 package names
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -34,6 +35,9 @@ const (
 	maxRecords     = 10000
 	maxTunnels     = 100
 	maxApps        = 500
+	maxAppHosts    = 5000 // of all applications of an account
+	maxRules       = 1000 // of one tunnel
+	maxConnectors  = 200  // of one tunnel
 	maxAddresses   = 2000
 )
 
@@ -175,16 +179,18 @@ type Held struct {
 	Addresses map[string]Holder `json:"addresses,omitempty"`
 	WaitUntil time.Time         `json:"wait_until,omitzero"`
 
-	byName   map[string][]Record // by lower-case name
-	parents  map[string]bool     // names that only have records below them
-	byZone   map[string]*Zone
-	accounts map[string]*Account
-	guards   map[string]*guards // by account
+	names     map[string]bool     // those with a record of any type
+	leading   map[string][]Record // those that say where a name goes
+	delegated map[string]bool     // names with an NS record
+	parents   map[string]bool     // names that only have records below them
+	byZone    map[string]*Zone
+	accounts  map[string]*Account
+	guards    map[string]*guards // by account
 }
 
 // index prepares the lookups that every question needs.
 func (h *Held) index() *Held {
-	h.byName, h.parents = map[string][]Record{}, map[string]bool{}
+	h.names, h.leading, h.delegated, h.parents = map[string]bool{}, map[string][]Record{}, map[string]bool{}, map[string]bool{}
 	h.byZone, h.accounts, h.guards = map[string]*Zone{}, map[string]*Account{}, map[string]*guards{}
 	for i := range h.Zones {
 		h.byZone[h.Zones[i].Name] = &h.Zones[i]
@@ -195,17 +201,36 @@ func (h *Held) index() *Held {
 			if h.zoneOf(r.Name) != z {
 				continue // a zone further down answers for the name
 			}
-			h.byName[r.Name] = append(h.byName[r.Name], r)
+			h.names[r.Name] = true
+			switch {
+			case r.leads():
+				h.leading[r.Name] = append(h.leading[r.Name], r)
+			case r.Type == "NS":
+				h.delegated[r.Name] = true
+			}
 			for up := parentOf(r.Name); len(up) > len(z.Name) && !h.parents[up]; up = parentOf(up) {
 				h.parents[up] = true
 			}
 		}
+	}
+	for _, records := range h.leading {
+		proxyAll(records)
 	}
 	for i := range h.Accounts {
 		h.accounts[h.Accounts[i].ID] = &h.Accounts[i]
 		h.guards[h.Accounts[i].ID] = guardsOf(h.Accounts[i].Apps)
 	}
 	return h
+}
+
+// proxyAll makes the A and AAAA records of a name proxied when one of them is, as
+// Cloudflare does.
+func proxyAll(records []Record) {
+	if slices.ContainsFunc(records, func(r Record) bool { return r.Proxied && r.Type != "CNAME" }) {
+		for i := range records {
+			records[i].Proxied = records[i].Proxied || records[i].Type != "CNAME"
+		}
+	}
 }
 
 func parentOf(name string) string {

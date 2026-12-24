@@ -43,6 +43,7 @@ const (
 	ReasonUnixSocket       = "unix_socket"
 	ReasonLoop             = "loop"
 	ReasonForbidden        = "forbidden"
+	ReasonTooManyWays      = "too_many_ways"
 	// ReasonUnfollowed: some name could not be followed to its end.
 	ReasonUnfollowed = "unfollowed"
 
@@ -52,7 +53,9 @@ const (
 	DoubtWithheld = "address_withheld"
 
 	tunnelSuffix = ".cfargotunnel.com"
-	maxSteps     = 8 // CNAMEs of one name
+	maxSteps     = 8     // CNAMEs of one name
+	maxWays      = 50    // of one name
+	maxRows      = 20000 // of one answer
 )
 
 // Was is the last machine an address belonged to.
@@ -75,9 +78,10 @@ type Way struct {
 	Was                       *Was
 	zone                      *Zone
 
-	// Host is the name the request has when it arrives at the machine, and Local
-	// where a tunnel hands it over there.
+	// Host is the name the request has when it arrives at the machine, Addr the address
+	// in the last record, and Local where a tunnel hands it over there.
 	Host  string
+	Addr  netip.Addr
 	Local *Local
 	// gap is why an absence on this way would prove nothing.
 	gap string
@@ -100,6 +104,17 @@ func (w *Way) end(end, reason string) {
 
 func (w *Way) uses(s Stamp, now time.Time) { w.gap = cmp.Or(w.gap, s.gap(now)) }
 
+// tooMany stands for all ways of a name that has more than are followed.
+func (w Way) tooMany() Way {
+	w.Hops, w.Doubt = w.Hops[:1:1], nil
+	if w.Proxied && !w.zone.Paused {
+		w.Doubt = []string{DoubtProxied}
+	}
+	w.NodeID, w.URLPath, w.Local, w.Was = "", "", nil, nil
+	w.End, w.Reason = EndNotKnown, ReasonTooManyWays
+	return w
+}
+
 func (w Way) clone() Way {
 	w.Hops, w.Doubt = slices.Clone(w.Hops), slices.Clone(w.Doubt)
 	return w
@@ -120,11 +135,13 @@ type Resolver struct {
 	told []string
 	// withheld: some machine does not say which addresses it has.
 	withheld bool
+	// past are the addresses in reports that are too old to count.
+	past map[netip.Addr]bool
 }
 
 // Resolver reads the import and the machines once.
 func (im *Importer) Resolver() *Resolver {
-	r := &Resolver{held: im.view(), now: im.now(), byID: map[string]*Machine{}, byAddr: map[netip.Addr][]string{}, byHost: map[string][]string{},
+	r := &Resolver{held: im.view(), now: im.now(), byID: map[string]*Machine{}, byAddr: map[netip.Addr][]string{}, byHost: map[string][]string{}, past: map[netip.Addr]bool{},
 		connects: func(string) bool { return false }}
 	r.status = im.status(r.held, r.now)
 	if r.status.Status == ImportOff {
@@ -142,6 +159,9 @@ func (im *Importer) Resolver() *Resolver {
 		m := &machines[i]
 		r.byID[m.ID] = m
 		r.withheld = r.withheld || m.Withheld
+		for _, addr := range m.Past {
+			r.past[addr] = true
+		}
 		for _, addr := range slices.Concat(m.Public, m.Mesh) {
 			r.byAddr[addr] = add(r.byAddr[addr], m.ID)
 		}
@@ -204,8 +224,8 @@ func (r *Resolver) Connect(connects func(nodeID string) bool, told []string) {
 	r.told = slices.Compact(r.told)
 }
 
-// Complete is why a name can lead to a machine without being listed there, or "".
-func (r *Resolver) Complete() string {
+// Unread is why a name can lead to a machine without being known at all, or "".
+func (r *Resolver) Unread() string {
 	if r.status.Status == ImportOff || r.status.Status == ImportRefused && r.held.ZonesRead.ReadAt.IsZero() {
 		return ImportOff
 	}
@@ -213,47 +233,59 @@ func (r *Resolver) Complete() string {
 	for _, z := range r.held.Zones {
 		gap = cmp.Or(gap, z.Read.gap(r.now))
 	}
-	if gap != "" {
-		return gap
-	}
-	r.All(func(w Way) {
-		if w.End != EndNotKnown || w.Reason == ReasonLoop {
-			return
-		}
-		switch w.Reason {
-		case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
-			gap = w.Reason
-		default:
-			gap = cmp.Or(gap, ReasonUnfollowed)
-		}
-	})
 	return gap
 }
 
-// All calls visit for each way of every imported name, and of every name that only
-// a rule tells of and a wildcard record answers for.
-func (r *Resolver) All(visit func(Way)) {
+// All calls visit with the ways of each imported name, and of each name that only a
+// rule tells of and a wildcard record answers for. It stops when visit returns false
+// or when it saw more ways than an answer can have, and then reports false.
+func (r *Resolver) All(visit func(ways []Way) bool) (whole bool) {
+	left := maxRows
+	see := func(ways []Way) bool {
+		left -= len(ways)
+		return left >= 0 && visit(ways)
+	}
 	for i := range r.held.Zones {
 		z := &r.held.Zones[i]
-		for _, rec := range z.Records {
-			if rec.leads() {
-				for _, w := range r.follow(z, rec, rec.Name, "") {
-					visit(w)
+		for from := 0; from < len(z.Records); {
+			name, to := z.Records[from].Name, from
+			var records []Record
+			for ; to < len(z.Records) && z.Records[to].Name == name; to++ {
+				if z.Records[to].leads() {
+					records = append(records, z.Records[to])
 				}
+			}
+			from = to
+			if r.held.zoneOf(name) == z {
+				records = r.held.leading[name]
+			}
+			if len(records) > 0 && !see(r.ways(z, records, name, "")) {
+				return false
 			}
 		}
 	}
 	for _, name := range r.told {
-		z, records, wildcard, _ := r.lookup(name)
-		if wildcard == "" {
-			continue
-		}
-		for _, rec := range records {
-			for _, w := range r.follow(z, rec, name, wildcard) {
-				visit(w)
-			}
+		if z, records, wildcard, _ := r.lookup(name); wildcard != "" && !see(r.ways(z, records, name, wildcard)) {
+			return false
 		}
 	}
+	return true
+}
+
+// ways follows the records of one name. More ways than maxWays become one that says
+// so, because records can multiply: each of many names can lead to all addresses of
+// another one.
+func (r *Resolver) ways(z *Zone, records []Record, name, wildcard string) (out []Way) {
+	for _, rec := range records {
+		more, ok := []Way(nil), len(records) <= maxWays
+		if ok {
+			more, ok = r.follow(z, rec, name, wildcard)
+		}
+		if out = append(out, more...); !ok || len(out) > maxWays {
+			return []Way{start(z, records[0], name, wildcard).tooMany()}
+		}
+	}
+	return out
 }
 
 // Name follows a name that something else than its record told of. Without a way it
@@ -264,11 +296,7 @@ func (r *Resolver) Name(name string) ([]Way, string) {
 	if z == nil {
 		return nil, services.ReasonDNSNotRead
 	}
-	var out []Way
-	for _, rec := range records {
-		out = append(out, r.follow(z, rec, name, wildcard)...)
-	}
-	return out, reason
+	return r.ways(z, records, name, wildcard), reason
 }
 
 // lookup finds the records that answer for a name as DNS does. z is nil when the
@@ -285,28 +313,20 @@ func (r *Resolver) lookup(name string) (z *Zone, records []Record, wildcard, rea
 		return z, nil, "", cmp.Or(gap, ReasonNever)
 	}
 	for at := name; len(at) > len(z.Name); at = parentOf(at) {
-		if slices.ContainsFunc(r.held.byName[at], func(rec Record) bool { return rec.Type == "NS" }) {
+		if r.held.delegated[at] {
 			return z, nil, "", ReasonDelegated
 		}
 	}
-	leading := func(at string) (out []Record) {
-		for _, rec := range r.held.byName[at] {
-			if rec.leads() {
-				out = append(out, rec)
-			}
-		}
-		return out
-	}
-	if len(r.held.byName[name]) > 0 {
-		if records = leading(name); len(records) == 0 {
+	if r.held.names[name] {
+		if records = r.held.leading[name]; len(records) == 0 {
 			reason = cmp.Or(gap, ReasonNoRecord)
 		}
 		return z, records, "", reason
 	}
 	between := r.held.parents[name]
 	for at := parentOf(name); len(at) >= len(z.Name); at = parentOf(at) {
-		if star := "*." + at; len(r.held.byName[star]) > 0 {
-			records = leading(star)
+		if star := "*." + at; r.held.names[star] {
+			records = r.held.leading[star]
 			switch {
 			case gap != "":
 				return z, nil, "", gap // the name can have a record that was not read
@@ -317,7 +337,7 @@ func (r *Resolver) lookup(name string) (z *Zone, records []Record, wildcard, rea
 			}
 			return z, records, star, ""
 		}
-		if len(r.held.byName[at]) > 0 {
+		if r.held.names[at] {
 			break // a wildcard further up does not reach below a name with records
 		}
 		between = between || r.held.parents[at]
@@ -325,29 +345,41 @@ func (r *Resolver) lookup(name string) (z *Zone, records []Record, wildcard, rea
 	return z, nil, "", cmp.Or(gap, ReasonNoRecord)
 }
 
-// follow goes from one record as far as the fleet's own addresses.
-func (r *Resolver) follow(z *Zone, rec Record, name, wildcard string) []Way {
+// start is a way at its record.
+func start(z *Zone, rec Record, name, wildcard string) Way {
 	w := Way{Name: name, Type: rec.Type, Zone: z.Name, Content: rec.Content, Proxied: rec.Proxied, Host: name, zone: z,
 		Hops: []services.Hop{{Kind: services.HopName, Label: name, Record: rec.Type, Proxied: &rec.Proxied, Wildcard: wildcard}}}
 	if rec.Proxied && !z.Paused {
 		w.Doubt = []string{DoubtProxied}
 	}
+	return w
+}
+
+// follow goes from one record as far as the fleet's own addresses. It reports false
+// when there are too many ways.
+func (r *Resolver) follow(z *Zone, rec Record, name, wildcard string) ([]Way, bool) {
+	w := start(z, rec, name, wildcard)
 	w.uses(z.Read, r.now)
 	if !z.Served {
 		w.end(EndNotKnown, ReasonZoneNotServed)
-		return []Way{w}
+		return []Way{w}, true
 	}
 	if own, _, _, reason := r.lookup(name); own != z || reason == ReasonDelegated {
 		w.end(EndNotKnown, ReasonDelegated) // a zone or nameserver further down answers
-		return []Way{w}
+		return []Way{w}, true
 	}
 	return r.step(w, z, rec, []string{name})
 }
 
-func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) []Way {
+func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) ([]Way, bool) {
 	at := z.Read.ReadAt
+	one := func(w Way) ([]Way, bool) { return []Way{w}, true }
+	stop := func(end, reason string) ([]Way, bool) {
+		w.end(end, reason)
+		return one(w)
+	}
 	if rec.Type != "CNAME" {
-		return []Way{r.land(w, rec.Content, at)}
+		return one(r.land(w, rec.Content, at))
 	}
 	target := rec.Content
 	if id, ok := strings.CutSuffix(target, tunnelSuffix); ok {
@@ -356,34 +388,33 @@ func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) []Way {
 		}
 		return r.tunnel(w, z, id)
 	}
-	if ids := r.byHost[target]; len(ids) == 1 {
-		return []Way{r.arrive(w, ids[0], 0, at)}
-	} else if len(ids) > 1 {
-		w.end(EndNotKnown, ReasonAddressShared)
-		return []Way{w}
-	}
 	if slices.Contains(passed, target) || len(passed) > maxSteps {
-		w.end(EndNotKnown, ReasonLoop)
-		return []Way{w}
+		return stop(EndNotKnown, ReasonLoop)
 	}
 	next, records, wildcard, reason := r.lookup(target)
 	if next == nil {
+		// No record that was read says more about it than an operator did.
+		if ids := r.byHost[target]; len(ids) == 1 {
+			w = r.arrive(w, ids[0], 0, at)
+			w.Hops[len(w.Hops)-1].How = services.HowStated
+			return one(w)
+		} else if len(ids) > 1 {
+			return stop(EndNotKnown, ReasonAddressShared)
+		}
 		if gap := r.held.ZonesRead.gap(r.now); gap != "" {
-			w.end(EndNotKnown, gap) // it can be in a zone that was not read
-			return []Way{w}
+			return stop(EndNotKnown, gap) // it can be in a zone that was not read
 		}
 		w.outside(target, at)
-		w.end(EndOutside, ReasonHostElsewhere)
-		return []Way{w}
+		return stop(EndOutside, ReasonHostElsewhere)
 	}
 	w.uses(next.Read, r.now)
-	if len(records) == 0 {
-		end := EndNotKnown
-		if reason == ReasonNoRecord {
-			end = EndNowhere
-		}
-		w.end(end, reason)
-		return []Way{w}
+	switch {
+	case len(records) > maxWays:
+		return nil, false
+	case len(records) == 0 && reason == ReasonNoRecord:
+		return stop(EndNowhere, reason)
+	case len(records) == 0:
+		return stop(EndNotKnown, reason)
 	}
 	var out []Way
 	for _, rec := range records {
@@ -392,9 +423,12 @@ func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) []Way {
 		if rec.Proxied && !next.Paused && !slices.Contains(way.Doubt, DoubtProxied) {
 			way.Doubt = append(way.Doubt, DoubtProxied)
 		}
-		out = append(out, r.step(way, next, rec, append(slices.Clone(passed), target))...)
+		more, ok := r.step(way, next, rec, append(slices.Clone(passed), target))
+		if out = append(out, more...); !ok || len(out) > maxWays {
+			return nil, false
+		}
 	}
-	return out
+	return out, true
 }
 
 func (w *Way) outside(label string, at time.Time) {
@@ -416,42 +450,56 @@ func (r *Resolver) land(w Way, content string, at time.Time) Way {
 	case !ok:
 		w.end(EndNotKnown, services.ReasonFieldMissing)
 	case len(ids) == 1:
+		w.Addr = addr
 		return r.arrive(w, ids[0], 0, at)
 	case len(ids) > 1:
 		w.end(EndNotKnown, ReasonAddressShared)
+	case r.past[addr]:
+		w.end(EndNotKnown, services.ReasonNodeSilent) // the machine can still have it
 	case private(addr):
 		w.end(EndNotKnown, ReasonAddressPrivate)
 	default:
-		last, had := r.held.Addresses[addr.String()]
-		former, listed := r.byID[last.NodeID]
-		switch {
-		case !had:
-			w.outside(addr.String(), at)
-			w.end(EndOutside, ReasonAddressUnknown)
-			if r.withheld {
-				w.Doubt = append(w.Doubt, DoubtWithheld)
-			}
-		case r.withheld:
-			w.end(EndNotKnown, services.ReasonWithheld) // it can have gone to that machine
-		case listed && !slices.ContainsFunc(former.Public, func(now netip.Addr) bool { return now.Is4() == addr.Is4() }):
-			w.end(EndNotKnown, services.ReasonNodeSilent) // it can still have it
-		default:
-			w.end(EndNowhere, ReasonAddressReleased)
-			if w.End == EndNowhere {
-				w.Was = &Was{NodeID: last.NodeID, Label: last.Label, Until: last.Until}
-			}
-		}
+		r.leave(&w, addr, at)
 	}
 	return w
 }
 
+// leave ends a way at a public address that no machine has now.
+func (r *Resolver) leave(w *Way, addr netip.Addr, at time.Time) {
+	last, had := r.held.Addresses[addr.String()]
+	former, listed := r.byID[last.NodeID]
+	was := &Was{NodeID: last.NodeID, Label: last.Label, Until: last.Until}
+	switch {
+	case !listed:
+		w.outside(addr.String(), at)
+		w.end(EndOutside, ReasonAddressUnknown)
+		if r.withheld {
+			w.Doubt = append(w.Doubt, DoubtWithheld)
+		}
+		if had {
+			w.Was = was // it was removed from Lattice, and may run and answer all the same
+		}
+	case r.withheld:
+		w.end(EndNotKnown, services.ReasonWithheld) // it can have gone to that machine
+	case !former.Reported:
+		w.end(EndNotKnown, services.ReasonNodeSilent)
+	case !slices.ContainsFunc(former.Outward, func(now netip.Addr) bool { return now.Is4() == addr.Is4() }):
+		// Behind NAT an address leads to it that its interfaces do not have.
+		w.end(EndNotKnown, services.ReasonNotVisible)
+	default:
+		if w.end(EndNowhere, ReasonAddressReleased); w.End == EndNowhere {
+			w.Was = was
+		}
+	}
+}
+
 // tunnel follows a record to a tunnel of the account that has the zone.
-func (r *Resolver) tunnel(w Way, z *Zone, id string) []Way {
+func (r *Resolver) tunnel(w Way, z *Zone, id string) ([]Way, bool) {
 	at := z.Read.ReadAt
 	w.Hops = append(w.Hops, services.Hop{Kind: services.HopTunnel, ID: id, How: services.HowCloudflare, At: &at})
-	stop := func(end, reason string) []Way {
+	stop := func(end, reason string) ([]Way, bool) {
 		w.end(end, reason)
-		return []Way{w}
+		return []Way{w}, true
 	}
 	account := r.held.accounts[z.Account]
 	if account == nil || account.TunnelsRead.ReadAt.IsZero() {
@@ -486,12 +534,15 @@ func (r *Resolver) tunnel(w Way, z *Zone, id string) []Way {
 		way.URLPath = rule.Path
 		way.Host = cmp.Or(rule.SendHost, w.Name)
 		out = append(out, r.rule(way, t, rule))
-		if rule.Path == "" {
-			return out
+		switch {
+		case len(out) > maxWays:
+			return nil, false
+		case rule.Path == "":
+			return out, true
 		}
 	}
 	w.end(EndNowhere, ReasonTunnelNoRule)
-	return append(out, w)
+	return append(out, w), true
 }
 
 // covers compares hosts as cloudflared does: a wildcard covers every depth.
@@ -573,6 +624,8 @@ func (r *Resolver) rule(w Way, t *Tunnel, rule Rule) Way {
 		return w
 	case len(ids) > 1:
 		return stop(EndNotKnown, ReasonAddressShared)
+	case r.past[addr]:
+		return stop(EndNotKnown, services.ReasonNodeSilent)
 	case private(addr):
 		return stop(EndNotKnown, ReasonAddressPrivate)
 	}

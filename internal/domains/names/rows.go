@@ -3,6 +3,7 @@ package names
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 )
@@ -23,6 +24,8 @@ type Row struct {
 	Doubt     []string        `json:"doubt,omitempty"`
 	Access    services.Access `json:"access"`
 	Path      []services.Hop  `json:"path"`
+	// loose: a front on the machine can send it to any service behind it.
+	loose bool
 }
 
 // Join follows a way on the machine where it arrives. may reports whether the
@@ -47,12 +50,12 @@ func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) 
 	if w.Local != nil {
 		onward = ground.At(w.NodeID, w.Local.Addr, w.Local.Port, w.Host, services.Hop{How: services.HowCloudflare, At: &w.Local.At})
 	} else {
-		onward = ground.Named(w.NodeID, w.Host)
+		onward = ground.Named(w.NodeID, w.Host, w.Addr)
 	}
 	out := make([]Row, 0, len(onward))
 	for _, on := range onward {
 		one := row
-		one.ServiceID = on.ServiceID
+		one.ServiceID, one.loose = on.ServiceID, on.Loose
 		one.Path = slices.Concat(row.Path, on.Hops)
 		one.Doubt = slices.Concat(row.Doubt, on.Doubt)
 		way := w
@@ -82,42 +85,74 @@ func hide(hops []services.Hop, may func(nodeID string) bool) []services.Hop {
 	return out
 }
 
-// Rows lists every way of every imported name.
-func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) []Row {
+// Rows lists every way of every imported name. It reports false when there are more
+// than one answer has, and leaves whole names out then. Without tunnels nothing says
+// which tunnel a name leads to.
+func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool, tunnels bool) ([]Row, bool) {
 	out := []Row{}
-	r.All(func(w Way) {
+	whole := r.All(func(ways []Way) bool {
 		type target struct {
 			service string
 			port    int
 		}
-		had := map[target]bool{}
-		for _, row := range r.Join(w, ground, may) {
-			// A front can listen on several ports for one name and target.
-			at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
-			if row.ServiceID == "" || !had[at] {
-				had[at] = true
-				out = append(out, row)
+		before := len(out)
+		for _, w := range ways {
+			had := map[target]bool{}
+			for _, row := range r.Join(w, ground, may) {
+				// A front can listen on several ports for one name and target.
+				at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
+				if row.ServiceID == "" || !had[at] {
+					had[at] = true
+					out = append(out, row)
+				}
+			}
+			if len(out)-before > maxWays {
+				out = append(out[:before], r.Join(ways[0].tooMany(), ground, may)...)
+				break
 			}
 		}
+		if len(out) > maxRows {
+			out = out[:before]
+			return false
+		}
+		return true
 	})
+	if !tunnels {
+		for i := range out {
+			out[i].hideTunnel()
+		}
+	}
 	slices.SortStableFunc(out, func(a, b Row) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Content, b.Content), cmp.Compare(a.URLPath, b.URLPath))
 	})
-	return out
+	return out, whole
+}
+
+func (r *Row) hideTunnel() {
+	if strings.HasSuffix(r.Content, tunnelSuffix) {
+		r.Content = ""
+	}
+	if at := slices.IndexFunc(r.Path, func(h services.Hop) bool { return h.Kind == services.HopTunnel }); at >= 0 {
+		r.Path = slices.Clone(r.Path)
+		r.Path[at].ID, r.Path[at].Label = "", ""
+	}
 }
 
 // Ending lists the names that end at each service of the machines in where.
 func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) map[string][]string {
 	out := map[string][]string{}
-	r.All(func(w Way) {
-		if w.End != "" || !where(w.NodeID) {
-			return
-		}
-		for _, row := range r.Join(w, ground, where) {
-			if row.End == EndService && !slices.Contains(out[row.ServiceID], row.Name) {
-				out[row.ServiceID] = append(out[row.ServiceID], row.Name)
+	r.All(func(ways []Way) bool {
+		for _, w := range ways {
+			if w.End != "" || !where(w.NodeID) {
+				continue
+			}
+			for _, row := range r.Join(w, ground, where) {
+				if row.End == EndService && !slices.Contains(out[row.ServiceID], row.Name) {
+					out[row.ServiceID] = append(out[row.ServiceID], row.Name)
+				}
 			}
 		}
+		return true
 	})
 	for id := range out {
 		slices.Sort(out[id])
@@ -125,10 +160,19 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 	return out
 }
 
-// OnPage puts what is known about names into the paths to one service. confined
-// says that the caller may not read every machine.
-func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, ground *services.Ground, may func(nodeID string) bool, confined bool) []services.Path {
-	var out []services.Path
+// Page is the page of one service, on the machine NodeID.
+type Page struct {
+	NodeID, Service string
+	Paths           []services.Path // from the rules on the machine
+	Ground          *services.Ground
+	May             func(nodeID string) bool
+	// Confined: the caller may not read every machine.
+	Confined bool
+}
+
+// OnPage puts what is known about names into the paths to a service. gap is why a
+// name that is not among them can lead there all the same, or "".
+func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	have := map[string]bool{}
 	key := func(p services.Path) string {
 		k := normal(p.Name)
@@ -146,27 +190,57 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 		}
 		return k
 	}
-	add := func(w Way) {
-		if w.NodeID != nodeID || w.End != "" {
-			return
+	// add takes the ways that pass the service, and reports whether one did.
+	add := func(row Row) bool {
+		at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == page.Service })
+		if at < 0 {
+			return false
 		}
-		for _, row := range r.Join(w, ground, may) {
-			at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == service })
-			if at < 0 {
-				continue
-			}
-			p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(row.Path[:at+1])}
-			access := row.Access
-			p.Hops[0].Access = &access
-			if have[whole(p)] {
-				continue
-			}
+		p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(row.Path[:at+1])}
+		access := row.Access
+		p.Hops[0].Access = &access
+		if !have[whole(p)] {
 			have[whole(p)], have[key(p)] = true, true
 			out = append(out, p)
 		}
+		return true
 	}
-	r.All(add)
-	for _, p := range paths {
+	behind := page.Ground.Behind(page.Service)
+	stuck := map[string]string{} // why a name goes no further on this machine
+	all := r.All(func(ways []Way) bool {
+		listed, open := false, false
+		for _, w := range ways {
+			if w.End == EndNotKnown && w.Reason != ReasonLoop {
+				switch w.Reason {
+				case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
+					gap = w.Reason
+				default:
+					gap = cmp.Or(gap, ReasonUnfollowed)
+				}
+			}
+			if w.NodeID != page.NodeID || w.End != "" {
+				continue
+			}
+			for _, row := range r.Join(w, page.Ground, page.May) {
+				if add(row) {
+					listed = true
+					continue
+				}
+				if row.End != EndService {
+					stuck[row.Name] = row.Reason
+				}
+				open = open || row.loose && behind || !row.loose && row.End == EndNotKnown
+			}
+		}
+		if open && !listed {
+			gap = cmp.Or(gap, ReasonUnfollowed)
+		}
+		return true
+	})
+	if !all {
+		gap = cmp.Or(gap, ReasonUnfollowed)
+	}
+	for _, p := range page.Paths {
 		if p.Name == "" {
 			out = append(out, p)
 			continue
@@ -174,9 +248,12 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 		if have[key(p)] {
 			continue
 		}
-		reason := r.whyNot(p.Name)
-		if confined && reason != services.ReasonDNSNotRead {
-			reason = "confined"
+		reason := stuck[normal(p.Name)]
+		if reason == "" {
+			reason = r.whyNot(p.Name)
+			if page.Confined && reason != services.ReasonDNSNotRead {
+				reason = "confined"
+			}
 		}
 		p.Hops = slices.Clone(p.Hops)
 		for i := range p.Hops {
@@ -189,7 +266,7 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 	slices.SortStableFunc(out, func(a, b services.Path) int {
 		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
 	})
-	return out
+	return out, gap
 }
 
 // whyNot says why a name of nginx is not known to lead to its rule.

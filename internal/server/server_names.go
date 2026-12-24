@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/ddns"
+	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/domains/names"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -52,20 +54,23 @@ func (s *Server) namesMachines() []names.Machine {
 			hosts[profile.NodeID] = append(hosts[profile.NodeID], profile.CNAMETarget)
 		}
 	}
-	nodes := s.store.Nodes()
+	nodes, now := s.store.Nodes(), s.now()
 	out := make([]names.Machine, 0, len(nodes))
 	for _, n := range nodes {
-		m := names.Machine{ID: n.ID, Label: n.EffectiveDisplayName(), Hosts: hosts[n.ID], Withheld: agentlevel.Withholds(n, model.AgentWithheldAddresses)}
+		m := names.Machine{ID: n.ID, Label: n.EffectiveDisplayName(), Hosts: hosts[n.ID], Seen: n.LastSeen, Withheld: agentlevel.Withholds(n, model.AgentWithheldAddresses)}
 		m.AddAddress(n.WireGuardIP, true)
 		if !m.Withheld {
 			for _, raw := range []string{n.PublicIP, n.PublicIPv6, n.InternalIP, n.InternalIPv6} {
 				m.AddAddress(raw, false)
 			}
-			report, _ := s.store.GuardRealitySnapshot(n.ID)
+			report, reported := s.store.GuardRealitySnapshot(n.ID)
+			m.Reported = reported && len(report.Reality.Interfaces) > 0 && now.Sub(report.ReceivedAt) <= attention.ControlReportTTL &&
+				!agentlevel.Withholds(n, model.AgentWithheldGuardReality)
+			if report.ReceivedAt.After(m.Seen) {
+				m.Seen = report.ReceivedAt
+			}
 			for _, i := range report.Reality.Interfaces {
-				for _, raw := range i.Addresses {
-					m.AddAddress(raw, strings.HasPrefix(i.Name, "tailscale") || strings.HasPrefix(i.Name, "wg"))
-				}
+				m.AddInterfaces(i.Addresses, strings.HasPrefix(i.Name, "tailscale") || strings.HasPrefix(i.Name, "wg"), m.Reported)
 			}
 		}
 		if n.Reachability != nil {
@@ -99,6 +104,15 @@ func fleetOnly(w http.ResponseWriter, p principal) bool {
 	return false
 }
 
+// importStatus is the state of the import as the caller may see it: the name of a
+// tunnel often is that of a machine.
+func importStatus(p principal, res *names.Resolver) names.Status {
+	if rbac.Allows(p.Principal, "node:read", "") {
+		return res.Status()
+	}
+	return res.Status().WithoutTunnels()
+}
+
 // handleNames answers GET /api/names.
 func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodGet {
@@ -110,7 +124,7 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 	}
 	res := s.names.Resolver()
 	may := func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }
-	rows := []names.Row{}
+	rows, whole := []names.Row{}, true
 	if res.Status().ReadAt != nil {
 		var ids []string
 		for _, n := range s.store.Nodes() {
@@ -122,9 +136,13 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			return
 		}
 		res.Connect(ground.Cloudflared, ground.Names())
-		rows = res.Rows(ground, may)
+		rows, whole = res.Rows(ground, may, rbac.Allows(p.Principal, "node:read", ""))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"as_of": s.now().UTC(), "import": res.Status(), "names": rows})
+	answer := map[string]any{"as_of": s.now().UTC(), "import": importStatus(p, res), "names": rows}
+	if !whole {
+		answer["cut"] = true
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // handleNamesRead answers POST /api/names/read. The import runs on its own; the
@@ -149,7 +167,7 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "names.read", Scope: "inventory:admin", Decision: "allow"})
-	writeJSON(w, http.StatusAccepted, map[string]any{"import": s.names.Resolver().Status()})
+	writeJSON(w, http.StatusAccepted, map[string]any{"import": importStatus(p, s.names.Resolver())})
 }
 
 // connect lets the resolver follow tunnels: it needs to know which machines run
@@ -183,19 +201,19 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 		return nil
 	}
 	res := s.names.Resolver()
+	gap := res.Unread()
 	if res.Status().ReadAt != nil {
 		if err := s.connect(r, res, item.Ground, node.ID); err != nil {
 			return err
 		}
+		paths, more := res.OnPage(names.Page{NodeID: node.ID, Service: item.Service.ID, Paths: item.ReachedBy.Paths, Ground: item.Ground, Confined: principalHasNodeRestriction(p),
+			May: func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }})
+		item.ReachedBy.SetPaths(paths)
+		gap = cmp.Or(gap, more)
 	}
-	if gap := res.Complete(); gap != "" {
+	if gap != "" {
 		section = services.NotKnown(gap)
 	}
-	if res.Status().ReadAt == nil {
-		return nil
-	}
-	item.ReachedBy.SetPaths(res.OnPage(node.ID, item.Service.ID, item.ReachedBy.Paths, item.Ground,
-		func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }, principalHasNodeRestriction(p)))
 	return nil
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,7 +36,7 @@ func namesFleet(tb testing.TB) *Server {
 		tunnels = append(tunnels, t)
 	}
 	for i := range 500 {
-		apps = append(apps, map[string]any{"name": "app", "type": "self_hosted", "domain": fmt.Sprintf("h%d.example.org", i*7), "policies": []map[string]any{{"decision": "allow"}}})
+		apps = append(apps, map[string]any{"id": fmt.Sprint(i), "name": "app", "type": "self_hosted", "domain": fmt.Sprintf("h%d.example.org", i*7), "policies": []map[string]any{{"decision": "allow"}}})
 	}
 	fake.Configure(func(c *cffake.Setup) { c.SetTunnels(tunnels...); c.SetApps("acc1", apps...) })
 	for z, zone := range []string{"example.org", "example.net"} {
@@ -105,5 +106,62 @@ func TestTheNamesOfTheBenchmarksLeadSomewhere(t *testing.T) {
 	all := answer(t, srv.handleNames, "/api/names").Body.String()
 	if followed < 99 || strings.Count(index, `"names":`) < 99 || strings.Count(all, `"zone":`) < 10000 {
 		t.Errorf("%d paths of %d, %d services with names, %d rows", followed, len(page.ReachedBy.Paths), strings.Count(index, `"names":`), strings.Count(all, `"zone":`))
+	}
+}
+
+// multiplied is pageFleet with many CNAMEs to one name that has many addresses, of
+// which 44 are those of the machines.
+func multiplied(tb testing.TB, cnames, addresses int) *Server {
+	tb.Helper()
+	srv := pageFleet(tb)
+	fake := cffake.New(tb, "example.org", "example.net")
+	for i := range addresses {
+		fake.Seed(cffake.Record{Type: "A", Name: "wide.example.org", Content: fmt.Sprintf("203.0.%d.%d", 113+i/250, i%250+1)})
+	}
+	for i := range cnames {
+		fake.Seed(cffake.Record{Type: "CNAME", Name: fmt.Sprintf("c%d.%s", i, []string{"example.net", "example.org"}[i/5000]), Content: "wide.example.org"})
+	}
+	token := filepath.Join(tb.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("x"), 0o400); err != nil {
+		tb.Fatal(err)
+	}
+	srv.names = srv.newNames(NamesOptions{TokenFile: token, DataDir: tb.TempDir(), API: fake.URL})
+	srv.names.Step(tb.Context())
+	if s := srv.names.Resolver().Status(); s.Status != names.ImportOK {
+		tb.Fatalf("import = %+v", s)
+	}
+	return srv
+}
+
+func BenchmarkNamesThatMultiply(b *testing.B) {
+	for _, c := range []struct{ cnames, addresses int }{{2000, 2000}, {5000, 5000}, {9950, 50}} {
+		srv := multiplied(b, c.cnames, c.addresses)
+		for what, ask := range map[string]func() *httptest.ResponseRecorder{
+			"names": func() *httptest.ResponseRecorder { return answer(b, srv.handleNames, "/api/names") },
+			"item":  func() *httptest.ResponseRecorder { return answer(b, srv.handleServiceItem, itemPath(fleetFront)) },
+			"index": func() *httptest.ResponseRecorder { return answer(b, srv.handleServiceIndex, "/api/services/index") },
+		} {
+			b.Run(fmt.Sprintf("%dx%d/%s", c.cnames, c.addresses, what), func(b *testing.B) {
+				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+				b.ReportAllocs()
+				size := 0
+				for b.Loop() {
+					size = ask().Body.Len()
+				}
+				b.ReportMetric(float64(size)/(1<<20), "answer-MB")
+				if what != "names" {
+					return
+				}
+				var before, after runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				rows, _ := srv.names.Resolver().Rows(nil, func(string) bool { return true }, true)
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				b.ReportMetric(float64(len(rows)), "rows")
+				b.ReportMetric((float64(after.HeapAlloc)-float64(before.HeapAlloc))/(1<<20), "live-MB")
+				runtime.KeepAlive(rows)
+			})
+		}
 	}
 }

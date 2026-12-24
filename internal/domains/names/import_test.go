@@ -59,7 +59,15 @@ func newFixture(t *testing.T, zones ...string) *fixture {
 // open starts over with what is on the disk.
 func (f *fixture) open() {
 	f.Importer = NewImporter(Options{TokenFile: f.file, DataDir: f.dir, Cipher: f.cipher, API: f.fake.URL},
-		func() []Machine { return f.machines }, f.clock, func(format string, args ...any) {
+		func() []Machine {
+			out := slices.Clone(f.machines)
+			for i := range out {
+				if out[i].Seen.IsZero() {
+					out[i].Seen = f.clock()
+				}
+			}
+			return out
+		}, f.clock, func(format string, args ...any) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			fmt.Fprintf(&f.log, format+"\n", args...)
@@ -612,7 +620,7 @@ func TestNoErrorRepeatsTheToken(t *testing.T) {
 	f := newFixture(t, "example.org")
 	f.seed()
 	for _, fault := range []cffake.Fault{
-		{Status: 403, Code: 9109, Message: "Invalid token " + marker + "\nsecond line " + strings.Repeat("é", 300)},
+		{Status: 403, Code: 9109, Message: "Invalid token " + marker[:4] + "\u200b" + marker[4:] + "\nsecond line " + strings.Repeat("é", 300)},
 		{Status: 500, Body: "Bearer " + marker},
 		{Status: 200, Body: `{"success":true,"result":"` + marker + `"}`},
 	} {
@@ -657,4 +665,228 @@ func machine(id, label string, addresses ...string) Machine {
 		m.AddAddress(a, strings.HasPrefix(a, "10.66."))
 	}
 	return m
+}
+
+func TestAListWithFewerItemsThanItSaysIsCut(t *testing.T) {
+	zone := `{"id":"zone1","name":"example.org","status":"active","account":{"id":"acc1"}}`
+	saas := `{"id":"a","type":"saas"}`
+	for _, c := range []struct{ path, part, items string }{
+		{"/zones", "zones", ""}, {"/zones", "zones", zone + "," + zone + "," + zone},
+		{"/accounts/acc1/access/apps", "access", ""}, {"/accounts/acc1/access/apps", "access", saas + "," + saas + "," + saas},
+	} {
+		f := newFleet(t, "example.org")
+		f.proxied("A", "www.example.org", "203.0.113.10")
+		f.record("CNAME", "blog.example.org", "pages.example.com")
+		f.run()
+		f.fake.Fault(c.path, cffake.Fault{Status: 200, Body: `{"success":true,"result":[` + c.items + `],"result_info":{"total_count":3}}`})
+		f.run()
+		if p := f.part(c.part); p.Status != PartCut || f.shown().Status != ImportPartial {
+			t.Errorf("%s of %q = %+v", c.part, c.items, p)
+		}
+		if c.part == "access" {
+			ways, _ := f.resolver().Name("www.example.org")
+			if a := f.resolver().Access(ways[0]); a.State != EndNotKnown || a.Reason != ReasonPartCut {
+				t.Errorf("access = %+v", a)
+			}
+		} else if c.items != "" {
+			f.leads("blog.example.org", "not_known part_cut |")
+		}
+	}
+}
+
+func TestAnApplicationWithoutItsPoliciesFailsThePart(t *testing.T) {
+	f := newFixture(t, "example.org")
+	for _, c := range []struct{ apps, status string }{
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org"}`, PartFailed},
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org","policies":null}`, PartFailed},
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org","policies":[]}`, PartOK},
+		{`{"id":"1","type":"warp"},{"id":"2","type":"bookmark","domain":"www.example.org"}`, PartOK}, // they stand before no host
+	} {
+		f.fake.Fault("/accounts/acc1/access/apps", cffake.Fault{Status: 200, Body: fmt.Sprintf(`{"success":true,"result":[%s],"result_info":{"total_count":%d}}`, c.apps, strings.Count(c.apps, `"id"`))})
+		f.run()
+		if p := f.part("access"); p.Status != c.status || c.status == PartFailed && p.Message != "the answer lacks the policies of an application" {
+			t.Errorf("%s: %+v", c.apps, p)
+		}
+	}
+}
+
+func TestTextsOfCloudflareLoseTheirUnprintableCharacters(t *testing.T) {
+	const odd = "\x1b[31m\u202e\u2028\u2029\u200b\u0085"
+	f := newFleet(t, "example.org")
+	f.proxied("A", "www"+odd+".example.org", "203.0.113.10")
+	f.record("A", "www.example.org", "203.0.113.20")
+	f.record("CNAME", "to.example.org", "pages"+odd+".example.com")
+	f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+	f.fake.Configure(func(c *cffake.Setup) {
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Push" + odd, "type": "self_hosted", "domain": "*.example.org", "policies": []map[string]any{{"decision": "allow" + odd}},
+			"destinations": []map[string]any{{"type": "public", "uri": "*.example.org"}, {"type": "public", "uri": "app.example.org/a" + odd}}})
+	})
+	f.tunnel(func(t *cffake.Tunnel) { t.Name = "ho" + odd + "me" }, cffake.Rule{Hostname: "app.example.org", Path: "^/a" + odd, Service: "http://10.9.9.9:80"},
+		cffake.Rule{Hostname: "app.example.org", Service: "http://nas" + odd + ".lan:80"})
+	f.fake.Fault("/accounts/acc1/cfd_tunnel/*/connections", cffake.Fault{Status: 403, Code: 1, Message: "Not" + odd + " allowed"})
+	f.run()
+
+	list, _ := f.resolver().Rows(nil, func(string) bool { return true }, true)
+	rows, _ := json.Marshal(list)
+	status, _ := json.Marshal(f.shown())
+	held, _ := json.Marshal(f.view())
+	for what, text := range map[string]string{"names": string(rows), "status": string(status), "cache": string(held), "log": strings.ReplaceAll(f.log.String(), "\n", "")} {
+		var plain any
+		if what != "log" {
+			if err := json.Unmarshal([]byte(text), &plain); err != nil {
+				t.Fatal(err)
+			}
+			text = fmt.Sprintf("%v", plain)
+		}
+		if at := strings.IndexFunc(text, unprintable); at >= 0 {
+			t.Errorf("%s has %q", what, text[max(0, at-20):at+4])
+		}
+	}
+	if p := f.part("tunnel_connectors"); p.Message != "Not[31m allowed" || p.Tunnel.Label != "ho[31mme" {
+		t.Errorf("connectors = %+v %+v", p, p.Tunnel)
+	}
+	// The name with them is not taken for the one without.
+	f.leads("www.example.org", "arrives b | machine:edge-02")
+}
+
+func TestAnIDOfCloudflareIsAWord(t *testing.T) {
+	for id, want := range map[string]bool{tunnelA: true, "023e105f4ecef8ad9ca31a8372d0c353": true, "": false, "a/../b": false, "a b": false, "\u202ea": false, strings.Repeat("a", 65): false} {
+		if isID(id) != want {
+			t.Errorf("%q = %t", id, !want)
+		}
+	}
+}
+
+func TestAnAnswerIsMeasuredBeforeItIsKept(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	record := `{"id":"r%d","name":"%s","type":"A","content":"203.0.113.1","proxied":false}`
+	many := []string{}
+	for i := range 101 {
+		many = append(many, fmt.Sprintf(record, i, "a.example.org"))
+	}
+	for _, c := range []struct{ what, path, part, result string }{
+		{"more records than were asked for", "/zones/zone1/dns_records", "records", "[" + strings.Join(many, ",") + "]"},
+		{"a long name", "/zones/zone1/dns_records", "records", "[" + fmt.Sprintf(record, 1, long) + "]"},
+		{"a large item", "/zones/zone1/dns_records", "records", `[{"id":"r","name":"a.example.org","type":"TXT","comment":"` + strings.Repeat("x", maxItem) + `"}]`},
+		{"a large answer", "/zones/zone1/dns_records", "records", `["` + strings.Repeat("x", maxBody) + `"]`},
+		{"a long zone", "/zones", "zones", `[{"id":"zone1","name":"` + long + `","status":"active","account":{"id":"acc1"}}]`},
+		{"a long service", "/accounts/acc1/cfd_tunnel/*/configurations", "tunnel_rules", `{"config":{"ingress":[{"service":"http://` + long + `:80"}]}}`},
+		{"many connectors", "/accounts/acc1/cfd_tunnel/*/connections", "tunnel_connectors", `[{}` + strings.Repeat(",{}", maxConnectors) + `]`},
+		{"a long host", "/accounts/acc1/access/apps", "access", `[{"id":"1","type":"self_hosted","policies":[],"domain":"` + long + `"}]`},
+	} {
+		f := newFixture(t, "example.org")
+		f.seed()
+		f.run()
+		f.fake.Fault(c.path, cffake.Fault{Status: 200, Body: `{"success":true,"result":` + c.result + `,"result_info":{"total_count":1}}`})
+		f.run()
+		if p := f.part(c.part); p.Status != PartFailed || p.Count == 0 {
+			t.Errorf("%s: %+v", c.what, p)
+		}
+	}
+
+	// A text that is not kept can be as long as it likes.
+	f := newFixture(t, "example.org")
+	f.fake.Seed(cffake.Record{Type: "TXT", Name: "example.org", Content: long})
+	f.run()
+	if p := f.part("records"); p.Status != PartOK {
+		t.Errorf("a long TXT record: %+v", p)
+	}
+}
+
+func TestTheRulesOfATunnelHaveALimit(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.proxied("CNAME", "first.example.org", tunnelA+".cfargotunnel.com")
+	f.proxied("CNAME", "last.example.org", tunnelA+".cfargotunnel.com")
+	rules := []cffake.Rule{{Hostname: "first.example.org", Service: "http://localhost:80"}}
+	for i := range maxRules {
+		rules = append(rules, cffake.Rule{Hostname: fmt.Sprintf("r%d.example.org", i), Service: "http://localhost:80"})
+	}
+	f.tunnel(nil, append(rules, cffake.Rule{Hostname: "last.example.org", Service: "http://localhost:80"})...)
+	if p := f.part("tunnel_rules"); p.Status != PartCut || p.Count != maxRules {
+		t.Errorf("rules = %+v", p)
+	}
+	f.leads("first.example.org", "arrives a | tunnel:home > machine:edge-01")
+	f.leads("last.example.org", "not_known part_cut | tunnel:home")
+
+	apps := []map[string]any{}
+	for i := range 30 {
+		to := []map[string]any{}
+		for n := range 200 {
+			to = append(to, map[string]any{"type": "public", "uri": fmt.Sprintf("a%d-%d.example.org", i, n)})
+		}
+		apps = append(apps, map[string]any{"id": fmt.Sprint(i), "type": "self_hosted", "policies": []any{}, "destinations": to})
+	}
+	f.fake.Configure(func(c *cffake.Setup) { c.SetApps("acc1", apps...) })
+	f.run()
+	if p := f.part("access"); p.Status != PartCut || p.Count != maxAppHosts/200 {
+		t.Errorf("applications = %+v", p)
+	}
+}
+
+func TestATokenFileThatIsEmptyForAMoment(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.record("A", "www.example.org", "203.0.113.10")
+	f.run()
+	cache := f.cache()
+	off := func(code string) {
+		t.Helper()
+		if s := f.shown(); !reflect.DeepEqual(s, Status{Status: ImportOff, Code: code}) {
+			t.Errorf("status = %+v", s)
+		}
+		if rows, _ := f.Resolver().Rows(nil, func(string) bool { return true }, true); len(rows) != 0 {
+			t.Errorf("names = %+v", rows)
+		}
+	}
+
+	// Off at once, and the cache stays for a minute.
+	f.writeToken("", 0o400)
+	f.Step(t.Context())
+	off("token_file_empty")
+	f.later(40 * time.Second)
+	f.Step(t.Context())
+	off("token_file_empty")
+	if f.cache() != cache {
+		t.Error("the cache was deleted at once")
+	}
+	// A new token is used at once.
+	f.fake.ForgetCalls()
+	f.writeToken(marker, 0o400)
+	f.Step(t.Context())
+	if s := f.shown(); s.Status != ImportOK || len(f.fake.Calls()) == 0 || len(f.view().Addresses) == 0 {
+		t.Errorf("with a token again: %+v, %d calls", s, len(f.fake.Calls()))
+	}
+
+	// Empty again: the minute counts from here.
+	for _, end := range []func(){func() { f.writeToken("", 0o400) }, func() { _ = os.Remove(f.file) }} {
+		f.writeToken("\n", 0o400)
+		f.Step(t.Context())
+		f.later(30 * time.Second)
+		end()
+		f.Step(t.Context())
+		if f.cache() == "" {
+			t.Error("the cache was deleted after 30 seconds")
+		}
+		f.later(30 * time.Second)
+		f.Step(t.Context())
+		if f.cache() != "" || len(f.view().Zones) != 0 {
+			t.Error("the cache is there after a minute")
+		}
+		f.writeToken(marker, 0o400)
+		f.run()
+	}
+
+	// The same after a start with an empty file.
+	f.writeToken("", 0o400)
+	f.open()
+	f.Step(t.Context())
+	off("token_file_empty")
+	if f.cache() == "" {
+		t.Error("a start deleted the cache at once")
+	}
+	f.writeToken(marker, 0o400)
+	f.fake.Fault("/zones", cffake.Fault{Status: 500, Body: "x"})
+	f.Step(t.Context())
+	if len(f.view().Zones) != 1 {
+		t.Error("the cache was not read")
+	}
 }

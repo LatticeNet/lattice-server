@@ -3,6 +3,7 @@ package names
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"maps"
 	"net"
 	"net/netip"
@@ -12,10 +13,24 @@ import (
 	"time"
 )
 
+// origin is how a tunnel talks to the service of a rule.
+type origin struct {
+	Host    string `json:"httpHostHeader"`
+	Bastion bool   `json:"bastionMode"`
+}
+
 // lacking is an answer without a field that everything else depends on. The part
 // fails: a guess would be told as a fact.
 func lacking(what string) *callError {
 	return &callError{status: 200, message: "the answer lacks " + what}
+}
+
+// tooLong reports a field that is longer than what it stands for can be.
+func tooLong(limit int, fields ...string) *callError {
+	if slices.ContainsFunc(fields, func(field string) bool { return len(field) > limit }) {
+		return &callError{status: 200, code: 200, message: "a field of the answer is too long"}
+	}
+	return nil
 }
 
 // readAll reads every part once, in one row. It starts from old, so a part that
@@ -94,22 +109,25 @@ func readZones(ctx context.Context, c *client) ([]Zone, bool, *callError) {
 			ID string `json:"id"`
 		} `json:"account"`
 	}
-	rows, _, cut, fail := list[row](ctx, c, "/zones", nil, 50, maxZones)
+	rows, total, cut, fail := list[row](ctx, c, "/zones", nil, 50, maxZones)
 	if fail != nil {
 		return nil, false, fail
 	}
 	out, seen := make([]Zone, 0, len(rows)), map[string]bool{}
 	for _, r := range rows {
-		if r.ID == "" || r.Name == "" || r.Status == "" || r.Account.ID == "" {
+		if !isID(r.ID) || r.Name == "" || r.Status == "" || !isID(r.Account.ID) {
 			return nil, false, lacking("a field of a zone")
+		}
+		if fail := tooLong(maxHost, r.Name); fail != nil {
+			return nil, false, fail
 		}
 		if !seen[r.ID] {
 			seen[r.ID] = true
-			out = append(out, Zone{ID: r.ID, Name: normal(r.Name), Account: r.Account.ID, Served: r.Status == "active" && r.Type != "partial", Paused: r.Paused})
+			out = append(out, Zone{ID: r.ID, Name: hostOf(r.Name), Account: r.Account.ID, Served: r.Status == "active" && r.Type != "partial", Paused: r.Paused})
 		}
 	}
 	slices.SortFunc(out, func(a, b Zone) int { return cmp.Compare(a.Name, b.Name) })
-	return out, cut, nil
+	return out, cut || len(out) < total, nil
 }
 
 func readRecords(ctx context.Context, c *client, z *Zone, limit int) ([]Record, bool, *callError) {
@@ -132,18 +150,24 @@ func readRecords(ctx context.Context, c *client, z *Zone, limit int) ([]Record, 
 		if r.ID == "" || r.Name == "" || r.Type == "" {
 			return nil, false, lacking("a field of a record")
 		}
+		if fail := tooLong(maxHost, r.ID, r.Name, r.Type); fail != nil {
+			return nil, false, fail
+		}
 		if seen[r.ID] {
 			continue
 		}
 		seen[r.ID] = true
-		rec := Record{Name: normal(r.Name), Type: strings.ToUpper(r.Type)}
+		rec := Record{Name: hostOf(r.Name), Type: strings.ToUpper(label(r.Type))}
 		if rec.leads() {
 			if r.Content == "" || r.Proxied == nil {
 				return nil, false, lacking("a field of a record")
 			}
-			rec.Content, rec.Proxied = r.Content, *r.Proxied
+			if fail := tooLong(maxHost, r.Content); fail != nil {
+				return nil, false, fail
+			}
+			rec.Content, rec.Proxied = exactly(r.Content), *r.Proxied
 			if rec.Type == "CNAME" {
-				rec.Content = normal(r.Content)
+				rec.Content = hostOf(r.Content)
 			}
 		}
 		out = append(out, rec)
@@ -214,12 +238,12 @@ func readTunnels(ctx context.Context, c *client, base string) ([]Tunnel, bool, *
 	out, seen := make([]Tunnel, 0, len(rows)), map[string]bool{}
 	for _, r := range rows {
 		up, known := map[string]bool{"healthy": true, "degraded": true, "down": false, "inactive": false}[r.Status]
-		if r.ID == "" || !known || r.Source != "local" && r.Source != "cloudflare" {
+		if !isID(r.ID) || !known || r.Source != "local" && r.Source != "cloudflare" {
 			return nil, false, lacking("a field of a tunnel")
 		}
 		if !seen[r.ID] {
 			seen[r.ID] = true
-			out = append(out, Tunnel{ID: strings.ToLower(r.ID), Name: r.Name, Up: up, Local: r.Source == "local"})
+			out = append(out, Tunnel{ID: strings.ToLower(r.ID), Name: label(r.Name), Up: up, Local: r.Source == "local"})
 		}
 	}
 	slices.SortFunc(out, func(a, b Tunnel) int { return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID)) })
@@ -233,10 +257,10 @@ func readTunnel(ctx context.Context, c *client, base string, t *Tunnel, clock fu
 	if t.Local {
 		t.Rules, t.RulesRead = nil, Stamp{}
 	} else {
-		rules, fail := readRules(ctx, c, base)
+		rules, cut, fail := readRules(ctx, c, base)
 		if fail == nil {
 			t.Rules = rules
-			t.RulesRead.read(clock(), false)
+			t.RulesRead.read(clock(), cut)
 		} else if t.RulesRead.fail(clock(), fail) {
 			t.Rules = nil
 		}
@@ -261,44 +285,50 @@ func readTunnel(ctx context.Context, c *client, base string, t *Tunnel, clock fu
 	return nil
 }
 
-func readRules(ctx context.Context, c *client, base string) ([]Rule, *callError) {
-	type origin struct {
-		Host    string `json:"httpHostHeader"`
-		Bastion bool   `json:"bastionMode"`
+// readRules reads the first rules of a tunnel. What one of them settles does not
+// change with those that follow.
+func readRules(ctx context.Context, c *client, base string) ([]Rule, bool, *callError) {
+	type ingress struct {
+		Hostname string `json:"hostname"`
+		Path     string `json:"path"`
+		Service  string `json:"service"`
+		Origin   origin `json:"originRequest"`
 	}
 	var answer struct {
 		Config *struct {
-			Ingress []struct {
-				Hostname string `json:"hostname"`
-				Path     string `json:"path"`
-				Service  string `json:"service"`
-				Origin   origin `json:"originRequest"`
-			} `json:"ingress"`
-			Origin origin `json:"originRequest"`
+			Ingress json.RawMessage `json:"ingress"`
+			Origin  origin          `json:"originRequest"`
 		} `json:"config"`
 	}
 	if _, fail := c.get(ctx, base+"/configurations", nil, &answer); fail != nil {
-		return nil, fail
+		return nil, false, fail
 	}
-	if answer.Config == nil || answer.Config.Ingress == nil {
-		return nil, lacking("the rules of a tunnel")
+	if answer.Config == nil {
+		return nil, false, lacking("the rules of a tunnel")
 	}
-	out := make([]Rule, 0, len(answer.Config.Ingress))
-	for _, r := range answer.Config.Ingress {
+	rules, whole, ok := itemsOf[ingress](answer.Config.Ingress, maxRules)
+	if !ok {
+		return nil, false, lacking("the rules of a tunnel")
+	}
+	out := make([]Rule, 0, len(rules))
+	for _, r := range rules {
 		if r.Service == "" {
-			return nil, lacking("the service of a rule")
+			return nil, false, lacking("the service of a rule")
 		}
-		rule := Rule{Host: normal(r.Hostname), Path: r.Path, Service: withoutUser(r.Service), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
+		if fail := cmp.Or(tooLong(maxHost, r.Hostname, r.Origin.Host, answer.Config.Origin.Host), tooLong(maxField, r.Path, r.Service)); fail != nil {
+			return nil, false, fail
+		}
+		rule := Rule{Host: hostOf(r.Hostname), Path: label(r.Path), Service: withoutUser(exactly(r.Service)), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
 		if host, _, err := net.SplitHostPort(rule.SendHost); err == nil {
 			rule.SendHost = host
 		}
-		rule.SendHost = normal(rule.SendHost)
+		rule.SendHost = hostOf(rule.SendHost)
 		if r.Origin.Bastion || answer.Config.Origin.Bastion {
 			rule.Service = "bastion" // the client says where it wants to go
 		}
 		out = append(out, rule)
 	}
-	return out, nil
+	return out, !whole, nil
 }
 
 // withoutUser drops a name and password from the address of a service.
@@ -315,17 +345,22 @@ func withoutUser(service string) string {
 }
 
 func readOrigins(ctx context.Context, c *client, base string) ([]string, *callError) {
-	var answer []struct {
+	type connector struct {
 		Conns []struct {
 			OriginIP string `json:"origin_ip"`
 		} `json:"conns"`
 	}
-	if _, fail := c.get(ctx, base+"/connections", nil, &answer); fail != nil {
+	var raw json.RawMessage
+	if _, fail := c.get(ctx, base+"/connections", nil, &raw); fail != nil {
 		return nil, fail
 	}
+	connectors, whole, ok := itemsOf[connector](raw, maxConnectors)
+	if !ok || !whole {
+		return nil, lacking("a list of connectors")
+	}
 	seen := map[string]bool{}
-	for _, connector := range answer {
-		for _, conn := range connector.Conns {
+	for _, one := range connectors {
+		for _, conn := range one.Conns {
 			addr, err := netip.ParseAddr(conn.OriginIP)
 			if err != nil {
 				return nil, lacking("the address of a connector")
@@ -358,23 +393,37 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 			} `json:"overrides"`
 		} `json:"destinations"`
 		SelfHosted []string `json:"self_hosted_domains"`
-		Policies   []struct {
+		Policies   *[]struct {
 			Decision string `json:"decision"`
 		} `json:"policies"`
 	}
-	rows, _, cut, fail := list[row](ctx, c, base+"/access/apps", nil, 100, maxApps)
+	rows, total, cut, fail := list[row](ctx, c, base+"/access/apps", nil, 100, maxApps)
 	if fail != nil {
 		return nil, false, fail
 	}
-	out := []App{}
+	out, seen, hosts := []App{}, map[string]bool{}, 0
 	for _, r := range rows {
+		if r.ID == "" {
+			return nil, false, lacking("the id of an application")
+		}
+		if fail := tooLong(maxHost, r.ID, r.Type); fail != nil {
+			return nil, false, fail
+		}
+		if seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
 		if r.Type == "" {
 			return nil, false, lacking("the type of an application")
 		}
 		if slices.Contains(otherApps, r.Type) {
 			continue
 		}
-		app := App{Name: r.Name, Unclear: !slices.Contains(guardingApps, r.Type)}
+		if r.Policies == nil {
+			// One of them can let everybody through.
+			return nil, false, lacking("the policies of an application")
+		}
+		app := App{Name: label(r.Name), Unclear: !slices.Contains(guardingApps, r.Type)}
 		for _, d := range r.Destinations {
 			switch {
 			case d.Type == "public" || d.Type == "" && d.URI != "":
@@ -385,7 +434,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 				host, _, _ := strings.Cut(appHost(d.URI), "/")
 				for _, o := range d.Overrides {
 					if o.Behavior == "public" {
-						app.Public = append(app.Public, host+o.Path)
+						app.Public = append(app.Public, host+label(o.Path))
 					}
 				}
 			case strings.Contains(d.Type, "worker"):
@@ -402,17 +451,23 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 				app.Hosts = []string{appHost(r.Domain)}
 			}
 		}
-		for _, p := range r.Policies {
+		for _, p := range *r.Policies {
 			if p.Decision == "" {
 				return nil, false, lacking("the decision of a policy")
 			}
-			if !slices.Contains(app.Decisions, p.Decision) {
-				app.Decisions = append(app.Decisions, p.Decision)
+			if word := label(p.Decision); !slices.Contains(app.Decisions, word) {
+				app.Decisions = append(app.Decisions, word)
 			}
+		}
+		if fail := cmp.Or(tooLong(maxField, app.Hosts...), tooLong(maxField, app.Public...)); fail != nil {
+			return nil, false, fail
+		}
+		if hosts += len(app.Hosts) + len(app.Public); hosts > maxAppHosts {
+			return out, true, nil
 		}
 		out = append(out, app)
 	}
-	return out, cut, nil
+	return out, cut || len(seen) < total, nil
 }
 
 // appHost writes the host and path an application protects without a scheme. A
@@ -423,7 +478,7 @@ func appHost(uri string) string {
 	}
 	host, path, _ := strings.Cut(uri, "/")
 	if path == "" || path == "*" {
-		return normal(host)
+		return hostOf(host)
 	}
-	return normal(host) + "/" + path
+	return hostOf(host) + "/" + label(path)
 }

@@ -87,6 +87,9 @@ func pageFleet(tb testing.TB) *Server {
 		}
 	}
 	for _, f := range units.Facts {
+		if f.Entity == fleetFront && f.Key == "service.listen" {
+			f.Value = []byte(`{"ports":["tcp/0.0.0.0:7001","tcp/0.0.0.0:443","tcp/[::]:443"]}`)
+		}
 		front.Facts = append(front.Facts, model.GraphFact{Entity: f.Entity, Key: f.Key, Value: f.Value})
 	}
 	core := model.FactBatch{NodeID: "node-00", Collector: "containers", Schema: model.GraphSchemaV1, Hash: "core", TTLSec: 86400, ObservedAt: now.Add(time.Second),

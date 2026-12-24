@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -104,7 +105,7 @@ func TestANameLeadsThroughNginxToItsService(t *testing.T) {
 	f := newNamesFixture(t)
 	f.record("A", "push.example.org", "203.0.113.10", true)
 	f.fake.Configure(func(c *cffake.Setup) {
-		c.SetApps("acc1", map[string]any{"name": "Push", "type": "self_hosted", "domain": "push.example.org", "policies": []map[string]any{{"decision": "allow"}}})
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Push", "type": "self_hosted", "domain": "push.example.org", "policies": []map[string]any{{"decision": "allow"}}})
 	})
 	f.read()
 	got := f.names()
@@ -534,5 +535,187 @@ func TestTheCloudflareTokenIsNowhereElse(t *testing.T) {
 	})
 	if err != nil || !files["state.json"] || !files[names.CacheName] {
 		t.Errorf("files = %v %v", files, err)
+	}
+}
+
+// The interfaces of a machine count for as long as a report of its firewall does.
+func TestAnInterfaceReportHasAnAge(t *testing.T) {
+	f := newNamesFixture(t)
+	f.guards["node-a"].Interfaces = []model.GuardInterface{{Name: "eth0", Addresses: []string{"203.0.113.10/24", "198.51.100.200/24"}}, {Name: "wg0", Addresses: []string{"10.66.0.10/24"}}}
+	f.minute()
+	of := func() names.Machine {
+		t.Helper()
+		for _, m := range f.srv.namesMachines() {
+			if m.ID == "node-a" {
+				return m
+			}
+		}
+		t.Fatal("no node-a")
+		return names.Machine{}
+	}
+	if m := of(); !m.Reported || len(m.Outward) != 2 || len(m.Past) != 0 || !slices.Contains(m.Public, netip.MustParseAddr("198.51.100.200")) || m.Seen.IsZero() {
+		t.Errorf("with a current report = %+v", m)
+	}
+	delete(f.guards, "node-a")
+	f.minutes(6)
+	if m := of(); m.Reported || len(m.Outward) != 0 || len(m.Past) != 3 || slices.Contains(m.Public, netip.MustParseAddr("198.51.100.200")) || !slices.Contains(m.Public, netip.MustParseAddr("203.0.113.10")) {
+		t.Errorf("with an old report = %+v", m)
+	}
+}
+
+// nginx has a block for a.example.org and b.example.org that leads to Bark, and one
+// for *.example.org that leads to the notes. The agent sends the first name of each.
+func TestAWildcardRuleOfNginxProvesNoService(t *testing.T) {
+	f := newNamesFixture(t)
+	units := slices.Clone(f.lists["node-a/units"])
+	link := func(name, to, port string) model.GraphEdge {
+		return model.GraphEdge{To: to, Rel: "proxies_to", Attrs: map[string]string{"server_name": name, "listen": "443", "target_port": port}}
+	}
+	units[0].links = []model.GraphEdge{link("a.example.org", "systemd/bark-server.service", "7001"), link("*.example.org", "systemd-user/1000/notes.service", "7100")}
+	f.units("node-a", units...)
+	f.record("A", "a.example.org", "203.0.113.10", false)
+	section := func(id string) services.Section {
+		t.Helper()
+		page, raw := f.page(id)
+		checkSections(t, id, raw)
+		return *page.ReachedBy.Names
+	}
+	ok, open := services.Section{State: "ok"}, services.NotKnown("unfollowed")
+	f.read()
+	f.leads("a.example.org", "service "+pageBark)
+	if got := section(pageBark); got != ok {
+		t.Errorf("names of Bark = %+v", got)
+	}
+
+	f.record("A", "b.example.org", "203.0.113.10", false)
+	f.behindTunnel("t.example.org", "https://localhost:443")
+	f.read()
+	f.leads("b.example.org", "not_known rule_by_wildcard")
+	f.leads("t.example.org", "not_known rule_by_wildcard")
+	for _, row := range f.names().Names {
+		if last := row.Path[len(row.Path)-1]; row.Name != "a.example.org" && (last.Kind != "machine" || last.ID != "node-a" || row.NodeID != "node-a" || row.ServiceID != "") {
+			t.Errorf("row = %+v", row)
+		}
+	}
+	for id, want := range map[string]services.Section{pageBark: open, pageUser: open, pageNginx: open, pageSSH: ok, pageShop: ok} {
+		if got := section(id); got != want {
+			t.Errorf("names of %s = %+v, want %+v", id, got, want)
+		}
+	}
+	// The path of the wildcard rule stays on the page and says why it is a gap.
+	f.record("A", "*.example.org", "203.0.113.10", false)
+	f.read()
+	page, _ := f.page(pageUser)
+	at := slices.IndexFunc(page.ReachedBy.Paths, func(p services.Path) bool { return p.Name == "*.example.org" })
+	if at < 0 || page.ReachedBy.Paths[at].Hops[1].Reason != "rule_by_wildcard" {
+		t.Errorf("paths = %+v", page.ReachedBy.Paths)
+	}
+}
+
+func TestAFrontThatDoesNotListenForTheRecordProvesNoService(t *testing.T) {
+	f := newNamesFixture(t)
+	n, _ := f.store.Node("node-a")
+	n.PublicIPv6 = "2001:db8::10"
+	if err := f.store.UpsertNode(n); err != nil {
+		t.Fatal(err)
+	}
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	f.record("AAAA", "push.example.org", "2001:db8::10", false)
+	f.record("AAAA", "other.example.org", "2001:db8::10", false) // known from a handshake
+	ports := func(listen string, ports ...string) {
+		units := slices.Clone(f.lists["node-a/units"])
+		link := units[0].links[0]
+		link.Attrs = map[string]string{"server_name": "push.example.org", "listen": listen, "target_port": "7001"}
+		units[0] = loopbackUnit("nginx.service", link, ports...)
+		f.units("node-a", units...)
+		f.read()
+	}
+	const no = "not_known front_not_listening"
+	ports("443", "tcp/0.0.0.0:443", "tcp/[::]:443")
+	f.leads("push.example.org", "service "+pageBark, "service "+pageBark)
+	f.leads("other.example.org", "service "+pageNginx)
+	ports("443", "tcp/0.0.0.0:443")
+	f.leads("push.example.org", "service "+pageBark, no)
+	f.leads("other.example.org", no)
+	ports("127.0.0.1:8443", "tcp/127.0.0.1:8443")
+	f.leads("push.example.org", no, no)
+	page, _ := f.page(pageBark)
+	if p := page.ReachedBy.Paths; len(p) != 1 || p[0].Hops[1].Reason != "front_not_listening" || *page.ReachedBy.Names != services.NotKnown("unfollowed") {
+		t.Errorf("Bark is reached by %+v, names %+v", p, page.ReachedBy.Names)
+	}
+}
+
+func TestWithoutNodeReadNothingNamesATunnel(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("CNAME", "shop.example.org", awayTunnel+".cfargotunnel.com", true)
+	f.behindTunnel("nothing.example.org", "http_status:503") // it ends in the tunnel, at no machine
+	f.record("CNAME", "plain.example.org", "pages.example.com", false)
+	f.read()
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	ask := func(method, path string, scopes ...string) (string, namesAnswer) {
+		t.Helper()
+		res := doBearerJSON(t, f.handler, method, path, "", f.token(scopes))
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		var out namesAnswer
+		if err != nil || res.StatusCode/100 != 2 || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s = %d %s", path, res.StatusCode, raw)
+		}
+		return string(raw), out
+	}
+	secrets := []string{homeTunnel, awayTunnel, "hidden tunnel", `"home"`, "cfargotunnel"}
+	full, _ := ask(http.MethodGet, "/api/names", "inventory:read", "node:read")
+	for _, secret := range secrets {
+		if !strings.Contains(full, secret) {
+			t.Errorf("with node:read %q is not there", secret)
+		}
+	}
+	bare, out := ask(http.MethodGet, "/api/names", "inventory:read")
+	read, _ := ask(http.MethodPost, "/api/names/read", "inventory:admin")
+	for _, secret := range secrets {
+		if strings.Contains(bare, secret) || strings.Contains(read, secret) {
+			t.Errorf("without node:read %q is there", secret)
+		}
+	}
+	if len(out.Import.Parts) != 8 || len(out.Names) != 3 {
+		t.Fatalf("answer = %s", bare)
+	}
+	for _, row := range out.Names {
+		want := ""
+		if row.Name == "plain.example.org" {
+			want = "pages.example.com"
+		} else if row.Path[1].Kind != "tunnel" {
+			t.Errorf("path = %+v", row.Path)
+		}
+		if row.Content != want {
+			t.Errorf("%s has the content %q", row.Name, row.Content)
+		}
+	}
+}
+
+// A name that arrives at the machine and that no rule names can be a further name of
+// any block of nginx.
+func TestANameWithoutARuleCanLeadToAnyServiceBehindNginx(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	f.read()
+	section := func(id string) services.Section {
+		t.Helper()
+		page, _ := f.page(id)
+		return *page.ReachedBy.Names
+	}
+	ok, open := services.Section{State: "ok"}, services.NotKnown("unfollowed")
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	if got := section(pageBark); got != ok {
+		t.Errorf("with its own name alone = %+v", got)
+	}
+	f.record("A", "edge.example.org", "203.0.113.10", false)
+	f.read()
+	f.leads("edge.example.org", "machine no_rule")
+	// realm forwards to the notes whatever the name is, and nginx does not.
+	for id, want := range map[string]services.Section{pageBark: open, pageNginx: open, pageSSH: ok, pageUser: ok, pageShop: ok} {
+		if got := section(id); got != want {
+			t.Errorf("names of %s = %+v, want %+v", id, got, want)
+		}
 	}
 }

@@ -19,8 +19,8 @@ func TestRenewalWindowAndGrace(t *testing.T) {
 		{162 * hour, 54 * hour, 18 * hour},
 	} {
 		var c certificate
-		c.fact.NotBefore = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-		c.fact.NotAfter = c.fact.NotBefore.Add(tc.life)
+		c.NotBefore = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		c.NotAfter = c.NotBefore.Add(tc.life)
 		if c.window() != tc.window || c.grace() != tc.grace {
 			t.Errorf("%s: window %s grace %s, want %s and %s", tc.life, c.window(), c.grace(), tc.window, tc.grace)
 		}

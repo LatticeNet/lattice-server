@@ -109,3 +109,11 @@ func (s *Service) offer(ledger store.ServiceLedger) {
 	p := s.propose(ledger)
 	s.Signable, s.Proposed, s.ObservedHash = true, &p, p.hash()
 }
+
+// withdraw says why a declared service that is on no list cannot be signed.
+func (s *Service) withdraw() {
+	s.SignableReason = RefusedNotFound
+	if s.BalanceReason == ReasonWithheld {
+		s.SignableReason = ReasonWithheld
+	}
+}

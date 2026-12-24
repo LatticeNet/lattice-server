@@ -1,11 +1,8 @@
 package attention
 
 import (
-	"cmp"
-	"encoding/json"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
@@ -14,12 +11,8 @@ import (
 )
 
 const (
-	certEntityKind = "cert"
 	managerCertbot = "certbot"
 	managerTarget  = "target" // an endpoint the operator told the agent to watch
-
-	factCert    = "tls.cert"
-	factRenewal = "tls.renewal"
 
 	day = 24 * time.Hour
 	// A renewer starts when a third of the lifetime is left, at most 30 days.
@@ -28,23 +21,11 @@ const (
 	maxRenewalWindow = 30 * day
 	maxRenewalGrace  = 3 * day
 	certCritical     = 5 * day
-
-	// maxLineages is where an agent cuts the list of a node.
-	maxLineages = 100
 )
 
-// certificate is one lineage on a node.
+// certificate is one lineage on a node with the uses that were seen.
 type certificate struct {
-	id, nodeID, name string
-	manager          string
-	known            bool // the certificate itself was read
-	fact             struct {
-		SubjectCN string    `json:"subject_cn"`
-		DNSNames  []string  `json:"dns_names"`
-		NotBefore time.Time `json:"not_before"`
-		NotAfter  time.Time `json:"not_after"`
-	}
-	scheduled *bool // nil when the agent cannot tell
+	services.Certificate
 	// servedBy holds the services that were seen using it. The agent cannot see
 	// every use, so an empty list proves nothing.
 	servedBy []*services.Service
@@ -57,68 +38,22 @@ type certificate struct {
 type certUse struct {
 	report    graph.Count // the last one that was looked at
 	servedBy  []string    // services seen using it, until two reports lack them
+	servedAt  time.Time   // when the report arrived that had them
 	lacking   int         // reports in a row without a seen use
 	scheduled int         // of those, the last ones in a row with a scheduled renewal
 }
 
-// parseCertID reads "cert:<node>/lineage/<manager>/<name>". Agents before the
-// lineages name a certificate by its fingerprint; that has no manager.
-func parseCertID(id string) certificate {
-	path, ok := strings.CutPrefix(id, certEntityKind+":")
-	nodeID, rest, _ := strings.Cut(path, "/")
-	lineage, isLineage := strings.CutPrefix(rest, "lineage/")
-	manager, _, _ := strings.Cut(lineage, "/")
-	if !ok || !isLineage {
-		return certificate{nodeID: nodeID}
-	}
-	return certificate{id: id, nodeID: nodeID, manager: manager}
-}
-
 func (l *ledger) readCertificates(snap graph.NodeSnapshot) {
-	listed, foreign := map[string]int{}, map[string]bool{}
-	for _, e := range snap.Entities {
-		if e.Kind != certEntityKind {
-			continue
-		}
-		c := parseCertID(e.ID)
-		if c.id == "" {
-			foreign[c.nodeID] = true
-			continue
-		}
-		c.name = cmp.Or(e.Name, SubjectKey(c.nodeID, c.id))
-		listed[c.nodeID]++
-		l.certs = append(l.certs, c)
+	read := services.CertificatesOf(snap)
+	l.certReports = read.Reports
+	for nodeID, whole := range read.Whole {
+		l.whole[[2]string{nodeID, services.SourceCerts}] = whole
+	}
+	for _, c := range read.List {
+		l.certs = append(l.certs, certificate{Certificate: c})
 	}
 	for i := range l.certs {
-		l.certByID[l.certs[i].id] = &l.certs[i]
-	}
-	undated := map[string]bool{}
-	for _, src := range snap.Sources {
-		if src.Collector == sourceCerts {
-			undated[src.NodeID] = src.CapturedAt.IsZero()
-			usable := src.Status == graph.StatusFresh && !undated[src.NodeID]
-			if usable {
-				l.certReports[src.NodeID] = src
-			}
-			l.whole[[2]string{src.NodeID, sourceCerts}] = usable && !foreign[src.NodeID] && listed[src.NodeID] < maxLineages
-		}
-	}
-	for _, f := range snap.Facts {
-		c := l.certByID[f.Entity]
-		if c == nil || f.Origin != graph.OriginObserved || f.Status != graph.StatusFresh || undated[c.nodeID] {
-			continue
-		}
-		switch f.Key {
-		case factCert:
-			c.known = json.Unmarshal(f.Value, &c.fact) == nil && !c.fact.NotAfter.IsZero()
-		case factRenewal:
-			var renewal struct {
-				Scheduled *bool `json:"scheduled"`
-			}
-			if json.Unmarshal(f.Value, &renewal) == nil {
-				c.scheduled = renewal.Scheduled
-			}
-		}
+		l.certByID[l.certs[i].ID] = &l.certs[i]
 	}
 	for _, e := range l.links {
 		if c := l.certByID[e.To]; c != nil && e.Rel == services.RelSecuredBy {
@@ -132,7 +67,7 @@ func (l *ledger) serve(c *certificate, serviceID string) {
 	if s == nil {
 		// The services of the node are listed by another collector and can be
 		// missing for a moment. The link alone proves a use.
-		s = &services.Service{ID: serviceID, LocalName: SubjectKey(c.nodeID, serviceID)}
+		s = &services.Service{ID: serviceID, LocalName: SubjectKey(c.NodeID, serviceID)}
 	}
 	c.servedBy = append(c.servedBy, s)
 }
@@ -144,24 +79,24 @@ func (w *Watch) observeUses(l *ledger) {
 	next := make(map[string]certUse, len(l.certs))
 	for i := range l.certs {
 		c := &l.certs[i]
-		u := w.uses[c.id]
-		if r, ok := l.certReports[c.nodeID]; ok {
-			u.observe(c, r.Count)
+		u := w.uses[c.ID]
+		if r, ok := l.certReports[c.NodeID]; ok {
+			u.observe(c, r)
 		}
-		next[c.id] = u
+		next[c.ID] = u
 		if c.used() {
 			continue
 		}
 		for _, id := range u.servedBy {
 			l.serve(c, id)
-			l.link(graph.EdgeRecord{From: id, To: c.id, Rel: services.RelSecuredBy})
+			l.link(graph.EdgeRecord{From: id, To: c.ID, Rel: services.RelSecuredBy})
 		}
 		c.unsure = !c.used() && (u.lacking < confirmScans || c.renewed() && u.scheduled < confirmScans)
 	}
 	w.uses = next
 }
 
-func (u *certUse) observe(c *certificate, report graph.Count) {
+func (u *certUse) observe(c *certificate, report graph.SourceRecord) {
 	isNew, inARow := report.After(u.report)
 	if !isNew {
 		return
@@ -169,9 +104,9 @@ func (u *certUse) observe(c *certificate, report graph.Count) {
 	if !inARow {
 		u.lacking, u.scheduled = 0, 0
 	}
-	u.report = report
+	u.report = report.Count
 	if len(c.servedBy) > 0 {
-		u.servedBy, u.lacking, u.scheduled = nil, 0, 0
+		u.servedBy, u.servedAt, u.lacking, u.scheduled = nil, report.ObservedAt, 0, 0
 		for _, s := range c.servedBy {
 			u.servedBy = append(u.servedBy, s.ID)
 		}
@@ -200,30 +135,35 @@ func (w *Watch) InUse() map[string]bool {
 	return out
 }
 
-func (c certificate) names() []string {
-	if len(c.fact.DNSNames) > 0 || c.fact.SubjectCN == "" {
-		return c.fact.DNSNames
+// Uses lists by certificate the services that were seen using it, until two
+// reports lack them.
+func (w *Watch) Uses() map[string]services.EarlierUse {
+	out := map[string]services.EarlierUse{}
+	for id, u := range w.uses {
+		if len(u.servedBy) > 0 {
+			out[id] = services.EarlierUse{By: u.servedBy, At: u.servedAt}
+		}
 	}
-	return []string{c.fact.SubjectCN}
+	return out
 }
 
-func (c certificate) left(now time.Time) time.Duration { return c.fact.NotAfter.Sub(now) }
+func (c certificate) left(now time.Time) time.Duration { return c.NotAfter.Sub(now) }
 
 func (c certificate) window() time.Duration {
-	if c.fact.NotBefore.IsZero() {
+	if c.NotBefore.IsZero() {
 		return maxRenewalWindow
 	}
-	return min(maxRenewalWindow, c.fact.NotAfter.Sub(c.fact.NotBefore)/3)
+	return min(maxRenewalWindow, c.NotAfter.Sub(c.NotBefore)/3)
 }
 
 func (c certificate) grace() time.Duration { return min(maxRenewalGrace, c.window()/3) }
 
-func (c certificate) due(now time.Time) bool { return c.known && c.left(now) < c.window() }
+func (c certificate) due(now time.Time) bool { return c.Known && c.left(now) < c.window() }
 
-func (c certificate) used() bool { return len(c.servedBy) > 0 || c.manager == managerTarget }
+func (c certificate) used() bool { return len(c.servedBy) > 0 || c.Manager == managerTarget }
 
 // renewed reports that something on the node is known to schedule a renewal.
-func (c certificate) renewed() bool { return c.scheduled != nil && *c.scheduled }
+func (c certificate) renewed() bool { return c.Scheduled != nil && *c.Scheduled }
 
 // quiet reports a lineage that no service was seen using and that nothing is
 // known to renew. It is most likely left over, and never worth a message.
@@ -236,20 +176,20 @@ func (c certificate) affects() store.IncidentAffects {
 		found.add(store.AffectedService, s.LocalName, s.ID)
 	}
 	if len(found) > 0 {
-		found.hostnames(c.names(), c.id)
+		found.hostnames(c.Names(), c.ID)
 	}
 	return found.affects()
 }
 
 func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Problem, *Ending) {
-	if !c.known {
+	if !c.Known {
 		return nil, nil
 	}
 	if !c.due(l.now) {
 		if open == nil {
 			return nil, nil
 		}
-		return nil, recovered(open, "is renewed", "It is valid until "+c.fact.NotAfter.UTC().Format(time.DateOnly)+".")
+		return nil, recovered(open, "is renewed", "It is valid until "+c.NotAfter.UTC().Format(time.DateOnly)+".")
 	}
 	if c.unsure || open == nil && c.quiet() {
 		return nil, nil
@@ -261,9 +201,9 @@ func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Pr
 	left := c.left(l.now)
 	advice, why := "", ""
 	switch {
-	case c.manager == managerCertbot && w.renewerFailed(l, c.nodeID):
+	case c.Manager == managerCertbot && w.renewerFailed(l, c.NodeID):
 		advice, why = AdviceRenewalFailed, "The last run of certbot failed."
-	case c.scheduled != nil && !*c.scheduled:
+	case c.Scheduled != nil && !*c.Scheduled:
 		advice, why = AdviceRenewalNotScheduled, "Nothing on the node schedules a renewal."
 	case left < c.window()-c.grace():
 		advice, why = AdviceRenewalOverdue, "It should have been renewed by now."
@@ -273,7 +213,7 @@ func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Pr
 		return nil, nil
 	}
 	days := int(math.Floor(float64(left) / float64(day)))
-	node := l.nodeNames[c.nodeID]
+	node := l.nodeNames[c.NodeID]
 	state := fmt.Sprintf("%d days left", days)
 	switch {
 	case left <= 0:
@@ -284,15 +224,15 @@ func (w *Watch) certificate(l *ledger, c certificate, open *store.Incident) (*Pr
 		state = "1 day left"
 	}
 	p := &Problem{
-		Kind: KindCertRenewalFailing, NodeID: c.nodeID, SubjectKind: SubjectCertificate, SubjectID: c.id,
-		SubjectName: "Certificate " + c.name + " on " + node,
-		Critical:    left < certCritical && c.used(), Since: c.fact.NotAfter.Add(-c.window()),
+		Kind: KindCertRenewalFailing, NodeID: c.NodeID, SubjectKind: SubjectCertificate, SubjectID: c.ID,
+		SubjectName: "Certificate " + c.Name + " on " + node,
+		Critical:    left < certCritical && c.used(), Since: c.NotAfter.Add(-c.window()),
 		Affects: affects, Advice: advice, DaysLeft: &days,
 	}
 	p.Text = Text{
 		Title: p.SubjectName + " is not being renewed: " + state,
 		Detail: fmt.Sprintf("%s is valid until %s (%s). %s %s", p.SubjectName,
-			c.fact.NotAfter.UTC().Format(time.DateOnly), state, why, used),
+			c.NotAfter.UTC().Format(time.DateOnly), state, why, used),
 		Line: p.SubjectName + ": " + state,
 	}
 	return p, nil
@@ -317,13 +257,13 @@ func (w *Watch) renewerFailed(l *ledger, nodeID string) bool {
 func (l *ledger) holdsCertbot(nodeID string) bool {
 	due, told := false, false
 	for _, c := range l.certs {
-		if c.nodeID != nodeID || c.manager != managerCertbot {
+		if c.NodeID != nodeID || c.Manager != managerCertbot {
 			continue
 		}
 		if c.due(l.now) && c.unsure {
 			return true
 		}
-		told = told || !c.known || c.due(l.now) && !c.quiet()
+		told = told || !c.Known || c.due(l.now) && !c.quiet()
 		due = due || c.due(l.now)
 	}
 	return due && !told
@@ -332,7 +272,7 @@ func (l *ledger) holdsCertbot(nodeID string) bool {
 func (l *ledger) affectedByCertbot(nodeID string) store.IncidentAffects {
 	var found dependants
 	for _, c := range l.certs {
-		if c.nodeID != nodeID || c.manager != managerCertbot {
+		if c.NodeID != nodeID || c.Manager != managerCertbot {
 			continue
 		}
 		for _, item := range c.affects().Items {

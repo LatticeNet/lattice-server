@@ -160,12 +160,8 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 	}
 	var item services.Item
 	if ok {
-		earlier := map[string]services.EarlierUse{}
-		if uses := s.attention.uses.Load(); uses != nil {
-			earlier = *uses
-		}
 		var err error
-		if item, ok, err = services.One(r.Context(), s.serviceHost(), node, service, earlier); err != nil {
+		if item, ok, err = services.One(r.Context(), s.serviceHost(), node, service, s.earlierUses()); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -175,6 +171,10 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	now := s.now().UTC()
+	if err := s.addServiceNames(r, p, node, &item); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	s.addServiceMachines(p, node, &item)
 	item.ReachedBy.Forwards = serviceForwards(node, &item.Service)
 	item.ReachedBy.Settle()
@@ -204,7 +204,7 @@ func (s *Server) handleServiceIndex(w http.ResponseWriter, r *http.Request, p pr
 	}
 	list, err := services.Index(r.Context(), s.serviceHost(), func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
-	})
+	}, s.earlierUses(), s.indexNames(r, p))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

@@ -629,14 +629,28 @@ type IndexEntry struct {
 	// SignedName is what an operator called the service, in its declaration or in an
 	// adopted record that waits. It is absent when it says nothing new.
 	SignedName string `json:"signed_name,omitempty"`
+	// Names are the names that end at the service.
+	Names []string `json:"names,omitempty"`
 }
 
 // Index answers GET /api/services/index: every service that List has, plumbing
-// included, on the nodes visible reports true for.
-func Index(ctx context.Context, host Host, visible func(nodeID string) bool) ([]IndexEntry, error) {
-	r, err := read(ctx, host, visibleNodes(host, visible))
+// included, on the nodes visible reports true for. named, unless it is nil, finds
+// the names that end at each service. earlier is as for One.
+func Index(ctx context.Context, host Host, visible func(nodeID string) bool, earlier map[string]EarlierUse, named func(*Ground) (map[string][]string, error)) ([]IndexEntry, error) {
+	nodes := visibleNodes(host, visible)
+	var kinds []string
+	if named != nil {
+		kinds = append(kinds, CertEntityKind)
+	}
+	r, err := read(ctx, host, nodes, kinds...)
 	if err != nil {
 		return nil, err
+	}
+	var names map[string][]string
+	if named != nil {
+		if names, err = named(r.ground(nodes, earlier)); err != nil {
+			return nil, err
+		}
 	}
 	rows := r.all
 	for _, s := range r.absent {
@@ -651,7 +665,7 @@ func Index(ctx context.Context, host Host, visible func(nodeID string) bool) ([]
 	}
 	out := make([]IndexEntry, 0, len(rows))
 	for _, s := range rows {
-		e := IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System, SignedName: recorded[s.ID]}
+		e := IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System, SignedName: recorded[s.ID], Names: names[s.ID]}
 		if s.Declaration != nil {
 			e.SignedName = s.Declaration.Name
 		}

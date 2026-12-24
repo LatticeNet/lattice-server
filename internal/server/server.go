@@ -84,7 +84,10 @@ type Options struct {
 	// SelfMonitor wires the control plane's own history (metrics.db): its
 	// process and host, store writes, route groups, plugin calls and the
 	// node metrics agents beat in. Its zero value keeps no history.
-	SelfMonitor   SelfMonitorOptions
+	SelfMonitor SelfMonitorOptions
+	// Names is where the token that reads names from Cloudflare is, and where they
+	// are kept.
+	Names         NamesOptions
 	AdminUsername string
 	AdminPassword string
 	Build         BuildInfo
@@ -427,6 +430,9 @@ type Server struct {
 	// selfmon records the control plane's own history into metrics.db; nil
 	// when no metrics store is wired.
 	selfmon *selfMonitor
+	// names holds what Cloudflare says about the names of the fleet; see
+	// server_names.go.
+	names namesState
 	// selfmonUnavailable is why there is no metrics store although a data
 	// directory was configured; the self-monitoring reads answer 503 with it.
 	selfmonUnavailable string
@@ -931,7 +937,9 @@ func New(opts Options) (*Server, error) {
 	s.selfmon = newSelfMonitor(opts.SelfMonitor, s.logger, s.now,
 		func(id string) bool { _, ok := s.store.Node(id); return ok },
 		func(id string) bool { _, ok := s.loadedPlugin(id); return ok })
+	s.names = s.newNames(opts.Names)
 	if !opts.DisableRenewalScheduler {
+		s.names.Start()
 		s.startRenewalScheduler()
 		// Before the sweeper and before serving: the mark reads the fleet's
 		// LastSeen as the previous process left it, and the first beat that
@@ -1648,6 +1656,7 @@ func (s *Server) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	s.names.Close(ctx)
 	s.cutoff.Close()
 	s.sendLoginSummaries(true)
 	s.sendOwedAlerts(s.now())

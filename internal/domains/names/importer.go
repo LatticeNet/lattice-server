@@ -386,19 +386,15 @@ func readToken(path string) (token, state, code string) {
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	switch {
-	case err != nil:
+	if err != nil {
 		return "", ImportRefused, codeUnreadable
-	case info.IsDir():
+	}
+	if info.IsDir() {
 		// What Docker mounts when the file is not on the host.
 		return "", ImportOff, codeMissing
-	case !info.Mode().IsRegular():
-		return "", ImportRefused, codeInvalid
-	case info.Mode().Perm()&0o077 != 0:
-		return "", ImportRefused, codeMode
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
-		return "", ImportRefused, codeOwner
+	if code := notPrivate(info, os.Geteuid()); code != "" {
+		return "", ImportRefused, code
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxToken+1))
 	if err != nil {
@@ -412,6 +408,20 @@ func readToken(path string) (token, state, code string) {
 		return "", ImportRefused, codeInvalid
 	}
 	return token, "", ""
+}
+
+// notPrivate is why a file is not one that only the user uid can read, or "".
+func notPrivate(info fs.FileInfo, uid int) string {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	switch {
+	case !info.Mode().IsRegular():
+		return codeInvalid
+	case info.Mode().Perm()&0o077 != 0:
+		return codeMode
+	case !ok || int(stat.Uid) != uid:
+		return codeOwner
+	}
+	return ""
 }
 
 // Status is the import as GET /api/names shows it.

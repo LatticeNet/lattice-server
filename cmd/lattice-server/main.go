@@ -336,6 +336,7 @@ func main() {
 		TraceStore:    traceStore,
 		GraphStore:    graphStore,
 		SelfMonitor:   selfMonitor,
+		Names:         server.NamesOptions{TokenFile: os.Getenv("LATTICE_CLOUDFLARE_TOKEN_FILE"), DataDir: dataDir, Cipher: keyRes.Cipher},
 		WebFS:         os.DirFS(webRoot),
 		AdminUsername: os.Getenv("LATTICE_ADMIN_USERNAME"),
 		AdminPassword: os.Getenv("LATTICE_ADMIN_PASSWORD"),

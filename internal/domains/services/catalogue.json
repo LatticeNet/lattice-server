@@ -25,6 +25,7 @@
   {"kind": "realm", "title": "realm relay", "category": "proxy", "provides": "relayed connections", "unit": ["realm.service", "realm@*.service", "realm-*.service", "realm_*.service"], "exe": ["realm"]},
   {"kind": "frps", "title": "frp server", "category": "network", "provides": "frp tunnels", "unit": ["frps*.service"], "exe": ["frps"], "image": ["snowdreamtech/frps", "fatedier/frps"]},
   {"kind": "frpc", "title": "frp client", "category": "network", "provides": "frp tunnels", "unit": ["frpc*.service"], "exe": ["frpc"], "image": ["snowdreamtech/frpc", "fatedier/frpc"]},
+  {"kind": "cloudflared", "title": "Cloudflare Tunnel", "category": "network", "provides": "Cloudflare tunnels", "unit": ["cloudflared*.service"], "exe": ["cloudflared"], "image": ["cloudflare/cloudflared"]},
   {"kind": "tailscale", "title": "Tailscale", "category": "network", "provides": "the tailnet connection", "unit": ["tailscaled.service"], "exe": ["tailscaled"], "image": ["tailscale/tailscale", "ghcr.io/tailscale/tailscale"]},
   {"kind": "wireguard", "title": "WireGuard interface", "category": "network", "provides": "a WireGuard tunnel", "unit": ["wg-quick@*.service"]},
   {"kind": "croc", "title": "croc file relay", "category": "network", "unit": ["croc*.service"], "exe": ["croc"], "image": ["schollz/croc"]},

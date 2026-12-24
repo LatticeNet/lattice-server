@@ -1,5 +1,6 @@
 // Package cffake is an in-memory stand-in for the part of the Cloudflare API
-// v4 the DDNS provider uses. The ddns and server tests share it so both run
+// v4 the DDNS provider and the import of names use (names.go has what only the
+// import reads). The ddns, names and server tests share it so all run
 // against the same record semantics: PATCH changes only the fields it is sent,
 // PUT replaces the whole record, a name holding a CNAME refuses an A or AAAA
 // record with error 81054, and a comment longer than the Free plan's 100
@@ -42,15 +43,11 @@ type Server struct {
 	*httptest.Server
 
 	mu      sync.Mutex
-	zones   []zone
+	zones   []Zone
 	records []Record
 	writes  []Write
 	nextID  int
-}
-
-type zone struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	names   namesState
 }
 
 type apiError struct {
@@ -67,7 +64,7 @@ func New(t testing.TB, zoneNames ...string) *Server {
 	t.Helper()
 	s := &Server{}
 	for i, name := range zoneNames {
-		s.zones = append(s.zones, zone{ID: fmt.Sprintf("zone%d", i+1), Name: name})
+		s.zones = append(s.zones, Zone{ID: fmt.Sprintf("zone%d", i+1), Name: name, Status: "active", Type: "full", Account: Account{ID: "acc1", Name: "someone@example.com's Account"}})
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -131,11 +128,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if s.serveNamesLocked(w, r, parts) {
+		return
+	}
 	switch {
 	case len(parts) == 1 && parts[0] == "zones" && r.Method == http.MethodGet:
-		ok(w, s.zones)
+		listed(s, w, r, s.zones, len(s.zones))
 	case len(parts) == 3 && parts[0] == "zones" && parts[2] == "dns_records" && r.Method == http.MethodGet:
 		q := r.URL.Query()
+		if q.Get("name") == "" {
+			records := s.zoneRecordsLocked(parts[1])
+			listed(s, w, r, records, len(records)+s.names.phantom)
+			return
+		}
 		ok(w, s.matchLocked(q.Get("name"), q.Get("type")))
 	case len(parts) == 3 && parts[0] == "zones" && parts[2] == "dns_records" && r.Method == http.MethodPost:
 		body, rec, apiErr := decode(r)

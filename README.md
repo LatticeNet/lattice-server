@@ -81,6 +81,17 @@ cannot read (damaged, or written by a newer release before a rollback) is
 moved aside as `metrics.db.unreadable-<unix time>` and a fresh one started;
 the server never refuses to start over it.
 
+The server can read from Cloudflare where the names of the fleet lead, and shows
+them on the pages of services and at `GET /api/names`. It is off until
+`LATTICE_CLOUDFLARE_TOKEN_FILE` names a file with an API token that can read:
+Zone, DNS, Cloudflare Tunnel, and Access: Apps and Policies. Only GET requests to
+`api.cloudflare.com` are made, every 15 minutes. The file has to belong to the
+server's user with mode 0400; one that others can read is refused. In a container,
+mount the directory that holds the file and not the file itself, or a new token is
+not seen until the container is made again. What was read is kept encrypted in
+`cloudflare.json` beside the state, and is deleted within a minute after the token
+file is gone.
+
 The outbound probe is a separate program, `lattice-probe`, that runs beside
 the server and listens on a unix socket, `/run/lattice-probe/probe.sock` by
 default (`LATTICE_PROBE_SOCKET` to change it). vpn-core's Probe page reaches

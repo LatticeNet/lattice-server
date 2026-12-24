@@ -217,7 +217,7 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		}
 		listed, open := false, false
 		for _, w := range ways {
-			if w.End == EndNotKnown && w.Reason != ReasonLoop {
+			if w.End == EndNotKnown && w.Reason != ReasonLoop && !r.passesBy(w, page.NodeID) {
 				switch w.Reason {
 				case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
 					gap = w.Reason
@@ -280,6 +280,17 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
 	})
 	return out, gap
+}
+
+// passesBy reports that a way ends at a private address which is not one of the
+// machine: a loopback address, or one that a current report of its interfaces lacks.
+func (r *Resolver) passesBy(w Way, nodeID string) bool {
+	if w.Reason != ReasonAddressPrivate {
+		return false
+	}
+	m := r.byID[nodeID]
+	// Link-local addresses are not kept, so nothing shows that one is missing.
+	return w.Addr.IsLoopback() || m != nil && m.Reported && !w.Addr.IsLinkLocalUnicast() && !slices.Contains(m.Own, w.Addr)
 }
 
 // whyNot says why a name of nginx is not known to lead to its rule. It leads

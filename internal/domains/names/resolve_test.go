@@ -505,6 +505,38 @@ func TestWhetherAllNamesAreKnown(t *testing.T) {
 	}
 }
 
+func TestWhichPrivateAddressesCanBeOfAMachine(t *testing.T) {
+	var f *fixture
+	fresh := func() {
+		f = newFleet(t, "example.org")
+		f.machines[0].AddInterfaces([]string{"203.0.113.10/24", "192.168.1.10/24", "169.254.7.7/16"}, false, true)
+		f.machines[0].Reported = true
+	}
+	gaps := func(what, reported, silent string) {
+		t.Helper()
+		f.run()
+		for id, want := range map[string]string{"a": reported, "b": silent} {
+			if _, got := f.resolver().OnPage(Page{NodeID: id, May: func(string) bool { return true }}); got != want {
+				t.Errorf("%s: names of %s = %q, want %q", what, id, got, want)
+			}
+		}
+	}
+	fresh()
+	f.record("A", "local.example.org", "127.0.0.1")
+	f.record("AAAA", "local.example.org", "::1")
+	gaps("loopback", "", "")
+	f.record("A", "nas.example.org", "192.168.1.77")
+	f.proxied("CNAME", "printer.example.org", tunnelA+".cfargotunnel.com")
+	f.tunnel(nil, cffake.Rule{Hostname: "printer.example.org", Service: "http://192.168.1.78"})
+	f.leads("printer.example.org", "not_known address_private a | tunnel:home > machine:edge-01")
+	gaps("another host in a private network", "", ReasonUnfollowed)
+	for _, own := range []string{"192.168.1.10", "169.254.7.7"} {
+		fresh()
+		f.record("A", "own.example.org", own)
+		gaps(own, ReasonUnfollowed, ReasonUnfollowed)
+	}
+}
+
 func TestAccessBeforeAName(t *testing.T) {
 	const name = "app.example.org"
 	app := func(name string, uris []string, decisions ...string) map[string]any {

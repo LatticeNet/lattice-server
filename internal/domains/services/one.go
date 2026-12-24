@@ -588,6 +588,9 @@ type IndexEntry struct {
 	Ports    []string `json:"ports"`
 	Health   string   `json:"health"`
 	System   bool     `json:"system"`
+	// SignedName is what an operator called the service, in its declaration or in an
+	// adopted record that waits. It is absent when it says nothing new.
+	SignedName string `json:"signed_name,omitempty"`
 }
 
 // Index answers GET /api/services/index: every service that List has, plumbing
@@ -604,9 +607,20 @@ func Index(ctx context.Context, host Host, visible func(nodeID string) bool) ([]
 		}
 	}
 	sortServices(rows)
+	recorded := map[string]string{}
+	for _, record := range r.pending {
+		recorded[record.ServiceID] = cmp.Or(recorded[record.ServiceID], record.Name)
+	}
 	out := make([]IndexEntry, 0, len(rows))
 	for _, s := range rows {
-		out = append(out, IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System})
+		e := IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System, SignedName: recorded[s.ID]}
+		if s.Declaration != nil {
+			e.SignedName = s.Declaration.Name
+		}
+		if e.SignedName == e.Title || e.SignedName == e.Name {
+			e.SignedName = ""
+		}
+		out = append(out, e)
 	}
 	return out, nil
 }

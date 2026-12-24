@@ -17,6 +17,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/netguard"
+	"github.com/LatticeNet/lattice-server/internal/network"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
 )
@@ -75,8 +76,11 @@ type serviceFirewall struct {
 	// machine that Lattice manages.
 	Default string `json:"default,omitempty"`
 	// ConfirmedAt is when the machine last reported the table that these rules make.
-	ConfirmedAt *time.Time        `json:"confirmed_at,omitempty"`
-	NotVisible  []string          `json:"not_visible,omitempty"`
+	ConfirmedAt *time.Time `json:"confirmed_at,omitempty"`
+	NotVisible  []string   `json:"not_visible,omitempty"`
+	// OtherTables are the nftables tables that something other than Lattice made.
+	// Each of them can block what the rules here allow.
+	OtherTables []string          `json:"other_tables,omitempty"`
 	Listeners   []serviceListener `json:"listeners,omitempty"`
 }
 
@@ -95,7 +99,7 @@ type serviceGuardRule struct {
 	Remote   string          `json:"remote"`
 	Group    *nodeNetworkRef `json:"group,omitempty"`
 	Comment  string          `json:"comment,omitempty"`
-	ranges   []model.GuardPortRange
+	lines    []network.NFTInputRule
 }
 
 type serviceGate struct {
@@ -321,7 +325,14 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 	if svc.Truncated {
 		out.NotVisible = append(out.NotVisible, "more_listeners")
 	}
+	report, current := s.currentGuardReport(node, now)
+	if current {
+		out.OtherTables = otherTables(report.Reality)
+	} else {
+		out.NotVisible = append(out.NotVisible, "other_tables")
+	}
 	var rules []serviceGuardRule
+	topology := netguard.TopologyOf(input)
 	if managed {
 		_, compileErr := netguard.Compile(input)
 		// Before compileErr, which a refused machine causes.
@@ -333,7 +344,9 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 		}
 		out.Default = "drop"
 		out.ConfirmedAt = s.serviceFirewallConfirmed(p, node, snapshot, now)
-		rules = serviceGuardRules(p, input, snapshot)
+		if rules, err = serviceGuardRules(p, input, snapshot); err != nil {
+			return serviceFirewall{Section: services.NotKnown(serviceReasonCompile)}
+		}
 	}
 	for _, raw := range listeners {
 		l, ok := services.ParseListener(raw)
@@ -349,8 +362,9 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 			row.Reason = services.ReasonFieldMissing
 		default:
 			row.Applies = appliesYes
+			to := guardDestination(l, report.Reality.Interfaces)
 			for _, rule := range rules {
-				if rule.meets(l) {
+				if slices.ContainsFunc(rule.lines, func(line network.NFTInputRule) bool { return topology.Acts(line, to) }) {
 					row.Rules = append(row.Rules, rule)
 				}
 			}
@@ -360,9 +374,42 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 	return out
 }
 
-func (r serviceGuardRule) meets(l services.Listener) bool {
-	return (r.Protocol == model.NetProtoAny || r.Protocol == l.Proto) &&
-		(len(r.ranges) == 0 || slices.ContainsFunc(r.ranges, func(p model.GuardPortRange) bool { return p.From <= l.Last && l.First <= p.To }))
+// currentGuardReport returns the last firewall report of a node, and whether it is
+// recent and its look at the firewall worked. The addresses of the interfaces are
+// good for longer than that.
+func (s *Server) currentGuardReport(node model.Node, now time.Time) (store.GuardRealitySnapshot, bool) {
+	report, reported := s.store.GuardRealitySnapshot(node.ID)
+	freshness, _ := guardRealityFreshness(report, now)
+	return report, reported && freshness == "fresh" && guardReportSawFirewall(report.Reality) && !agentlevel.Withholds(node, model.AgentWithheldGuardReality)
+}
+
+// otherTables leaves out the tables of Lattice: the page shows the SSH gate in a
+// section of its own, and the outbound policy stops nothing that comes in.
+func otherTables(reality model.GuardNodeReality) (out []string) {
+	for _, table := range reality.ForeignTables {
+		if table = strings.TrimSpace(table); table != nodeNetworkKnockTable && table != nodeNetworkPolicyTable && table != nodeNetworkGuardTable {
+			out = append(out, table)
+		}
+	}
+	return out
+}
+
+func guardDestination(l services.Listener, interfaces []model.GuardInterface) netguard.Destination {
+	d := netguard.Destination{Protocol: l.Proto, First: l.First, Last: l.Last}
+	addr, err := netip.ParseAddr(l.Host)
+	if err != nil {
+		return d // "*"
+	}
+	d.Addr = addr.Unmap()
+	for _, i := range interfaces {
+		if slices.ContainsFunc(i.Addresses, func(raw string) bool {
+			host, _, _ := strings.Cut(raw, "/")
+			return sameHost(host, d.Addr.String())
+		}) {
+			d.Interfaces = append(d.Interfaces, i.Name)
+		}
+	}
+	return d
 }
 
 // serviceFirewallConfirmed is when the machine reported the table that the rules
@@ -378,62 +425,77 @@ func (s *Server) serviceFirewallConfirmed(p principal, node model.Node, snapshot
 	return &at
 }
 
-// serviceGuardRules lists the enabled rules in the order the compiler gives them.
-func serviceGuardRules(p principal, in netguard.CompileInput, snapshot store.NetGuardCompileSnapshot) (out []serviceGuardRule) {
-	if in.Beacon != nil && len(in.Beacon.Allow) > 0 {
-		// Its sources are other machines, which the caller may not know.
-		out = append(out, serviceGuardRule{ID: "beacon", Action: model.NetRuleAllow, Protocol: model.NetProtoUDP, Ports: []string{strconv.Itoa(in.Beacon.Port)},
-			Remote: serviceRemoteWithheld, ranges: []model.GuardPortRange{{From: in.Beacon.Port, To: in.Beacon.Port}}})
+// serviceGuardRules lists what the compiler writes for the node, in its order.
+func serviceGuardRules(p principal, in netguard.CompileInput, snapshot store.NetGuardCompileSnapshot) ([]serviceGuardRule, error) {
+	written, err := netguard.WrittenRules(in)
+	if err != nil {
+		return nil, err
 	}
-	for _, zoneID := range in.Binding.ZoneIDs {
-		out = append(out, serviceGuardRule{ID: "zone:" + zoneID, Action: model.NetRuleAllow, Protocol: model.NetProtoAny,
-			Remote: cmp.Or(in.Zones[zoneID].Name, zoneID), Comment: "trusted zone"})
-	}
-	add := func(rules []model.GuardRule, group *nodeNetworkRef, withheld bool) {
-		for _, rule := range rules {
-			if rule.Disabled {
-				continue
-			}
-			row := serviceGuardRule{ID: rule.ID, Action: rule.Action, Protocol: rule.Protocol, Group: group, Comment: rule.Comment, ranges: rule.Ports}
-			for _, r := range rule.Ports {
-				text := strconv.Itoa(r.From)
-				if r.To > r.From {
-					text += "-" + strconv.Itoa(r.To)
-				}
-				row.Ports = append(row.Ports, text)
-			}
-			switch remote := rule.Remote; {
-			case withheld:
-				row.ID, row.Comment, row.Remote = "", "", serviceRemoteWithheld
-			case remote.Kind == model.NetRefCIDR:
-				row.Remote = remote.CIDR
-			case remote.Kind == model.NetRefZone:
-				row.Remote = cmp.Or(in.Zones[remote.ZoneID].Name, remote.ZoneID)
-			case remote.Kind == model.NetRefNode:
-				node := snapshot.Nodes[remote.NodeID]
-				row.Remote = node.EffectiveDisplayName()
-			case remote.Kind == model.NetRefGroup:
-				if len(snapshot.RemoteGroups[remote.GroupID]) == 0 {
-					continue // the compiler leaves it out: it names nobody
-				}
-				row.Remote = serviceRemoteWithheld
-				if rbac.Allows(p.Principal, "group:read", "") {
-					row.Remote = "node group " + remote.GroupID
-				}
-			default:
-				row.Remote = model.NetRefAny
-			}
+	out := make([]serviceGuardRule, 0, len(written))
+	for _, w := range written {
+		rule := w.Rule
+		row := serviceGuardRule{ID: rule.ID, Action: rule.Action, Protocol: rule.Protocol, Comment: rule.Comment, lines: w.Lines}
+		withheld := false
+		switch {
+		case w.Beacon:
+			// Its sources are other machines, which the caller may not know.
+			row.ID, row.Action, row.Protocol, row.Remote = "beacon", model.NetRuleAllow, model.NetProtoUDP, serviceRemoteWithheld
+			row.Ports = []string{strconv.Itoa(in.Beacon.Port)}
 			out = append(out, row)
+			continue
+		case w.ZoneID != "":
+			row.ID, row.Action, row.Protocol = "zone:"+w.ZoneID, model.NetRuleAllow, model.NetProtoAny
+			row.Remote, row.Comment = cmp.Or(in.Zones[w.ZoneID].Name, w.ZoneID), "trusted zone"
+			out = append(out, row)
+			continue
+		case w.Group >= 0:
+			group := in.Groups[w.Group]
+			row.Group = &nodeNetworkRef{ID: group.ID, Name: group.Name}
+			// Groups that come through a node group follow the machine's own. A confined
+			// caller gets no rules of those, as in derivedGroupViews.
+			withheld = w.Group >= len(in.Binding.GroupIDs) && principalHasNodeRestriction(p)
 		}
+		for _, r := range rule.Ports {
+			text := strconv.Itoa(r.From)
+			if r.To > r.From {
+				text += "-" + strconv.Itoa(r.To)
+			}
+			row.Ports = append(row.Ports, text)
+		}
+		switch remote := rule.Remote; {
+		case withheld:
+			row.ID, row.Comment, row.Remote = "", "", serviceRemoteWithheld
+		case remote.Kind == model.NetRefCIDR:
+			row.Remote = remote.CIDR
+		case remote.Kind == model.NetRefZone:
+			row.Remote = cmp.Or(in.Zones[remote.ZoneID].Name, remote.ZoneID)
+		case remote.Kind == model.NetRefNode:
+			node := snapshot.Nodes[remote.NodeID]
+			row.Remote = node.EffectiveDisplayName()
+			if missesIPv6(node, w.Lines) {
+				row.Remote += " (not its IPv6 address)"
+			}
+		case remote.Kind == model.NetRefGroup && !rbac.Allows(p.Principal, "group:read", ""):
+			row.Remote = serviceRemoteWithheld
+		case remote.Kind == model.NetRefGroup:
+			row.Remote = "node group " + remote.GroupID
+			if slices.ContainsFunc(snapshot.RemoteGroups[remote.GroupID], func(id string) bool { return missesIPv6(snapshot.Nodes[id], w.Lines) }) {
+				row.Remote += " (not the IPv6 addresses)"
+			}
+		default:
+			row.Remote = model.NetRefAny
+		}
+		out = append(out, row)
 	}
-	add(in.Binding.Overrides, nil, false)
-	for i, group := range in.Groups {
-		// Groups that come through a node group follow the machine's own. A confined
-		// caller gets no rules of those, as in derivedGroupViews.
-		derived := i >= len(in.Binding.GroupIDs)
-		add(group.Rules, &nodeNetworkRef{ID: group.ID, Name: group.Name}, derived && principalHasNodeRestriction(p))
-	}
-	return out
+	return out, nil
+}
+
+// missesIPv6 reports that a rule about a machine does not cover its IPv6 address.
+// The compiler takes the mesh address and PublicIP of a machine and no other.
+func missesIPv6(node model.Node, lines []network.NFTInputRule) bool {
+	return strings.TrimSpace(node.PublicIPv6) != "" && !slices.ContainsFunc(lines, func(line network.NFTInputRule) bool {
+		return slices.ContainsFunc(line.SourceCIDRs, func(source string) bool { return sameHost(source, node.PublicIPv6) })
+	})
 }
 
 // serviceGate says whether SSH Guard keeps ports of the service shut until
@@ -469,9 +531,7 @@ func (s *Server) serviceGate(p principal, node model.Node, svc *services.Service
 	if armed.Settled && !retired {
 		out.Ports = covered(armed.GatedPorts)
 	}
-	report, reported := s.store.GuardRealitySnapshot(node.ID)
-	freshness, _ := guardRealityFreshness(report, now)
-	current := reported && freshness == "fresh" && guardReportSawFirewall(report.Reality) && !agentlevel.Withholds(node, model.AgentWithheldGuardReality)
+	report, current := s.currentGuardReport(node, now)
 	if current && sshGuardKnockGate(&report.Reality) {
 		gated := s.sshGuardGatedPorts(node.ID, &report.Reality)
 		if len(gated) == 0 {

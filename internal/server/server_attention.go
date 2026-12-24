@@ -7,11 +7,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
+	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 	"github.com/LatticeNet/lattice-server/internal/store"
@@ -60,6 +62,9 @@ type attentionState struct {
 	evaluatedAt time.Time
 	// prunedAt is when resolved incidents were last pruned; under incidentMu.
 	prunedAt time.Time
+	// uses are the certificate uses the watch remembers since the last evaluation.
+	// A reader of them does not wait for the next one to end.
+	uses atomic.Pointer[map[string]services.EarlierUse]
 }
 
 // evaluateAttention compares one snapshot of the fleet with the open incidents,
@@ -99,6 +104,8 @@ func (s *Server) evaluateAttention(now time.Time) {
 		Active:   s.store.ActiveIncidents(),
 		Ledger:   ledger, Networks: s.meshAddresses(nodes, ledger),
 	})
+	uses := st.watch.Uses()
+	st.uses.Store(&uses)
 	for _, e := range out.Endings {
 		msg := incidentMessage{title: e.Title, detail: e.Detail, line: e.Line}
 		switch {

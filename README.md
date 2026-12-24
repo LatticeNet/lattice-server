@@ -328,7 +328,9 @@ Use the compose file and deployment guide in the umbrella repository:
   The first matching rule wins; `queue` selects approve-and-queue over
   approve-only, `daily_cap` bounds auto-approvals per UTC day (0 = uncapped),
   and automated decisions are audited as `approval.auto_approve` /
-  `approval.auto_skip`. Malformed JSON is logged and ignored. The server
+  `approval.auto_skip`. A line metadata plan the cap leaves pending is offered
+  to the rule again on a later UTC day, and counts for the day it is approved.
+  Malformed JSON is logged and ignored. The server
   starts fully manual. A rule that leaves `plugin` empty matches every
   plugin except `substore-plan`: a Sub-Store plan changes what existing
   identity holders receive, so a rule written for one writer or one action

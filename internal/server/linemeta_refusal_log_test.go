@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +15,8 @@ import (
 
 // Production logged the regression refusal on every inventory post: seven
 // hubs refused, one post per hub every ~10 s, 420 identical lines in 10
-// minutes. The retry is the point (the next post may carry a warmer fleet
-// view), so it stays; only the log line is held to once per change, once an
+// minutes. The retry is the point (the next post may carry the lost field
+// again), so it stays; only the log line is held to once per change, once an
 // hour while it persists, and once when the node queues again.
 func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 	st, err := store.Open("")
@@ -44,8 +45,8 @@ func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Restart: node-a posts before node-b, so every render loses the hub's
-	// downstream_node and is refused.
+	// node-a posts without the hub's downstream_line_uuid, as an agent does that
+	// cannot read its sidecar, so every render loses it and is refused.
 	logs := &lockedLog{}
 	srv.logger = log.New(logs, "", 0)
 	now = now.Add(3 * time.Hour)
@@ -53,6 +54,9 @@ func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 	srv.linemetaSyncFP = nil
 	srv.singboxInvMu.Lock()
 	invA := srv.singboxInv["node-a"]
+	reported := invA.Nodes
+	invA.Nodes = slices.Clone(reported)
+	invA.Nodes[0].DownstreamLineUUID = ""
 	srv.singboxInv = map[string]model.SingBoxInventory{"node-a": invA}
 	srv.singboxInvMu.Unlock()
 	post := func() {
@@ -65,7 +69,7 @@ func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 		srv.invalidateLineReadModel()
 		srv.maybeQueueLineMetaSyncOnDiscovery("node-a", inv)
 	}
-	refusals := func() []string { return logs.linesWith("would drop chain.downstream_node") }
+	refusals := func() []string { return logs.linesWith("would drop chain.downstream_line_uuid") }
 	committed := func() bool {
 		srv.linemetaSyncMu.Lock()
 		defer srv.linemetaSyncMu.Unlock()
@@ -82,7 +86,7 @@ func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 	if got := refusals(); len(got) != 1 {
 		t.Fatalf("60 identical refusals logged %d lines, want 1: %q", len(got), got)
 	}
-	if !strings.HasPrefix(refusals()[0], "linemeta: queue sync for node-a: linemeta sync for node-a would drop chain.downstream_node on hub-a") {
+	if !strings.HasPrefix(refusals()[0], "linemeta: queue sync for node-a: linemeta sync for node-a would drop chain.downstream_line_uuid on hub-a") {
 		t.Fatalf("refusal line changed shape: %q", refusals()[0])
 	}
 	// Every post still retried and was refused; none committed a fingerprint.
@@ -112,15 +116,13 @@ func TestLineMetaDiscoveryRefusalLogsOnceAnHourAndOnRecovery(t *testing.T) {
 		t.Fatalf("a post after the reminder logged again: %d lines", n)
 	}
 
-	// node-b posts; the warm render goes through. One line says so, and the
-	// fingerprint commits, so the next identical post does nothing at all.
+	// node-a reports the declared line again and the render goes through. One
+	// line says so, and the fingerprint commits, so the next identical post does
+	// nothing at all.
 	srv.singboxInvMu.Lock()
-	srv.singboxInv["node-b"] = model.SingBoxInventory{
-		NodeID: "node-b", At: now, Status: "ok",
-		Nodes: []model.SingBoxNode{
-			{Name: "exit-b-in", Protocol: "vless", Network: "tcp", Address: "198.51.100.9", Port: "8443"},
-		},
-	}
+	invA = srv.singboxInv["node-a"]
+	invA.Nodes = reported
+	srv.singboxInv["node-a"] = invA
 	srv.singboxInvMu.Unlock()
 	for i := 0; i < 3; i++ {
 		post()

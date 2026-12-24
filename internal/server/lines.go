@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -594,9 +596,14 @@ func (s *Server) buildLineGroups() []LineGroup {
 	// a downstream server:port that matches another line's endpoint is a hub → exit
 	// chain: record the downstream line's stable hash on the hub line's JumpEdges.
 	// This is what lets the dashboard draw cross-node (A → B) relay edges.
+	//
+	// Two nodes can claim one host:port (a shared address, a stale record). Both
+	// passes that fill the index walk the nodes in id order, so the same state
+	// always resolves such an endpoint to the same line.
+	nodeIDs := slices.Sorted(maps.Keys(byNode))
 	index := map[string]string{} // normHostPort(host,port) -> line_hash_id
-	for _, lines := range byNode {
-		for _, ln := range lines {
+	for _, nodeID := range nodeIDs {
+		for _, ln := range byNode[nodeID] {
 			for _, host := range []string{ln.PublicHost, ln.Domain, ln.ListenHost} {
 				if strings.TrimSpace(host) == "" {
 					continue
@@ -641,8 +648,8 @@ func (s *Server) buildLineGroups() []LineGroup {
 	// the edge into a NAT node is lost outright, which is what hid four of one
 	// hub's twenty-four relays. Filed second and without clobbering, so a line
 	// reached directly always keeps the key it already owns.
-	for _, lines := range byNode {
-		for _, ln := range lines {
+	for _, nodeID := range nodeIDs {
+		for _, ln := range byNode[nodeID] {
 			reach := nodeReach[ln.NodeID]
 			port := ln.PublicPort
 			if port <= 0 && reach != nil {

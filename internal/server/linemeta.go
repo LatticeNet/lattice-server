@@ -96,7 +96,12 @@ type lineMetadataInboundV2 struct {
 // contract requires the key, nullable).
 type lineMetadataChainV2 struct {
 	DownstreamLineUUID *string `json:"downstream_line_uuid"`
-	DownstreamNode     string  `json:"downstream_node,omitempty"`
+	// DownstreamNode is a label for a person reading the file: the agent and
+	// the sb script join on tag, line_uuid and downstream_line_uuid. A render
+	// takes it from the exits that have reported so far, so on the discovery
+	// path it neither opens a plan nor follows the reports
+	// (lineMetaContentSHA, nameLineMetaExits).
+	DownstreamNode string `json:"downstream_node,omitempty"`
 }
 
 // lineMetadataReservedV2 is the frozen documentation-only block: no writer emits
@@ -145,8 +150,24 @@ func lineOutboundLeavesBox(ln Line) bool {
 // line_uuid allocation degraded fails the render: a schema-invalid sidecar must
 // never reach the box.
 func (s *Server) renderLineMetadataJSON(nodeID string) ([]byte, error) {
+	doc, err := s.renderLineMetadataDoc(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return doc.encode()
+}
+
+func (d lineMetadataDocV2) encode() ([]byte, error) {
+	out, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+func (s *Server) renderLineMetadataDoc(nodeID string) (lineMetadataDocV2, error) {
 	if _, ok := s.store.Node(nodeID); !ok {
-		return nil, fmt.Errorf("node %q not found", nodeID)
+		return lineMetadataDocV2{}, fmt.Errorf("node %q not found", nodeID)
 	}
 	groups := s.buildLineGroups()
 	lineOwner := map[string]string{} // line_hash_id -> node_id, for naming resolved downstreams
@@ -163,10 +184,10 @@ func (s *Server) renderLineMetadataJSON(nodeID string) ([]byte, error) {
 	for _, ln := range lines {
 		tag := firstNonEmpty(ln.Tag, ln.Name)
 		if tag == "" {
-			return nil, fmt.Errorf("line %s has no tag", ln.LineHashID)
+			return lineMetadataDocV2{}, fmt.Errorf("line %s has no tag", ln.LineHashID)
 		}
 		if !validLineUUIDv4(ln.LineUUID) {
-			return nil, fmt.Errorf("line %s has invalid line_uuid %q (want UUIDv4)", ln.LineHashID, ln.LineUUID)
+			return lineMetadataDocV2{}, fmt.Errorf("line %s has invalid line_uuid %q (want UUIDv4)", ln.LineHashID, ln.LineUUID)
 		}
 		ib := lineMetadataInboundV2{Tag: tag, LineUUID: ln.LineUUID, LineHashID: ln.LineHashID}
 		ds := strings.TrimSpace(ln.DownstreamLineUUID)
@@ -187,7 +208,7 @@ func (s *Server) renderLineMetadataJSON(nodeID string) ([]byte, error) {
 		inbounds = append(inbounds, ib)
 	}
 	sort.Slice(inbounds, func(i, j int) bool { return inbounds[i].Tag < inbounds[j].Tag })
-	doc := lineMetadataDocV2{
+	return lineMetadataDocV2{
 		Schema:    lineMetadataSchemaV2,
 		NodeID:    nodeID,
 		NodeUUID:  s.nodeIdentityUUID(nodeID),
@@ -198,12 +219,49 @@ func (s *Server) renderLineMetadataJSON(nodeID string) ([]byte, error) {
 			InConfigKey: "_lattice",
 			Fields:      lineMetadataReservedFields{LineUUID: "string", NodeUUID: "string", LineHashID: "string"},
 		},
+	}, nil
+}
+
+// nameLineMetaExits sets the downstream_node of every line from stored facts
+// only, so the result is the same whichever nodes have reported: the node that
+// owns the declared downstream line, else the name the last plan gave the
+// line, else none. A line repointed to an exit nobody can name therefore keeps
+// its last name until a manual sync.
+func (s *Server) nameLineMetaExits(doc *lineMetadataDocV2, last *model.Approval) {
+	names := map[string]string{} // tag -> downstream_node of the last plan
+	if last != nil {
+		var was lineMetadataDocV2
+		if json.Unmarshal([]byte(last.Plan), &was) == nil {
+			for _, ib := range was.Inbounds {
+				if ib.Chain != nil {
+					names[ib.Tag] = ib.Chain.DownstreamNode
+				}
+			}
+		}
 	}
-	out, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
+	uuidByHash, nodeByHash := s.store.LineUUIDAuthoritySnapshot()
+	owner := map[string]string{} // line_uuid -> node_id; "" when two nodes claim it
+	for hash, uuid := range uuidByHash {
+		uuid = strings.ToLower(strings.TrimSpace(uuid))
+		if prior, seen := owner[uuid]; seen && prior != nodeByHash[hash] {
+			owner[uuid] = ""
+			continue
+		}
+		owner[uuid] = nodeByHash[hash]
 	}
-	return append(out, '\n'), nil
+	for _, ib := range doc.Inbounds {
+		if ib.Chain == nil {
+			continue
+		}
+		ib.Chain.DownstreamNode = names[ib.Tag]
+		if ib.Chain.DownstreamLineUUID == nil {
+			continue
+		}
+		nodeID := owner[strings.ToLower(*ib.Chain.DownstreamLineUUID)]
+		if _, known := s.store.Node(nodeID); known && nodeID != doc.NodeID {
+			ib.Chain.DownstreamNode = s.nodeDisplayName(nodeID)
+		}
+	}
 }
 
 // ── sidecar apply task (reviewed script; trigger wiring is a later slice) ─────

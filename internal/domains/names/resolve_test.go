@@ -1,6 +1,7 @@
 package names
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -37,6 +38,13 @@ func (f *fixture) resolver() *Resolver {
 	r := f.Resolver()
 	r.Connect(func(nodeID string) bool { return nodeID == "a" }, nil)
 	return r
+}
+
+// complete is why a machine without any name of the tests can have one.
+func (f *fixture) complete() string {
+	r := f.resolver()
+	_, gap := r.OnPage(Page{NodeID: "z", May: func(string) bool { return true }})
+	return cmp.Or(r.Unread(), gap)
 }
 
 // all follows every name.
@@ -464,34 +472,34 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 
 func TestWhetherAllNamesAreKnown(t *testing.T) {
 	f := newFleet(t, "example.org")
-	if got := f.resolver().Complete(); got != ReasonNever {
+	if got := f.complete(); got != ReasonNever {
 		t.Errorf("before the first run: %q", got)
 	}
 	f.record("A", "www.example.org", "203.0.113.10")
 	f.record("CNAME", "loop.example.org", "loop.example.org")
 	f.run()
-	if got := f.resolver().Complete(); got != "" {
+	if got := f.complete(); got != "" {
 		t.Errorf("a whole import: %q", got)
 	}
 	f.record("A", "lan.example.org", "192.168.1.1")
 	f.run()
-	if got := f.resolver().Complete(); got != ReasonUnfollowed {
+	if got := f.complete(); got != ReasonUnfollowed {
 		t.Errorf("a private address: %q", got)
 	}
 	f.proxied("CNAME", "t.example.org", tunnelA+".cfargotunnel.com")
 	f.fake.Fault("/accounts/acc1/cfd_tunnel", cffake.Fault{Status: 403, Code: 1, Message: "x"})
 	f.run()
-	if got := f.resolver().Complete(); got != ReasonPermission {
+	if got := f.complete(); got != ReasonPermission {
 		t.Errorf("without the permission for tunnels: %q", got)
 	}
 	f.later(46 * time.Minute)
-	if got := f.resolver().Complete(); got != ReasonPartOld {
+	if got := f.complete(); got != ReasonPartOld {
 		t.Errorf("old: %q", got)
 	}
 	f.file = ""
 	f.open()
 	f.Step(t.Context())
-	if got := f.resolver().Complete(); got != ImportOff {
+	if got := f.complete(); got != ImportOff {
 		t.Errorf("off: %q", got)
 	}
 }
@@ -646,7 +654,7 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 			t.Errorf("%s has %d rows", name, n)
 		}
 	}
-	if got := f.resolver().Complete(); got != ReasonUnfollowed {
+	if got := f.complete(); got != ReasonUnfollowed {
 		t.Errorf("complete = %q", got)
 	}
 }

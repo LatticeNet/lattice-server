@@ -120,6 +120,10 @@ type Path struct {
 	Reason string   `json:"reason,omitempty"`
 	Doubt  []string `json:"doubt,omitempty"`
 	Hops   []Hop    `json:"hops"`
+	// rules are the names in the rules of nginx on the way.
+	rules []string
+	// goesOn: rules on the machine lead on from its last service.
+	goesOn bool
 }
 
 // Entry is where the path enters the machine: what its first service listens on.
@@ -354,6 +358,7 @@ func (l Listener) Loopback() bool { return l.exposure() == ExposureLocal }
 // link is a forwarding rule that an agent read in the configuration of nginx or
 // realm.
 type link struct {
+	rel          string
 	from, to     string
 	name, listen string
 	port         int // where the target listens
@@ -384,7 +389,7 @@ func newNeighbours(node model.Node, r roster) *neighbours {
 			continue
 		}
 		port, _ := strconv.Atoi(e.Attrs["target_port"])
-		l := link{from: e.From, to: e.To, name: e.Attrs["server_name"], listen: e.Attrs["listen"], port: port, at: e.ObservedAt}
+		l := link{rel: e.Rel, from: e.From, to: e.To, name: e.Attrs["server_name"], listen: e.Attrs["listen"], port: port, at: e.ObservedAt}
 		n.into[e.To] = append(n.into[e.To], l)
 		n.outOf[e.From] = append(n.outOf[e.From], l)
 	}
@@ -424,8 +429,14 @@ func listensOnLoopback(listen string) bool {
 // more.
 func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 	seen, climbs := map[string]bool{}, 0
-	var climb func(name string, at time.Time, tail []Hop)
-	climb = func(name string, at time.Time, tail []Hop) {
+	with := func(l link, rules []string) []string {
+		if l.rel != relProxiesTo {
+			return rules // realm forwards whatever comes
+		}
+		return append(slices.Clone(rules), l.name)
+	}
+	var climb func(name string, at time.Time, tail []Hop, rules []string)
+	climb = func(name string, at time.Time, tail []Hop, rules []string) {
 		if climbs++; len(paths) >= maxPaths || climbs > maxClimbs {
 			cut = true
 			return
@@ -441,7 +452,7 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 		}
 		// Only a front on the machine itself gets through to a loopback address.
 		if !listensOnLoopback(front.Listen) || len(before) == 0 {
-			p := Path{Name: name, End: HopService}
+			p := Path{Name: name, End: HopService, rules: rules}
 			machine := Hop{Kind: HopMachine, ID: n.node.ID, Label: n.node.EffectiveDisplayName()}
 			if name != "" {
 				p.Hops = append(p.Hops, Hop{Kind: HopName, Label: name})
@@ -466,21 +477,21 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 			through.Port = l.port
 			next := n.hop(l.from)
 			next.Listen = l.listen
-			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...))
+			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...), with(l, rules))
 		}
 	}
 	for _, l := range n.outOf[s.ID] {
 		if l.name != "" {
 			own := n.hop(s.ID)
 			own.Listen = l.listen
-			climb(l.name, l.at, []Hop{own})
+			climb(l.name, l.at, []Hop{own}, with(l, nil))
 		}
 	}
 	for _, l := range n.into[s.ID] {
 		front, target := n.hop(l.from), configured(n.hop(s.ID), l.at)
 		front.Listen, target.Port = l.listen, l.port
 		if l.from != s.ID {
-			climb(l.name, l.at, []Hop{front, target})
+			climb(l.name, l.at, []Hop{front, target}, with(l, nil))
 		}
 	}
 	slices.SortStableFunc(paths, func(a, b Path) int {

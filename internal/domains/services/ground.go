@@ -22,6 +22,12 @@ const (
 	ReasonNobodyListens = "nobody_listens"
 	// ReasonPortShared: several services have the port.
 	ReasonPortShared = "port_shared"
+	// ReasonRuleByWildcard: a rule of nginx matches the host without naming it. An
+	// agent sends the first name of a block only, so another block can name it.
+	ReasonRuleByWildcard = "rule_by_wildcard"
+	// ReasonFrontNotListening: the front with the rule or the certificate listens
+	// nowhere where the request can arrive.
+	ReasonFrontNotListening = "front_not_listening"
 
 	endNowhere = "nowhere"
 )
@@ -44,15 +50,18 @@ type groundNode struct {
 type presented struct {
 	names []string
 	hop   Hop
+	port  int // 0 when that is not known
 }
 
 // Onward is how a request goes on at a machine. Reason is there unless it ends at
-// a service, whose id is ServiceID.
+// a service, whose id is ServiceID. Loose says that no rule settles it, so that a
+// front can send the request to any service behind it.
 type Onward struct {
 	Hops        []Hop
 	End, Reason string
 	ServiceID   string
 	Doubt       []string
+	Loose       bool
 }
 
 // GroundOf reads the machines with the given ids.
@@ -85,16 +94,8 @@ func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Grou
 	return g
 }
 
-// wholePaths lists the ways through the fronts of a machine, without those that
-// are the beginning of a longer one.
+// wholePaths lists the ways through the fronts of a machine.
 func (n *neighbours) wholePaths(on []*Service) (out []Path, cut bool) {
-	key := func(p Path, hops int) string {
-		k := p.Name
-		for _, h := range p.Hops[:hops] {
-			k += "|" + h.ID + " " + h.Listen
-		}
-		return k
-	}
 	begun := map[string]bool{}
 	for _, s := range on {
 		if len(n.into[s.ID]) == 0 {
@@ -105,12 +106,26 @@ func (n *neighbours) wholePaths(on []*Service) (out []Path, cut bool) {
 		for _, p := range paths {
 			p.Hops = slices.DeleteFunc(p.Hops, func(h Hop) bool { return h.Kind != HopService })
 			for hops := 1; hops < len(p.Hops); hops++ {
-				begun[key(p, hops)] = true
+				begun[p.first(hops)] = true
 			}
 			out = append(out, p)
 		}
 	}
-	return slices.DeleteFunc(out, func(p Path) bool { return begun[key(p, len(p.Hops))] }), cut
+	for i := range out {
+		out[i].goesOn = begun[out[i].first(len(out[i].Hops))]
+	}
+	return out, cut
+}
+
+// first writes the first hops of a way through services, to compare it with others.
+func (p Path) first(hops int) string {
+	k := p.Hops[0].Listen
+	for i, h := range p.Hops[:hops] {
+		if k += "|" + h.ID; i > 0 {
+			k += " " + strconv.Itoa(h.Port)
+		}
+	}
+	return k
 }
 
 // Names lists the names that the fronts of the machines answer for.
@@ -132,7 +147,7 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 			byID[c.ID] = c
 		}
 	}
-	add := func(c Certificate, from string, use EarlierUse) {
+	add := func(c Certificate, from string, port int, use EarlierUse) {
 		row := g.n.rows[from]
 		if row == nil || g.nodes[row.NodeID] == nil {
 			return
@@ -140,18 +155,19 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 		h := g.n.hop(from)
 		h.How, h.At, h.WithinS = HowSeen, &use.At, int(handshakeWithin.Seconds())
 		at := g.nodes[row.NodeID]
-		at.uses = append(at.uses, presented{names: c.Names(), hop: h})
+		at.uses = append(at.uses, presented{names: c.Names(), hop: h, port: port})
 	}
 	for _, e := range edges {
 		if c, listed := byID[e.To]; listed && e.Rel == RelSecuredBy {
 			used[c.ID] = true
-			add(c, e.From, EarlierUse{At: e.ObservedAt})
+			port, _ := strconv.Atoi(e.Attrs["port"])
+			add(c, e.From, port, EarlierUse{At: e.ObservedAt})
 		}
 	}
 	for id, c := range byID {
 		if !used[id] {
 			for _, from := range earlier[id].By {
-				add(c, from, earlier[id])
+				add(c, from, 0, earlier[id])
 			}
 		}
 	}
@@ -175,11 +191,44 @@ func (g *Ground) Cloudflared(nodeID string) bool {
 	return found
 }
 
-// Named follows a request that arrives at a machine with the name of a host.
-func (g *Ground) Named(nodeID, host string) []Onward {
+// Behind reports whether a front that chooses by name can send requests to the
+// service, or is the service.
+func (g *Ground) Behind(serviceID string) bool {
+	seen := map[string]bool{}
+	var behind func(id string) bool
+	behind = func(id string) bool {
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		return slices.ContainsFunc(g.n.into[id], func(l link) bool { return l.rel == relProxiesTo || behind(l.from) })
+	}
+	return g != nil && (g.choosesByName(serviceID) || behind(serviceID))
+}
+
+func (g *Ground) choosesByName(serviceID string) bool {
+	return slices.ContainsFunc(g.n.outOf[serviceID], func(l link) bool { return l.rel == relProxiesTo })
+}
+
+// Named follows a request that arrives at a machine with the name of a host. addr
+// is the address in the record, or invalid when there is none.
+func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 	at := g.nodes[nodeID]
-	if out := byName(at.paths, host); len(out) > 0 {
-		return out
+	open := func(reason string) []Onward { return []Onward{{End: StateNotKnown, Reason: reason, Loose: true}} }
+	exact := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Name == "" || !p.proves(host) })
+	if len(exact) > 0 {
+		exact = slices.DeleteFunc(exact, func(p Path) bool {
+			listen := p.Hops[0].Listen
+			port := rulePort(listen)
+			return port == 0 || listensOnLoopback(listen) || !g.n.rows[p.Hops[0].ID].accepts(port, addr)
+		})
+		if len(exact) == 0 {
+			return open(ReasonFrontNotListening)
+		}
+		return furthest(exact)
+	}
+	if slices.ContainsFunc(at.paths, func(p Path) bool { return matches(p.Name, host) }) {
+		return open(ReasonRuleByWildcard)
 	}
 	var by *presented
 	for i := range at.uses {
@@ -191,10 +240,15 @@ func (g *Ground) Named(nodeID, host string) []Onward {
 			by = nil // several do, and nothing says which one answers
 			break
 		}
-		by = use
+		if by == nil || g.n.rows[use.hop.ID].accepts(use.port, addr) {
+			by = use
+		}
 	}
 	if by != nil {
-		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID}}
+		if !g.n.rows[by.hop.ID].accepts(by.port, addr) {
+			return open(ReasonFrontNotListening)
+		}
+		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID, Loose: true}}
 	}
 	gap := g.gap(nodeID)
 	if at.cut {
@@ -203,7 +257,36 @@ func (g *Ground) Named(nodeID, host string) []Onward {
 	if gap != "" {
 		return []Onward{{End: StateNotKnown, Reason: gap}}
 	}
-	return []Onward{{End: HopMachine, Reason: ReasonNoRule}}
+	return []Onward{{End: HopMachine, Reason: ReasonNoRule, Loose: true}}
+}
+
+// rulePort is the port in the listen address of a rule. nginx takes 80 when there is
+// an address alone or nothing.
+func rulePort(listen string) int {
+	if port := ListenPort(listen); port != 0 {
+		return port
+	}
+	host := strings.Trim(listen, "[]")
+	if _, err := netip.ParseAddr(host); err == nil || host == "" || host == "*" || host == "localhost" {
+		return 80
+	}
+	return 0
+}
+
+// accepts reports whether requests from outside that were sent to an address of the
+// family of addr arrive at a TCP port of the service, or at any when port is 0.
+// Whether the listener has that very address does not matter: behind NAT it has
+// another one.
+func (s *Service) accepts(port int, addr netip.Addr) bool {
+	return slices.ContainsFunc(s.Ports, func(raw string) bool {
+		l, ok := ParseListener(raw)
+		if !ok || l.Proto != model.NetProtoTCP || l.Loopback() || port != 0 && (port < l.First || port > l.Last) {
+			return false
+		}
+		host, err := netip.ParseAddr(l.Host)
+		// "*" takes both. "::" is IPv6 alone: ss writes "*" for one that takes both.
+		return err != nil || !addr.IsValid() || host.Unmap().Is4() == addr.Is4()
+	})
 }
 
 // At follows a request that a tunnel hands over at an address of the machine, which
@@ -234,13 +317,13 @@ func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop H
 	}
 	first := g.n.hop(found[0].ID)
 	first.How, first.At, first.Port = hop.How, hop.At, port
-	through := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Hops[0].ID != first.ID || ListenPort(p.Hops[0].Listen) != port })
-	out := byName(through, host)
+	through := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Hops[0].ID != first.ID || rulePort(p.Hops[0].Listen) != port })
+	out := furthest(slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !p.proves(host) }))
 	if len(out) == 0 {
-		out = onward(slices.DeleteFunc(through, func(p Path) bool { return p.Name != "" }))
-	}
-	if len(out) == 0 {
-		return []Onward{{Hops: []Hop{first}, End: HopService, ServiceID: first.ID}}
+		if slices.ContainsFunc(through, func(p Path) bool { return p.Name == "" || matches(p.Name, host) }) {
+			return []Onward{{End: StateNotKnown, Reason: ReasonRuleByWildcard, Loose: true}}
+		}
+		return []Onward{{Hops: []Hop{first}, End: HopService, ServiceID: first.ID, Loose: g.choosesByName(first.ID)}}
 	}
 	for i := range out {
 		first.Listen = out[i].Hops[0].Listen
@@ -291,43 +374,46 @@ func (g *Ground) unclear(nodeID string) string {
 	return ""
 }
 
-// byName picks the paths whose server_name nginx prefers for a host.
-func byName(paths []Path, host string) []Onward {
-	best, name := 0, ""
-	for _, p := range paths {
-		if rank := serverNameRank(p.Name, host); rank > best {
-			best, name = rank, p.Name
-		}
-	}
-	if best == 0 {
-		return nil
-	}
-	return onward(slices.DeleteFunc(slices.Clone(paths), func(p Path) bool { return p.Name != name }))
+// proves reports that every rule of nginx on the way names the host itself. A
+// wildcard record stands for hosts that other rules can name.
+func (p Path) proves(host string) bool {
+	return !slices.ContainsFunc(p.rules, func(rule string) bool { return hostName(rule) != hostName(host) || strings.Contains(host, "*") })
 }
 
-// serverNameRank orders names as nginx does: the exact one, the longest that begins
-// with a wildcard, the longest that ends with one. 0 does not match. A regular
-// expression never matches here.
-func serverNameRank(name, host string) int {
-	name, host = strings.ToLower(strings.TrimSuffix(name, ".")), strings.ToLower(strings.TrimSuffix(host, "."))
+func hostName(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) }
+
+// matches reports whether a server_name of nginx takes a host: the name itself, or
+// one that begins or ends with a wildcard. A regular expression never does here.
+func matches(name, host string) bool {
+	name, host = hostName(name), hostName(host)
 	switch {
 	case name == "" || host == "":
-		return 0
-	case name == host:
-		return 1 << 20
-	case strings.HasPrefix(name, "*.") && strings.HasSuffix(host, name[1:]),
-		strings.HasPrefix(name, ".") && (strings.HasSuffix(host, name) || host == name[1:]):
-		return 1<<10 + len(name)
-	case strings.HasSuffix(name, ".*") && strings.HasPrefix(host, name[:len(name)-1]):
-		return len(name)
+		return false
+	case strings.HasPrefix(name, "*."):
+		return strings.HasSuffix(host, name[1:])
+	case strings.HasPrefix(name, "."):
+		return strings.HasSuffix(host, name) || host == name[1:]
+	case strings.HasSuffix(name, ".*"):
+		return strings.HasPrefix(host, name[:len(name)-1])
 	}
-	return 0
+	return name == host
 }
 
-func onward(paths []Path) (out []Onward) {
+// furthest leaves out the paths that another one of them continues. One that only
+// other rules continue ends there loosely.
+func furthest(paths []Path) (out []Onward) {
+	begun := map[string]bool{}
 	for _, p := range paths {
+		for hops := 1; hops < len(p.Hops); hops++ {
+			begun[p.first(hops)] = true
+		}
+	}
+	for _, p := range paths {
+		if begun[p.first(len(p.Hops))] {
+			continue
+		}
 		last := p.Hops[len(p.Hops)-1]
-		out = append(out, Onward{Hops: slices.Clone(p.Hops), End: HopService, ServiceID: last.ID, Doubt: p.Doubt})
+		out = append(out, Onward{Hops: slices.Clone(p.Hops), End: HopService, ServiceID: last.ID, Doubt: p.Doubt, Loose: p.goesOn})
 	}
 	slices.SortStableFunc(out, func(a, b Onward) int {
 		return cmp.Or(cmp.Compare(a.ServiceID, b.ServiceID), cmp.Compare(lastPort(a), lastPort(b)))

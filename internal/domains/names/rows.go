@@ -23,6 +23,8 @@ type Row struct {
 	Doubt     []string        `json:"doubt,omitempty"`
 	Access    services.Access `json:"access"`
 	Path      []services.Hop  `json:"path"`
+	// loose: a front on the machine can send it to any service behind it.
+	loose bool
 }
 
 // Join follows a way on the machine where it arrives. may reports whether the
@@ -47,12 +49,12 @@ func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) 
 	if w.Local != nil {
 		onward = ground.At(w.NodeID, w.Local.Addr, w.Local.Port, w.Host, services.Hop{How: services.HowCloudflare, At: &w.Local.At})
 	} else {
-		onward = ground.Named(w.NodeID, w.Host)
+		onward = ground.Named(w.NodeID, w.Host, w.Addr)
 	}
 	out := make([]Row, 0, len(onward))
 	for _, on := range onward {
 		one := row
-		one.ServiceID = on.ServiceID
+		one.ServiceID, one.loose = on.ServiceID, on.Loose
 		one.Path = slices.Concat(row.Path, on.Hops)
 		one.Doubt = slices.Concat(row.Doubt, on.Doubt)
 		way := w
@@ -141,10 +143,19 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 	return out
 }
 
-// OnPage puts what is known about names into the paths to one service. confined
-// says that the caller may not read every machine.
-func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, ground *services.Ground, may func(nodeID string) bool, confined bool) []services.Path {
-	var out []services.Path
+// Page is the page of one service, on the machine NodeID.
+type Page struct {
+	NodeID, Service string
+	Paths           []services.Path // from the rules on the machine
+	Ground          *services.Ground
+	May             func(nodeID string) bool
+	// Confined: the caller may not read every machine.
+	Confined bool
+}
+
+// OnPage puts what is known about names into the paths to a service. gap is why a
+// name that is not among them can lead there all the same, or "".
+func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	have := map[string]bool{}
 	key := func(p services.Path) string {
 		k := normal(p.Name)
@@ -162,32 +173,57 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 		}
 		return k
 	}
-	add := func(w Way) {
-		if w.NodeID != nodeID || w.End != "" {
-			return
+	// add takes the ways that pass the service, and reports whether one did.
+	add := func(row Row) bool {
+		at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == page.Service })
+		if at < 0 {
+			return false
 		}
-		for _, row := range r.Join(w, ground, may) {
-			at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == service })
-			if at < 0 {
-				continue
-			}
-			p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(row.Path[:at+1])}
-			access := row.Access
-			p.Hops[0].Access = &access
-			if have[whole(p)] {
-				continue
-			}
+		p := services.Path{Name: row.Name, End: EndService, Doubt: row.Doubt, Hops: slices.Clone(row.Path[:at+1])}
+		access := row.Access
+		p.Hops[0].Access = &access
+		if !have[whole(p)] {
 			have[whole(p)], have[key(p)] = true, true
 			out = append(out, p)
 		}
+		return true
 	}
-	r.All(func(ways []Way) bool {
+	behind := page.Ground.Behind(page.Service)
+	stuck := map[string]string{} // why a name goes no further on this machine
+	all := r.All(func(ways []Way) bool {
+		listed, open := false, false
 		for _, w := range ways {
-			add(w)
+			if w.End == EndNotKnown && w.Reason != ReasonLoop {
+				switch w.Reason {
+				case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
+					gap = w.Reason
+				default:
+					gap = cmp.Or(gap, ReasonUnfollowed)
+				}
+			}
+			if w.NodeID != page.NodeID || w.End != "" {
+				continue
+			}
+			for _, row := range r.Join(w, page.Ground, page.May) {
+				if add(row) {
+					listed = true
+					continue
+				}
+				if row.End != EndService {
+					stuck[row.Name] = row.Reason
+				}
+				open = open || row.loose && behind || !row.loose && row.End == EndNotKnown
+			}
+		}
+		if open && !listed {
+			gap = cmp.Or(gap, ReasonUnfollowed)
 		}
 		return true
 	})
-	for _, p := range paths {
+	if !all {
+		gap = cmp.Or(gap, ReasonUnfollowed)
+	}
+	for _, p := range page.Paths {
 		if p.Name == "" {
 			out = append(out, p)
 			continue
@@ -195,9 +231,12 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 		if have[key(p)] {
 			continue
 		}
-		reason := r.whyNot(p.Name)
-		if confined && reason != services.ReasonDNSNotRead {
-			reason = "confined"
+		reason := stuck[normal(p.Name)]
+		if reason == "" {
+			reason = r.whyNot(p.Name)
+			if page.Confined && reason != services.ReasonDNSNotRead {
+				reason = "confined"
+			}
 		}
 		p.Hops = slices.Clone(p.Hops)
 		for i := range p.Hops {
@@ -210,7 +249,7 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 	slices.SortStableFunc(out, func(a, b services.Path) int {
 		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
 	})
-	return out
+	return out, gap
 }
 
 // whyNot says why a name of nginx is not known to lead to its rule.

@@ -562,3 +562,85 @@ func TestAnInterfaceReportHasAnAge(t *testing.T) {
 		t.Errorf("with an old report = %+v", m)
 	}
 }
+
+// nginx has a block for a.example.org and b.example.org that leads to Bark, and one
+// for *.example.org that leads to the notes. The agent sends the first name of each.
+func TestAWildcardRuleOfNginxProvesNoService(t *testing.T) {
+	f := newNamesFixture(t)
+	units := slices.Clone(f.lists["node-a/units"])
+	link := func(name, to, port string) model.GraphEdge {
+		return model.GraphEdge{To: to, Rel: "proxies_to", Attrs: map[string]string{"server_name": name, "listen": "443", "target_port": port}}
+	}
+	units[0].links = []model.GraphEdge{link("a.example.org", "systemd/bark-server.service", "7001"), link("*.example.org", "systemd-user/1000/notes.service", "7100")}
+	f.units("node-a", units...)
+	f.record("A", "a.example.org", "203.0.113.10", false)
+	section := func(id string) services.Section {
+		t.Helper()
+		page, raw := f.page(id)
+		checkSections(t, id, raw)
+		return *page.ReachedBy.Names
+	}
+	ok, open := services.Section{State: "ok"}, services.NotKnown("unfollowed")
+	f.read()
+	f.leads("a.example.org", "service "+pageBark)
+	if got := section(pageBark); got != ok {
+		t.Errorf("names of Bark = %+v", got)
+	}
+
+	f.record("A", "b.example.org", "203.0.113.10", false)
+	f.behindTunnel("t.example.org", "https://localhost:443")
+	f.read()
+	f.leads("b.example.org", "not_known rule_by_wildcard")
+	f.leads("t.example.org", "not_known rule_by_wildcard")
+	for _, row := range f.names().Names {
+		if last := row.Path[len(row.Path)-1]; row.Name != "a.example.org" && (last.Kind != "machine" || last.ID != "node-a" || row.NodeID != "node-a" || row.ServiceID != "") {
+			t.Errorf("row = %+v", row)
+		}
+	}
+	for id, want := range map[string]services.Section{pageBark: open, pageUser: open, pageNginx: open, pageSSH: ok, pageShop: ok} {
+		if got := section(id); got != want {
+			t.Errorf("names of %s = %+v, want %+v", id, got, want)
+		}
+	}
+	// The path of the wildcard rule stays on the page and says why it is a gap.
+	f.record("A", "*.example.org", "203.0.113.10", false)
+	f.read()
+	page, _ := f.page(pageUser)
+	at := slices.IndexFunc(page.ReachedBy.Paths, func(p services.Path) bool { return p.Name == "*.example.org" })
+	if at < 0 || page.ReachedBy.Paths[at].Hops[1].Reason != "rule_by_wildcard" {
+		t.Errorf("paths = %+v", page.ReachedBy.Paths)
+	}
+}
+
+func TestAFrontThatDoesNotListenForTheRecordProvesNoService(t *testing.T) {
+	f := newNamesFixture(t)
+	n, _ := f.store.Node("node-a")
+	n.PublicIPv6 = "2001:db8::10"
+	if err := f.store.UpsertNode(n); err != nil {
+		t.Fatal(err)
+	}
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	f.record("AAAA", "push.example.org", "2001:db8::10", false)
+	f.record("AAAA", "other.example.org", "2001:db8::10", false) // known from a handshake
+	ports := func(listen string, ports ...string) {
+		units := slices.Clone(f.lists["node-a/units"])
+		link := units[0].links[0]
+		link.Attrs = map[string]string{"server_name": "push.example.org", "listen": listen, "target_port": "7001"}
+		units[0] = loopbackUnit("nginx.service", link, ports...)
+		f.units("node-a", units...)
+		f.read()
+	}
+	const no = "not_known front_not_listening"
+	ports("443", "tcp/0.0.0.0:443", "tcp/[::]:443")
+	f.leads("push.example.org", "service "+pageBark, "service "+pageBark)
+	f.leads("other.example.org", "service "+pageNginx)
+	ports("443", "tcp/0.0.0.0:443")
+	f.leads("push.example.org", "service "+pageBark, no)
+	f.leads("other.example.org", no)
+	ports("127.0.0.1:8443", "tcp/127.0.0.1:8443")
+	f.leads("push.example.org", no, no)
+	page, _ := f.page(pageBark)
+	if p := page.ReachedBy.Paths; len(p) != 1 || p[0].Hops[1].Reason != "front_not_listening" || *page.ReachedBy.Names != services.NotKnown("unfollowed") {
+		t.Errorf("Bark is reached by %+v, names %+v", p, page.ReachedBy.Names)
+	}
+}

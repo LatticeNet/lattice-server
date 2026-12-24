@@ -78,9 +78,10 @@ type Way struct {
 	Was                       *Was
 	zone                      *Zone
 
-	// Host is the name the request has when it arrives at the machine, and Local
-	// where a tunnel hands it over there.
+	// Host is the name the request has when it arrives at the machine, Addr the address
+	// in the last record, and Local where a tunnel hands it over there.
 	Host  string
+	Addr  netip.Addr
 	Local *Local
 	// gap is why an absence on this way would prove nothing.
 	gap string
@@ -223,34 +224,14 @@ func (r *Resolver) Connect(connects func(nodeID string) bool, told []string) {
 	r.told = slices.Compact(r.told)
 }
 
-// Complete is why a name can lead to a machine without being listed there, or "".
-func (r *Resolver) Complete() string {
+// Unread is why a name can lead to a machine without being known at all, or "".
+func (r *Resolver) Unread() string {
 	if r.status.Status == ImportOff || r.status.Status == ImportRefused && r.held.ZonesRead.ReadAt.IsZero() {
 		return ImportOff
 	}
 	gap := r.held.ZonesRead.gap(r.now)
 	for _, z := range r.held.Zones {
 		gap = cmp.Or(gap, z.Read.gap(r.now))
-	}
-	if gap != "" {
-		return gap
-	}
-	whole := r.All(func(ways []Way) bool {
-		for _, w := range ways {
-			if w.End != EndNotKnown || w.Reason == ReasonLoop {
-				continue
-			}
-			switch w.Reason {
-			case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
-				gap = w.Reason
-			default:
-				gap = cmp.Or(gap, ReasonUnfollowed)
-			}
-		}
-		return true
-	})
-	if !whole {
-		gap = cmp.Or(gap, ReasonUnfollowed)
 	}
 	return gap
 }
@@ -469,6 +450,7 @@ func (r *Resolver) land(w Way, content string, at time.Time) Way {
 	case !ok:
 		w.end(EndNotKnown, services.ReasonFieldMissing)
 	case len(ids) == 1:
+		w.Addr = addr
 		return r.arrive(w, ids[0], 0, at)
 	case len(ids) > 1:
 		w.end(EndNotKnown, ReasonAddressShared)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"slices"
@@ -191,19 +192,19 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 		return nil
 	}
 	res := s.names.Resolver()
+	gap := res.Unread()
 	if res.Status().ReadAt != nil {
 		if err := s.connect(r, res, item.Ground, node.ID); err != nil {
 			return err
 		}
+		paths, more := res.OnPage(names.Page{NodeID: node.ID, Service: item.Service.ID, Paths: item.ReachedBy.Paths, Ground: item.Ground, Confined: principalHasNodeRestriction(p),
+			May: func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }})
+		item.ReachedBy.SetPaths(paths)
+		gap = cmp.Or(gap, more)
 	}
-	if gap := res.Complete(); gap != "" {
+	if gap != "" {
 		section = services.NotKnown(gap)
 	}
-	if res.Status().ReadAt == nil {
-		return nil
-	}
-	item.ReachedBy.SetPaths(res.OnPage(node.ID, item.Service.ID, item.ReachedBy.Paths, item.Ground,
-		func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }, principalHasNodeRestriction(p)))
 	return nil
 }
 

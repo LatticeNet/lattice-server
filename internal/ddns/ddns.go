@@ -132,7 +132,7 @@ const (
 // sibling's text through.
 func Classify(err error) Failure {
 	switch e := err.(type) {
-	case *ConflictError:
+	case *ConflictError, *ForeignRecordError:
 		return FailureConflict
 	case *ConfigError:
 		return FailureConfig

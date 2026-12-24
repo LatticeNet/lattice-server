@@ -80,7 +80,7 @@ func parseApprovalAutoRules(raw string) ([]approvalAutoRule, error) {
 // plugin) must not approve one by accident. Every other plugin keeps the
 // wildcard, so existing rules behave as they did. An agent.mirrors plan
 // steers which host every node downloads its agent from, so it joins them.
-var approvalPluginsNamedOnly = map[string]bool{subStorePlanApprovalPlugin: true, model.AgentMirrorsApprovalPlugin: true}
+var approvalPluginsNamedOnly = map[string]bool{subStorePlanApprovalPlugin: true, model.AgentMirrorsApprovalPlugin: true, servicePlugin: true}
 
 // matches reports whether the rule applies to a freshly submitted approval.
 func (r approvalAutoRule) matches(a model.Approval) bool {
@@ -108,6 +108,9 @@ func (r approvalAutoRule) matches(a model.Approval) bool {
 // The one pending approval policies see again is a line metadata plan of
 // discovery that is replaced in place or waits for a rule (linemeta_sync.go).
 func (s *Server) submitApproval(ctx context.Context, a model.Approval) (model.Approval, error) {
+	if p, ok := ctx.Value(principalContextKey{}).(principal); ok {
+		a = s.attributeToken(p, a)
+	}
 	if err := s.store.UpsertApproval(a); err != nil {
 		return model.Approval{}, err
 	}
@@ -121,10 +124,10 @@ func (s *Server) submitApproval(ctx context.Context, a model.Approval) (model.Ap
 }
 
 // evaluateApprovalAutoRules runs the first matching auto-approve rule against
-// a pending approval. With no rules configured (the default) it is
+// a pending approval, unless only a person may decide it. With no rules configured (the default) it is
 // a pure pass-through, so an unconfigured server behaves exactly as before.
 func (s *Server) evaluateApprovalAutoRules(ctx context.Context, a model.Approval) model.Approval {
-	if a.Status != model.ApprovalPending || len(s.approvalAutoRules) == 0 {
+	if a.Status != model.ApprovalPending || len(s.approvalAutoRules) == 0 || approvalNeedsSession(a) {
 		return a
 	}
 	// Serialise match + cap-count + decide: concurrent plan submissions must not

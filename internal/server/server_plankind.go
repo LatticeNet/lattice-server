@@ -7,6 +7,15 @@ import (
 
 const changeSetApprovalPlugin = "changeset"
 
+// servicePlugin is the plugin of the plans that change one service of a node.
+const (
+	servicePlugin        = "service"
+	serviceTrialAction   = "service.trial"
+	servicePromoteAction = "service.promote"
+	serviceRevertAction  = "service.revert"
+	servicePublishAction = "service.publish"
+)
+
 var defaultPlanKindRegistry = buildDefaultPlanKindRegistry()
 
 func buildDefaultPlanKindRegistry() *plankind.Registry {
@@ -140,6 +149,18 @@ func buildDefaultPlanKindRegistry() *plankind.Registry {
 		ApplyTimeoutSec:    300,
 		RequiresPlanHash:   true,
 	})
+
+	for _, kind := range []struct {
+		action  string
+		timeout int
+		watched bool
+	}{{serviceTrialAction, 180, true}, {servicePublishAction, 180, true}, {servicePromoteAction, 120, false}, {serviceRevertAction, 120, false}, {"", 180, true}} {
+		spec := plankind.Spec{Plugin: servicePlugin, Action: kind.action, DecisionExtraScope: "service:write", ApplyTimeoutSec: kind.timeout, RequiresPlanHash: true}
+		if kind.watched {
+			spec.UsesWatchdog, spec.WatchdogWindowSec = true, applyWatchdogWindowSec
+		}
+		reg.MustRegister(spec)
+	}
 
 	return reg
 }

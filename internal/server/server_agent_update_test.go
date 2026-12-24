@@ -1407,7 +1407,7 @@ func TestAgentUpdateApplyScriptLiftsFileSizeLimit(t *testing.T) {
 func TestAgentUpdateTimeoutStaysWithinTheAgentsAcceptedRange(t *testing.T) {
 	const agentMaxAcceptedSec = 600 // ten minutes, the agent's upper bound
 
-	got := approvalApplyTaskTimeoutSec(agentUpdatePlugin)
+	got := approvalApplyTaskTimeoutSec(agentUpdatePlugin, "")
 	if got > agentMaxAcceptedSec {
 		t.Fatalf("an agent update timeout above %ds is silently replaced by the agent's 30s default, "+
 			"so %ds gives slow nodes less time than asking for nothing: keep it at or under the bound",

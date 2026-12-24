@@ -30,7 +30,7 @@ func TestAgentFetchTimeoutFitsInsideTheApplyTaskBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--max-time %q is not a number: %v", field[0], err)
 	}
-	budget := approvalApplyTaskTimeoutSec(agentUpdatePlugin)
+	budget := approvalApplyTaskTimeoutSec(agentUpdatePlugin, "")
 	if maxTime >= budget {
 		t.Fatalf("fetch may run %ds but the task is killed at %ds; a hung source would hit the lease, not the script", maxTime, budget)
 	}

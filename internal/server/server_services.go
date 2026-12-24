@@ -115,8 +115,10 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, p princi
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	ledger := s.store.ServiceLedger()
 	for i := range report.Services {
 		s.addServiceUsage(&report.Services[i])
+		s.addServiceTrial(ledger, &report.Services[i])
 	}
 	writeJSON(w, http.StatusOK, report)
 }

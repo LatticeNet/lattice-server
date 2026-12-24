@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LatticeNet/lattice-sdk/model"
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/LatticeNet/lattice-server/internal/secret"
@@ -37,6 +38,100 @@ type ServiceLedger struct {
 	// DecidedRecords holds the ids of the adopted WorkloadUnits about whose service
 	// an operator decided. An entry is never removed.
 	DecidedRecords map[string]bool `json:"decided_records,omitempty"`
+	// Trials holds the last trial deploy of a service, under the key its
+	// declaration has.
+	Trials map[string]ServiceTrial `json:"trials,omitempty"`
+	// Published is keyed by hostname.
+	Published map[string]PublishedName `json:"published,omitempty"`
+}
+
+// The states of a ServiceTrial.
+const (
+	TrialPendingApproval = "pending_approval"
+	TrialActive          = "active"
+	TrialPromoted        = "promoted"
+	TrialReverted        = "reverted"
+	TrialFailed          = "failed"
+)
+
+// ServiceTrial is a version of a systemd unit that runs from /run until it is
+// promoted or its time is up. The node ends it on its own, so an active trial
+// whose time is up is over, whatever Status says.
+type ServiceTrial struct {
+	ID         string `json:"id"`
+	NodeID     string `json:"node_id"`
+	Service    string `json:"service"` // "systemd/web.service"
+	ApprovalID string `json:"approval_id"`
+	Status     string `json:"status"`
+	// Spec is what was proposed, with every default filled in.
+	Spec         model.ServiceTrialProposalRequest `json:"spec"`
+	CreatedAt    time.Time                         `json:"created_at"`
+	StartedAt    time.Time                         `json:"started_at,omitzero"`
+	ExpiresAt    time.Time                         `json:"expires_at,omitzero"`
+	RevertReason string                            `json:"revert_reason,omitempty"`
+	// Promote and Revert are the last proposals to end the trial.
+	Promote *TrialDecision `json:"promote,omitempty"`
+	Revert  *TrialDecision `json:"revert,omitempty"`
+}
+
+// Key is where the trial is kept in ServiceLedger.Trials.
+func (t ServiceTrial) Key() string { return t.NodeID + "/" + t.Service }
+
+// TrialDecision is a proposal to promote or to revert a trial.
+type TrialDecision struct {
+	ApprovalID string `json:"approval_id"`
+	Name       string `json:"name,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+// PublishedName is a hostname that Lattice leads to a service. What is live and
+// what is proposed are kept apart, so that a proposal nobody approves changes
+// nothing about the name.
+type PublishedName struct {
+	Hostname string `json:"hostname"`
+	NodeID   string `json:"node_id"`
+	Service  string `json:"service"`
+	// Live is what was applied last, and nil before the first time.
+	Live *PublishSpec `json:"live,omitempty"`
+	// Pending is what the last proposal says.
+	Pending *PublishSpec `json:"pending,omitempty"`
+	// RecordID is Cloudflare's id of the record that Lattice created, and Record
+	// what Lattice wrote there. Lattice changes no other record.
+	RecordID  string     `json:"record_id,omitempty"`
+	Record    *DNSRecord `json:"record,omitempty"`
+	DNSStatus string     `json:"dns_status,omitempty"`
+	MonitorID string     `json:"monitor_id,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at,omitzero"`
+}
+
+// The values of PublishedName.DNSStatus.
+const (
+	DNSActive        = "active"
+	DNSManualPending = "manual_pending"
+	// DNSClosed: Cloudflare refused the record, and the front was taken away.
+	DNSClosed = "closed"
+)
+
+// PublishSpec is one proposal to publish a name, with every default filled in.
+type PublishSpec struct {
+	ID         string                              `json:"id"`
+	ApprovalID string                              `json:"approval_id"`
+	Request    model.ServicePublishProposalRequest `json:"request"`
+	// DNSMode is "cloudflare_auto" or "manual_diff".
+	DNSMode string    `json:"dns_mode"`
+	Record  DNSRecord `json:"record"`
+	// TunnelID is the TunnelProfile that a cloudflared front uses.
+	TunnelID string `json:"tunnel_id,omitempty"`
+}
+
+// DNSRecord is a record as it is written to Cloudflare.
+type DNSRecord struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Proxied bool   `json:"proxied"`
+	TTL     int    `json:"ttl"`
+	Comment string `json:"comment"`
 }
 
 // Put stores a declaration under the next revision.
@@ -109,6 +204,22 @@ func (l ServiceLedger) clone() ServiceLedger {
 		Revision:       l.Revision,
 		Undeclared:     maps.Clone(l.Undeclared),
 		DecidedRecords: maps.Clone(l.DecidedRecords),
+		Trials:         maps.Clone(l.Trials),
+		Published:      maps.Clone(l.Published),
+	}
+	for key, t := range out.Trials {
+		t.Spec.Environment = maps.Clone(t.Spec.Environment)
+		t.Spec.LocalCheck, t.Promote, t.Revert = cloned(t.Spec.LocalCheck), cloned(t.Promote), cloned(t.Revert)
+		out.Trials[key] = t
+	}
+	for host, p := range out.Published {
+		p.Live, p.Pending, p.Record = cloned(p.Live), cloned(p.Pending), cloned(p.Record)
+		for _, spec := range []*PublishSpec{p.Live, p.Pending} {
+			if spec != nil {
+				spec.Request.Proxied, spec.Request.Declare = cloned(spec.Request.Proxied), cloned(spec.Request.Declare)
+			}
+		}
+		out.Published[host] = p
 	}
 	for key, d := range out.Declarations {
 		d.Snapshot.Listen = slices.Clone(d.Snapshot.Listen)
@@ -133,7 +244,21 @@ func (l ServiceLedger) clone() ServiceLedger {
 	if out.DecidedRecords == nil {
 		out.DecidedRecords = map[string]bool{}
 	}
+	if out.Trials == nil {
+		out.Trials = map[string]ServiceTrial{}
+	}
+	if out.Published == nil {
+		out.Published = map[string]PublishedName{}
+	}
 	return out
+}
+
+func cloned[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 // ServiceLedger returns the ledger for reading. Its maps are shared: every
@@ -166,6 +291,16 @@ func (s *Store) UpdateServiceLedger(change func(*ServiceLedger) error) error {
 			return errors.New("node not found")
 		}
 	}
+	for _, t := range next.Trials {
+		if _, ok := s.state.Nodes[t.NodeID]; !ok {
+			return errors.New("node not found")
+		}
+	}
+	for _, p := range next.Published {
+		if _, ok := s.state.Nodes[p.NodeID]; !ok {
+			return errors.New("node not found")
+		}
+	}
 	staged := s.state
 	staged.ServiceLedger = next
 	committed, err := s.persistState(s.jsonPersistStateFrom(staged))
@@ -180,7 +315,7 @@ func (s *Store) UpdateServiceLedger(change func(*ServiceLedger) error) error {
 }
 
 func (l ServiceLedger) empty() bool {
-	return len(l.Declarations)+len(l.Baselines)+len(l.Undeclared)+len(l.DecidedRecords) == 0 && l.Revision == 0
+	return len(l.Declarations)+len(l.Baselines)+len(l.Undeclared)+len(l.DecidedRecords)+len(l.Trials)+len(l.Published) == 0 && l.Revision == 0
 }
 
 // sealServiceLedger encrypts the ledger as a whole. It says where every service
@@ -230,6 +365,26 @@ func (l ServiceLedger) rekeyNode(oldID, newID string) ServiceLedger {
 			out.Undeclared[newID+"/"+service] = revision
 		}
 	}
+	for key, t := range l.Trials {
+		if t.NodeID == oldID {
+			moved := out.Trials[key]
+			delete(out.Trials, key)
+			moved.NodeID, moved.Spec.NodeID = newID, newID
+			out.Trials[moved.Key()] = moved
+		}
+	}
+	for host, p := range out.Published {
+		if p.NodeID != oldID {
+			continue
+		}
+		p.NodeID = newID
+		for _, spec := range []*PublishSpec{p.Live, p.Pending} {
+			if spec != nil {
+				spec.Request.ServiceID = "service:" + newID + "/" + p.Service
+			}
+		}
+		out.Published[host] = p
+	}
 	return out
 }
 
@@ -248,6 +403,12 @@ func (s *Store) settleServiceLedger() {
 	for key := range l.Undeclared {
 		nodeID, _, _ := strings.Cut(key, "/")
 		nodes[nodeID] = true
+	}
+	for _, t := range l.Trials {
+		nodes[t.NodeID] = true
+	}
+	for _, p := range l.Published {
+		nodes[p.NodeID] = true
 	}
 	for nodeID := range nodes {
 		if _, ok := s.state.Nodes[nodeID]; ok {
@@ -268,6 +429,8 @@ func (l ServiceLedger) withoutNode(nodeID string) ServiceLedger {
 	maps.DeleteFunc(out.Declarations, func(_ string, d ServiceDeclaration) bool { return d.NodeID == nodeID })
 	delete(out.Baselines, nodeID)
 	maps.DeleteFunc(out.Undeclared, func(key string, _ int64) bool { return strings.HasPrefix(key, nodeID+"/") })
+	maps.DeleteFunc(out.Trials, func(_ string, t ServiceTrial) bool { return t.NodeID == nodeID })
+	maps.DeleteFunc(out.Published, func(_ string, p PublishedName) bool { return p.NodeID == nodeID })
 	return out
 }
 

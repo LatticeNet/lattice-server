@@ -152,7 +152,7 @@ func compatibleScopes(required string) []string {
 		// sshguard:admin could author and decide an SSH Guard plan and not be
 		// able to list the approval they just created.
 		return []string{"sshguard:admin"}
-	case "workload:read":
+	case "workload:read", "service:write":
 		return []string{"workload:admin"}
 	case "proxy:read":
 		return []string{"vpncore:read"}
@@ -237,6 +237,7 @@ var KnownScopes = map[string]struct{}{
 	"proxy:admin":     {},
 	"proxy:read":      {},
 	"secrets:reveal":  {}, // explicit-only: see SecretRevealScope
+	"service:write":   {}, // files service plans for review; deciding one takes network:apply
 	"sshguard:admin":  {},
 	"sshguard:read":   {},
 	"substore:admin":  {},

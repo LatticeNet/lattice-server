@@ -69,6 +69,7 @@ var revealableApprovalScripts = map[string]string{
 	"nft":                 "firewall rules, both the legacy nft plan and netguard",
 	"nftpolicy":           "firewall rules and domain-set bindings",
 	singBoxLineMetaPlugin: "line names, tags and uuids, no credential",
+	servicePlugin:         "unit text and front rules as the plan shows them; a bearer secret is read from a file on the node",
 	agentUpdatePlugin:     "a release URL and digest; the download is unauthenticated",
 }
 

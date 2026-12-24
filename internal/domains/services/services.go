@@ -134,6 +134,11 @@ type Service struct {
 	// Usage is what the service used in the last five minutes, when its agent says.
 	Usage *Usage `json:"usage,omitempty"`
 
+	// Trial is the last trial deploy of the service, and TrialReport what its node
+	// says about it.
+	Trial       *Trial      `json:"trial,omitempty"`
+	TrialReport TrialReport `json:"-"`
+
 	// Provides is what the machine loses without the service, in words.
 	Provides string `json:"-"`
 	// Oneshot is a unit that runs a job and ends.
@@ -335,6 +340,10 @@ type stateFact struct {
 	Replicas int    `json:"replicas"`
 	ExitCode int    `json:"exit_code"`
 
+	TrialID     string `json:"trial_id"`
+	TrialState  string `json:"trial_state"`
+	TrialReason string `json:"trial_reason"`
+
 	// yagni: the shape of the retired "services" collector, which reported open
 	// sockets only. Delete with the exe_base label below once every agent in
 	// the fleet sends "units".
@@ -418,6 +427,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			svc.Health = healthOf(state.Active, state.Sub)
 			svc.Active, svc.Sub, svc.Result, svc.Since = state.Active, state.Sub, state.Result, state.Since
 			svc.Restarts, svc.Count, svc.Replicas, svc.ExitCode = state.Restarts, state.Count, state.Replicas, state.ExitCode
+			svc.TrialReport = TrialReport{state.TrialID, state.TrialState, state.TrialReason}
 			knowsPorts = knowsListen || !listed // the same batch would have listed them
 			// Links came in that batch as well, so they are as old as the state.
 			svc.Links = append(svc.Links, links[e.ID]...)

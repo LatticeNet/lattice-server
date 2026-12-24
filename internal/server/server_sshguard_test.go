@@ -546,7 +546,7 @@ func TestMaskedPlanIsApprovedByTheHashOfWhatWasShown(t *testing.T) {
 // it waits for sshd to bind the new port before gating anything. The 30 second
 // default cannot cover that.
 func TestSSHGuardApplyGetsATimeoutThatCoversInstallingKnockd(t *testing.T) {
-	got := approvalApplyTaskTimeoutSec(sshGuardPlugin)
+	got := approvalApplyTaskTimeoutSec(sshGuardPlugin, "")
 	if got <= networkApplyTaskTimeoutSec {
 		t.Fatalf("an apply that may run apt needs more than the network default, got %ds", got)
 	}

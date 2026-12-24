@@ -874,7 +874,7 @@ func TestAgentBinaryOutlastsTheServerWriteTimeout(t *testing.T) {
 	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), data) {
 		t.Fatalf("download answered %d with %d bytes", rec.Code, rec.Body.Len())
 	}
-	budget := time.Duration(approvalApplyTaskTimeoutSec(agentUpdatePlugin)) * time.Second
+	budget := time.Duration(approvalApplyTaskTimeoutSec(agentUpdatePlugin, "")) * time.Second
 	if rec.deadline.Before(before.Add(budget)) || rec.deadline.After(time.Now().Add(budget)) {
 		t.Fatalf("write deadline %v, want about %v from now", rec.deadline, budget)
 	}

@@ -172,6 +172,7 @@ type selfMonitor struct {
 	nodeExists   func(id string) bool
 	pluginLoaded func(id string) bool
 	startedAt    time.Time
+	started      bool // the sampler runs; set before the server serves
 
 	mu        sync.Mutex
 	gauges    map[gaugeKey]*metricsdb.Gauge
@@ -533,6 +534,7 @@ func (m *selfMonitor) prune(now time.Time, series bool) {
 // start runs the sampler on ten-second boundaries, so the minute flush lands
 // just after the minute closes.
 func (m *selfMonitor) start() {
+	m.started = true
 	go func() {
 		defer close(m.done)
 		m.sample(m.now())
@@ -558,12 +560,12 @@ func (m *selfMonitor) start() {
 // close stops the sampler after it writes the minute in progress, and
 // returns when that write is done or ctx ends. A sampler that never started
 // has nothing to write.
-func (m *selfMonitor) close(ctx context.Context, started bool) {
+func (m *selfMonitor) close(ctx context.Context) {
 	if m == nil {
 		return
 	}
 	m.stopOnce.Do(func() { close(m.stop) })
-	if !started {
+	if !m.started {
 		return
 	}
 	select {

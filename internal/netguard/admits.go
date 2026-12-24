@@ -33,6 +33,27 @@ func Admits(plan network.NFTPlan, protocol string, port int, audience Audience) 
 	if normalized, err := network.NormalizeNFTPlan(plan); err == nil {
 		plan = normalized
 	}
+	for _, rule := range chainOf(plan) {
+		if !matchesPort(rule, protocol, port) || !reachesAudience(plan, rule, audience) {
+			continue
+		}
+		if rule.Action != network.NFTActionAccept {
+			// Every packet from the audience that gets this far is dropped.
+			if coversAudience(plan, rule, audience) {
+				return false
+			}
+			continue
+		}
+		if coversAudience(plan, rule, audience) {
+			return true
+		}
+	}
+	return false
+}
+
+// chainOf is the plan as one list of rules, in the order the renderer writes
+// them: the broad port lists come after every other rule.
+func chainOf(plan network.NFTPlan) []network.NFTInputRule {
 	chain := append([]network.NFTInputRule(nil), plan.InputRules...)
 	for _, list := range []struct {
 		ports    []int
@@ -55,22 +76,7 @@ func Admits(plan network.NFTPlan, protocol string, port int, audience Audience) 
 		}
 		chain = append(chain, rule)
 	}
-	for _, rule := range chain {
-		if !matchesPort(rule, protocol, port) || !reachesAudience(plan, rule, audience) {
-			continue
-		}
-		if rule.Action != network.NFTActionAccept {
-			// Every packet from the audience that gets this far is dropped.
-			if coversAudience(plan, rule, audience) {
-				return false
-			}
-			continue
-		}
-		if coversAudience(plan, rule, audience) {
-			return true
-		}
-	}
-	return false
+	return chain
 }
 
 // matchesPort reports whether a rule can match a new connection of protocol

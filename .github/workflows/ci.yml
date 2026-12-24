@@ -230,8 +230,9 @@ jobs:
     # never in the jobs above: core's bind of a 1000-node plan (under 50 ms,
     # judged by the plugin's tools/perfgate with -target), the propose
     # benchmark with 20 identities (recorded), the fleet-bound share's
-    # cache miss at 1000 lines over the real plugin (under 400 ms), and one
-    # evaluation of what needs attention on 44 nodes (under 200 ms).
+    # cache miss at 1000 lines over the real plugin (under 400 ms), one
+    # evaluation of what needs attention on 44 nodes (under 200 ms), and the page
+    # of one service of the same fleet on two cores (under 100 ms).
     runs-on: ubuntu-24.04
     steps:
       - name: checkout lattice-server
@@ -260,11 +261,11 @@ jobs:
         working-directory: lattice-server
         shell: bash
         run: >-
-          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities|BenchmarkAttentionEvaluation)$'
+          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities|BenchmarkAttentionEvaluation|BenchmarkServiceItem|BenchmarkServiceItemSingBox|BenchmarkServiceIndex)$'
           -count 10 -benchmem -timeout 30m ./internal/server/ | tee "$RUNNER_TEMP/bench.txt"
-      - name: judge the bind and attention gates
+      - name: judge the bind, attention and service page gates
         working-directory: lattice-plugin-sub-store/tools/perfgate
-        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -target BenchmarkAttentionEvaluation=200ms -current "$RUNNER_TEMP/bench.txt"
+        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -target BenchmarkAttentionEvaluation=200ms -target BenchmarkServiceItem=100ms -target BenchmarkServiceItemSingBox=100ms -current "$RUNNER_TEMP/bench.txt"
       - name: fleet-bound cache miss at 1000 lines
         working-directory: lattice-server
         shell: bash

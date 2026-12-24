@@ -642,6 +642,61 @@ func TestAnOldRecordIsListedAndNeverSigned(t *testing.T) {
 
 // A record that matches nothing, or a service that does not run, leaves the list
 // when an operator says so.
+// An operator named these services when they adopted them. The name stays with the
+// service when it is signed without one, for a signature from before as well.
+func TestASignatureKeepsTheNameOfTheAdoptedRecord(t *testing.T) {
+	f := newAttentionFixture(t, "node-a")
+	const web, api, plain = "node-a/systemd/web.service", "node-a/systemd/api.service", "node-a/systemd/plain.service"
+	adopt := func(id, name, unit string) {
+		t.Helper()
+		if _, err := f.store.UpsertWorkloadUnit(workloadRecord(id, name, "node-a", unit, time.Time{})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := func(when string, want map[string]string) {
+		t.Helper()
+		var index struct {
+			Services []services.IndexEntry `json:"services"`
+		}
+		f.get("/api/services/index", &index)
+		indexed := map[string]string{}
+		for _, e := range index.Services {
+			indexed[strings.TrimPrefix(e.ID, "service:")] = e.SignedName
+		}
+		for key, name := range want {
+			if got := f.row(key).Declaration.Name; got != name {
+				t.Errorf("%s: %s is signed as %q, want %q", when, key, got, name)
+			}
+			found := name
+			if strings.HasSuffix(key, "/"+name) {
+				found = "" // the unit's own name says nothing new
+			}
+			if indexed[key] != found {
+				t.Errorf("%s: a search finds %s as %q, want %q", when, key, indexed[key], found)
+			}
+		}
+	}
+	adopt("wl_web", "Shop front", "web.service")
+	f.units("node-a", listening("web.service", "tcp/127.0.0.1:7001"), listening("api.service", "tcp/127.0.0.1:7002"), listening("plain.service", "tcp/127.0.0.1:7003"))
+	f.containers("node-a")
+	f.sent("many reports", f.minutes(6))
+	f.sign(web, api, plain)
+	names("signed", map[string]string{web: "Shop front", api: "api.service", plain: "plain.service"})
+	if got := f.store.ServiceLedger().Declarations[web].Name; got != "Shop front" {
+		t.Errorf("stored as %q", got)
+	}
+
+	adopt("wl_api", "Orders API", "api.service")
+	names("a record for one that is signed", map[string]string{api: "Orders API", plain: "plain.service"})
+
+	row := f.row(web)
+	if status := f.call(http.MethodPost, "/api/services/declare", map[string]any{"name": "Front door", "items": []services.SignItem{{ID: row.ID, ObservedHash: row.ObservedHash}}}, nil); status != http.StatusOK {
+		t.Fatalf("declare = %d", status)
+	}
+	f.sign(web, api)
+	names("signed again", map[string]string{web: "Front door", api: "Orders API"})
+}
+
 func TestAnOldRecordCanBeDismissed(t *testing.T) {
 	f := newAttentionFixture(t, "node-a", "node-b")
 	for _, w := range []model.WorkloadUnit{

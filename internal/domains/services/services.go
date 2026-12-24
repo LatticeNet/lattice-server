@@ -137,6 +137,8 @@ type Service struct {
 	// and wasStopped what it did then. hadPorts are the ports it had.
 	twice, wasUp, wasStopped bool
 	hadPorts                 []string
+	// recorded is the name an operator gave the service in an adopted record.
+	recorded string
 	// expects are the public ports the catalogue names.
 	expects []int
 }

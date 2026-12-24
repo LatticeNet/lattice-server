@@ -431,7 +431,7 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 		l, ok := services.ParseListener(raw)
 		row := serviceListener{Listen: raw, Applies: appliesNotKnown, Rules: []serviceGuardRule{}}
 		switch {
-		case svc.Container():
+		case svc.PastInput(raw):
 			row.Reason = serviceReasonContainer
 		case ok && l.Loopback():
 			row.Applies, row.Reason = appliesNo, serviceReasonLoopback

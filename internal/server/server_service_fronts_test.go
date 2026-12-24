@@ -222,3 +222,29 @@ func TestAConnectionIsOnBothPages(t *testing.T) {
 		t.Errorf("the notes are reached by %+v", paths)
 	}
 }
+
+func TestTheFirewallAndTheHostPortsOfAContainer(t *testing.T) {
+	f := newPageFixture(t)
+	shop := func(listen string) serviceFirewall {
+		o := composeService("shop", "web", "shop:1", "active", "running")
+		o.listen = listen
+		f.containers("node-a", o)
+		f.minute()
+		page, _ := f.page(pageShop)
+		return page.Firewall
+	}
+	const ports = `"ports":["tcp/0.0.0.0:8081","tcp/0.0.0.0:8443","tcp/127.0.0.1:6060"]`
+	for _, c := range []struct{ what, listen, want string }{
+		{"an older agent", `{` + ports + `}`, "not_known container 0, not_known container 0, not_known container 0"},
+		{"one published", `{` + ports + `,"published":["tcp/0.0.0.0:8081"]}`, "not_known container 0, yes  1, no loopback 0"},
+		{"none published", `{` + ports + `,"published":[]}`, "yes  1, yes  1, no loopback 0"},
+	} {
+		var got []string
+		for _, l := range shop(c.listen).Listeners {
+			got = append(got, fmt.Sprintf("%s %s %d", l.Applies, l.Reason, len(l.Rules)))
+		}
+		if text := strings.Join(got, ", "); text != c.want {
+			t.Errorf("%s: %q, want %q", c.what, text, c.want)
+		}
+	}
+}

@@ -279,3 +279,22 @@ func TestWhoConnectsToWhom(t *testing.T) {
 		t.Error("a connection counts as a front")
 	}
 }
+
+func TestWhichPortsOfAContainerDockerForwards(t *testing.T) {
+	const published, host = "tcp/0.0.0.0:8081", "tcp/0.0.0.0:9090"
+	for _, c := range []struct {
+		what            string
+		s               Service
+		published, host bool
+	}{
+		{"an older agent", Service{Supervisor: SupervisorCompose}, true, true},
+		{"one published", Service{Supervisor: SupervisorCompose, Published: []string{published}}, true, false},
+		{"in a range", Service{Supervisor: SupervisorContainer, Published: []string{"tcp/0.0.0.0:8080-8089"}}, true, false},
+		{"none published", Service{Supervisor: SupervisorContainer, Published: []string{}}, false, false},
+		{"no container", Service{Supervisor: "systemd"}, false, false},
+	} {
+		if a, b := c.s.PastInput(published), c.s.PastInput(host); a != c.published || b != c.host {
+			t.Errorf("%s: %t %t", c.what, a, b)
+		}
+	}
+}

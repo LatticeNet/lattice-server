@@ -343,9 +343,16 @@ func (s *Service) gone() bool {
 }
 
 // Container reports a service whose traffic Docker may forward past the input hook
-// of the machine.
+// of the machine. See PastInput for one of its ports.
 func (s *Service) Container() bool {
 	return s.Supervisor == SupervisorCompose || s.Supervisor == SupervisorContainer
+}
+
+// PastInput reports that Docker can forward what arrives at a listener past the
+// input hook of the machine. An agent that does not say which ports are published
+// leaves that open for all of a container.
+func (s *Service) PastInput(listener string) bool {
+	return s.Container() && (s.Published == nil || len(Common([]string{listener}, s.Published)) > 0)
 }
 
 // Open reports that the service listens on a port beyond loopback. An empty proto

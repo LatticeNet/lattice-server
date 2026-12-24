@@ -82,36 +82,39 @@ type Service struct {
 	// the compose project and service, or the container or process name.
 	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, by which
 	// matchRecords finds the service again.
-	LocalName      string     `json:"local_name"`
-	Title          string     `json:"title"`
-	Kind           string     `json:"kind"`
-	Category       string     `json:"category"`
-	System         bool       `json:"system"`
-	Supervisor     string     `json:"supervisor"`
-	Unit           string     `json:"unit,omitempty"`
-	Origin         string     `json:"origin,omitempty"`
-	Exe            string     `json:"exe,omitempty"`
-	Image          string     `json:"image,omitempty"`
-	ComposeProject string     `json:"compose_project,omitempty"`
-	Health         string     `json:"health"`
-	Active         string     `json:"active,omitempty"`
-	Sub            string     `json:"sub,omitempty"`
-	Result         string     `json:"result,omitempty"`
-	Restarts       int        `json:"restarts,omitempty"`
-	Since          string     `json:"since,omitempty"`
-	Count          int        `json:"count,omitempty"`    // running processes or containers
-	Replicas       int        `json:"replicas,omitempty"` // existing containers of a compose service
-	ExitCode       int        `json:"exit_code,omitempty"`
-	Enabled        string     `json:"enabled,omitempty"`
-	Ports          []string   `json:"ports"`
-	UDPHigh        []string   `json:"udp_high,omitempty"`
-	Truncated      bool       `json:"truncated,omitempty"`
-	Exposure       string     `json:"exposure"`
-	Ownership      string     `json:"ownership"`
-	WorkloadID     string     `json:"workload_id,omitempty"`
-	ObservedAt     time.Time  `json:"observed_at,omitzero"` // zero for a declared service nobody reported
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	Links          []Link     `json:"links"`
+	LocalName      string   `json:"local_name"`
+	Title          string   `json:"title"`
+	Kind           string   `json:"kind"`
+	Category       string   `json:"category"`
+	System         bool     `json:"system"`
+	Supervisor     string   `json:"supervisor"`
+	Unit           string   `json:"unit,omitempty"`
+	Origin         string   `json:"origin,omitempty"`
+	Exe            string   `json:"exe,omitempty"`
+	Image          string   `json:"image,omitempty"`
+	ComposeProject string   `json:"compose_project,omitempty"`
+	Health         string   `json:"health"`
+	Active         string   `json:"active,omitempty"`
+	Sub            string   `json:"sub,omitempty"`
+	Result         string   `json:"result,omitempty"`
+	Restarts       int      `json:"restarts,omitempty"`
+	Since          string   `json:"since,omitempty"`
+	Count          int      `json:"count,omitempty"`    // running processes or containers
+	Replicas       int      `json:"replicas,omitempty"` // existing containers of a compose service
+	ExitCode       int      `json:"exit_code,omitempty"`
+	Enabled        string   `json:"enabled,omitempty"`
+	Ports          []string `json:"ports"`
+	UDPHigh        []string `json:"udp_high,omitempty"`
+	// Published is the part of Ports that Docker forwards from the host. It is nil
+	// for an agent that does not tell them apart, and empty when there are none.
+	Published  []string   `json:"published,omitempty"`
+	Truncated  bool       `json:"truncated,omitempty"`
+	Exposure   string     `json:"exposure"`
+	Ownership  string     `json:"ownership"`
+	WorkloadID string     `json:"workload_id,omitempty"`
+	ObservedAt time.Time  `json:"observed_at,omitzero"` // zero for a declared service nobody reported
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	Links      []Link     `json:"links"`
 
 	Balance string `json:"balance"`
 	// BalanceReason says why Balance is BalanceUnknown.
@@ -325,6 +328,7 @@ type listenFact struct {
 	Ports     []string `json:"ports"`
 	UDPHigh   []string `json:"udp_high"`
 	Truncated bool     `json:"truncated"`
+	Published []string `json:"published,omitempty"`
 }
 
 // FromSnapshot derives the services of nodes, plumbing included, from a snapshot
@@ -402,7 +406,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 		}
 		if knowsPorts {
 			svc.Ports = append(svc.Ports, listen.Ports...)
-			svc.UDPHigh, svc.Truncated = listen.UDPHigh, listen.Truncated
+			svc.UDPHigh, svc.Truncated, svc.Published = listen.UDPHigh, listen.Truncated, listen.Published
 			svc.Exposure = exposureOf(svc.Ports)
 		}
 		svc.judge(lists, e.Source[strings.LastIndexByte(e.Source, '/')+1:], knowsSpec && knowsListen && svc.Health != HealthUnknown)

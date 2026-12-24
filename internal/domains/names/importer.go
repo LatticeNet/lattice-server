@@ -91,7 +91,8 @@ type Importer struct {
 }
 
 func NewImporter(opts Options, machines func() []Machine, now func() time.Time, logf func(string, ...any)) *Importer {
-	im := &Importer{opts: opts, machines: machines, now: now, logf: logf, kick: make(chan struct{}, 1), state: ImportOff, code: codeNotConfigured}
+	im := &Importer{opts: opts, machines: machines, now: now, logf: logf, kick: make(chan struct{}, 1), state: ImportOff, code: codeNotConfigured,
+		told: "off (" + codeNotConfigured + ")"} // which is no news
 	if opts.TokenFile != "" {
 		im.state, im.code = "", ""
 	}

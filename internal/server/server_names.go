@@ -14,6 +14,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/domains/names"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
+	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
 )
 
@@ -147,7 +148,7 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, http.StatusTooManyRequests, errors.New("Cloudflare can be read again in "+strconv.Itoa(seconds)+" seconds"))
 		return
 	}
-	s.recordAudit(model.AuditEvent{ActorID: p.ActorID, TokenID: p.TokenID, Action: "names.read", Decision: "allow"})
+	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "names.read", Scope: "inventory:admin", Decision: "allow"})
 	writeJSON(w, http.StatusAccepted, map[string]any{"import": s.names.Resolver().Status()})
 }
 

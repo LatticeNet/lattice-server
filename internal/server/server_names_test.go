@@ -196,6 +196,7 @@ func TestWhereARequestEndsOnAMachine(t *testing.T) {
 	list[len(list)-1].state = `{"active":"failed","sub":"failed"}`
 	f.record("A", "push.example.org", "203.0.113.10", false)
 	f.read()
+	f.leads("push.example.org", "service "+pageBark)
 	for _, row := range f.names().Names {
 		if row.Name == "push.example.org" && !slices.Equal(row.Doubt, []string{"front_not_running"}) {
 			t.Errorf("behind a stopped front = %+v", row)

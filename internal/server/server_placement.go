@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -31,7 +32,12 @@ func (s *Server) handlePlacement(w http.ResponseWriter, r *http.Request, p princ
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
-	q, err := placement.ParseQuery(r.URL.Query())
+	rawValues, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("invalid query string"))
+		return
+	}
+	q, err := placement.ParseQuery(rawValues)
 	if err != nil {
 		if bad := (*placement.QueryError)(nil); errors.As(err, &bad) {
 			err = fieldErrorf(bad.Field, "%s", bad.Error())

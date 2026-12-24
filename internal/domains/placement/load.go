@@ -56,13 +56,17 @@ func LoadOf(h History, window string, last model.Metrics) Load {
 		mem = append(mem, v)
 	}
 	if len(cpu) < minBuckets || len(mem) < minBuckets {
-		out := Load{Basis: BasisInstant, CPUPercent: last.CPUPercent, MemBytes: last.MemoryAnonSwap}
+		pct := last.CPUPercent
+		if math.IsNaN(pct) || math.IsInf(pct, 0) {
+			pct = 0
+		}
+		out := Load{Basis: BasisInstant, CPUPercent: min(100, max(0, pct)), MemBytes: last.MemoryAnonSwap}
 		if out.MemBytes == 0 {
 			out.MemBytes = last.MemoryUsed
 		}
 		return out
 	}
-	return Load{Basis: basisSustained + window, CPUPercent: percentile(cpu), MemBytes: uint64(max(0, percentile(mem)))}
+	return Load{Basis: basisSustained + window, CPUPercent: min(100, max(0, percentile(cpu))), MemBytes: uint64(max(0, percentile(mem)))}
 }
 
 // percentile is the lowest value that busiest of the values do not exceed.

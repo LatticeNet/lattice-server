@@ -152,7 +152,7 @@ func (q Query) row(m Machine) Row {
 		FreeDisk: n.Metrics.DiskTotal - min(n.Metrics.DiskUsed, n.Metrics.DiskTotal),
 	}
 	// Two digits, so that what is shown is what was compared.
-	row.FreeCPUCores = math.Round(100*float64(row.CPUCores)*max(0, 1-m.Load.CPUPercent/100)) / 100
+	row.FreeCPUCores = math.Round(100*float64(row.CPUCores)*min(1, max(0, 1-m.Load.CPUPercent/100))) / 100
 	places := []string{m.Region}
 	if n.Geo != nil {
 		row.Region = cmp.Or(row.Region, n.Geo.Region, n.Geo.Country)

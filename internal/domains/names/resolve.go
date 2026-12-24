@@ -402,16 +402,19 @@ func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) ([]Way, boo
 		}
 		return r.tunnel(w, z, id)
 	}
-	if ids := r.byHost[target]; len(ids) == 1 {
-		return one(r.arrive(w, ids[0], 0, at))
-	} else if len(ids) > 1 {
-		return stop(EndNotKnown, ReasonAddressShared)
-	}
 	if slices.Contains(passed, target) || len(passed) > maxSteps {
 		return stop(EndNotKnown, ReasonLoop)
 	}
 	next, records, wildcard, reason := r.lookup(target)
 	if next == nil {
+		// No record that was read says more about it than an operator did.
+		if ids := r.byHost[target]; len(ids) == 1 {
+			w = r.arrive(w, ids[0], 0, at)
+			w.Hops[len(w.Hops)-1].How = services.HowStated
+			return one(w)
+		} else if len(ids) > 1 {
+			return stop(EndNotKnown, ReasonAddressShared)
+		}
 		if gap := r.held.ZonesRead.gap(r.now); gap != "" {
 			return stop(EndNotKnown, gap) // it can be in a zone that was not read
 		}

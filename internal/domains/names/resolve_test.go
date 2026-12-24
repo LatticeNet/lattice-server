@@ -635,3 +635,25 @@ func TestAccessNeverCoversAWholeWildcard(t *testing.T) {
 		}
 	}
 }
+
+func TestARecordCountsBeforeAStatedHostName(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.machines[1].Hosts = append(f.machines[1].Hosts, "home.example.org", "gone.example.org")
+	f.proxied("A", "home.example.org", "203.0.113.10") // edge-01 now
+	f.record("CNAME", "push.example.org", "home.example.org")
+	f.record("CNAME", "old.example.org", "gone.example.org")
+	f.record("CNAME", "nat.example.org", "edge-02.provider.example")
+	f.run()
+	f.leads("home.example.org", "arrives a | machine:edge-01")
+	f.leads("push.example.org", "arrives a | name:home.example.org > machine:edge-01")
+	f.leads("old.example.org", "nowhere no_record |")
+	f.leads("nat.example.org", "arrives b | machine:edge-02")
+	ways, _ := f.resolver().Name("push.example.org")
+	if a := f.resolver().Access(ways[0]); a.Reason != ReasonChainProxied {
+		t.Errorf("access = %+v", a)
+	}
+	ways, _ = f.resolver().Name("nat.example.org")
+	if h := ways[0].Hops[1]; h.How != services.HowStated || h.At == nil {
+		t.Errorf("the step to a stated host = %+v", h)
+	}
+}

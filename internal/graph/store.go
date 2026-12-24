@@ -56,6 +56,7 @@ var AllowedRelations = map[string]bool{
 	"listens_on":         true,
 	"proxies_to":         true,
 	"forwards_to":        true,
+	"connects_to":        true,
 	"hop_of":             true,
 	"secured_by":         true,
 	"terminates_tls":     true,
@@ -74,13 +75,13 @@ var AllowedRelations = map[string]bool{
 // tokens/credentials appear only as metadata (scope, expiry, fingerprint,
 // reference ID).
 var AllowedFactKeys = map[string]bool{
-	"kernel.net_counters":   true,
 	"kernel.sysctl":         true,
 	"socket.skmem":          true,
 	"nft.summary":           true,
 	"service.spec":          true,
 	"service.state":         true,
 	"service.listen":        true,
+	"service.forwards":      true,
 	"service.presence":      true,
 	"tls.cert":              true,
 	"tls.not_after":         true,
@@ -457,6 +458,13 @@ func clampTTLSec(ttlSec int) int {
 // ValidateFactBatch enforces schema, identifier, node-ownership, size,
 // relation, label, TTL, and fact-key allowlists before touching the database.
 func ValidateFactBatch(batch model.FactBatch) error {
+	if err := validateBatchHeader(batch); err != nil {
+		return err
+	}
+	return validateBatchRows(batch)
+}
+
+func validateBatchHeader(batch model.FactBatch) error {
 	nodeID := strings.TrimSpace(batch.NodeID)
 	if nodeID == "" || !identRe.MatchString(nodeID) {
 		return errors.New("valid node_id is required")
@@ -473,6 +481,11 @@ func ValidateFactBatch(batch model.FactBatch) error {
 	if batch.TTLSec < 0 || batch.TTLSec > MaxFactTTLSec {
 		return fmt.Errorf("batch ttl_sec %d out of range [0, %d]", batch.TTLSec, MaxFactTTLSec)
 	}
+	return nil
+}
+
+func validateBatchRows(batch model.FactBatch) error {
+	nodeID := strings.TrimSpace(batch.NodeID)
 	if batch.HashOnly {
 		if len(batch.Entities) > 0 || len(batch.Edges) > 0 || len(batch.Facts) > 0 {
 			return errors.New("hash_only batch must not carry entities, edges, or facts")
@@ -550,9 +563,10 @@ func ValidateFactBatch(batch model.FactBatch) error {
 // knownCollectors are the collectors an agent has or had. A batch from another
 // one is acknowledged and not stored, so an agent newer than this server keeps
 // quiet about it; once the server knows the name, the hash the agent sends next
-// asks for the full snapshot.
+// asks for the full snapshot. "kernelnet" is one that agents had: its counters go
+// to POST /api/agent/usage now, and what older agents still send is not stored.
 var knownCollectors = map[string]bool{
-	"certs": true, "containers": true, "docker": true, "kernelnet": true,
+	"certs": true, "containers": true, "docker": true,
 	"services": true, "sockmem": true, "units": true,
 }
 
@@ -602,17 +616,29 @@ func dropGoneCollectors(ctx context.Context, tx *sql.Tx, nodeID, reporting strin
 // What identifies a report is when the agent captured it, not when it arrived;
 // see captureOrder.place for one that is not the latest. A batch that changes
 // nothing does not extend the expiry either.
+//
+// A batch that waited on the node counts from when it was captured, see
+// countsFrom.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
-	if err := ValidateFactBatch(batch); err != nil {
+	var from time.Time
+	return s.ingest(ctx, batch, &from)
+}
+
+// ingest is IngestFactBatch. It sets from to when the batch counts from, if that
+// became the latest report of its collector.
+func (s *Store) ingest(ctx context.Context, batch model.FactBatch, from *time.Time) (model.FactBatchAck, error) {
+	if err := validateBatchHeader(batch); err != nil {
 		return model.FactBatchAck{}, err
 	}
+	// Before the rows: a collector that is not known may use keys that are not.
 	if !knownCollectors[batch.Collector] {
 		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: batch.Hash}, nil
 	}
+	if err := validateBatchRows(batch); err != nil {
+		return model.FactBatchAck{}, err
+	}
 	now := s.now().UTC()
-	observed := now
 	ttlSec := clampTTLSec(batch.TTLSec)
-	expires := observed.Add(time.Duration(ttlSec) * time.Second)
 	source := fmt.Sprintf("agent:%s/%s", batch.NodeID, batch.Collector)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -655,7 +681,9 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	if !batch.ObservedAt.IsZero() {
 		captured = batch.ObservedAt.UnixMilli()
 	}
-	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
+	observed := countsFrom(batch, order, now)
+	expires := observed.Add(ttl)
+	place := order.place(captured, observed.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
 	if err := order.store(ctx, tx, batch.NodeID, batch.Collector); err != nil {
 		return model.FactBatchAck{}, err
 	}
@@ -672,6 +700,8 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
 	case placeDoubt:
 		expires = observed.Add(-time.Second)
+	case placeStore:
+		*from = observed
 	}
 	follows := order.Row >= 2 // so the stored report is the one before this one
 	previousAt := int64(0)

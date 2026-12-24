@@ -53,10 +53,14 @@ const (
 	EntityKind   = "service"
 	relRunsOn    = "runs_on"
 	RelSecuredBy = "secured_by"
+	// RelConnectsTo is an open connection over loopback from one service of a
+	// machine to another one.
+	RelConnectsTo = "connects_to"
 
-	factSpec   = "service.spec"
-	factState  = "service.state"
-	factListen = "service.listen"
+	factSpec     = "service.spec"
+	factState    = "service.state"
+	factListen   = "service.listen"
+	factForwards = "service.forwards"
 )
 
 // Host is what the roster reads from the server.
@@ -66,6 +70,8 @@ type Host interface {
 	WorkloadUnits() []model.WorkloadUnit
 	ServiceLedger() store.ServiceLedger
 	NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
+	// NodeEntities is NodeSnapshot without the facts and edges.
+	NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error)
 }
 
 // Service is one row of the roster.
@@ -78,36 +84,39 @@ type Service struct {
 	// the compose project and service, or the container or process name.
 	// Adopting a service stores it as WorkloadUnit.ServiceUnitName, by which
 	// matchRecords finds the service again.
-	LocalName      string     `json:"local_name"`
-	Title          string     `json:"title"`
-	Kind           string     `json:"kind"`
-	Category       string     `json:"category"`
-	System         bool       `json:"system"`
-	Supervisor     string     `json:"supervisor"`
-	Unit           string     `json:"unit,omitempty"`
-	Origin         string     `json:"origin,omitempty"`
-	Exe            string     `json:"exe,omitempty"`
-	Image          string     `json:"image,omitempty"`
-	ComposeProject string     `json:"compose_project,omitempty"`
-	Health         string     `json:"health"`
-	Active         string     `json:"active,omitempty"`
-	Sub            string     `json:"sub,omitempty"`
-	Result         string     `json:"result,omitempty"`
-	Restarts       int        `json:"restarts,omitempty"`
-	Since          string     `json:"since,omitempty"`
-	Count          int        `json:"count,omitempty"`    // running processes or containers
-	Replicas       int        `json:"replicas,omitempty"` // existing containers of a compose service
-	ExitCode       int        `json:"exit_code,omitempty"`
-	Enabled        string     `json:"enabled,omitempty"`
-	Ports          []string   `json:"ports"`
-	UDPHigh        []string   `json:"udp_high,omitempty"`
-	Truncated      bool       `json:"truncated,omitempty"`
-	Exposure       string     `json:"exposure"`
-	Ownership      string     `json:"ownership"`
-	WorkloadID     string     `json:"workload_id,omitempty"`
-	ObservedAt     time.Time  `json:"observed_at,omitzero"` // zero for a declared service nobody reported
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	Links          []Link     `json:"links"`
+	LocalName      string   `json:"local_name"`
+	Title          string   `json:"title"`
+	Kind           string   `json:"kind"`
+	Category       string   `json:"category"`
+	System         bool     `json:"system"`
+	Supervisor     string   `json:"supervisor"`
+	Unit           string   `json:"unit,omitempty"`
+	Origin         string   `json:"origin,omitempty"`
+	Exe            string   `json:"exe,omitempty"`
+	Image          string   `json:"image,omitempty"`
+	ComposeProject string   `json:"compose_project,omitempty"`
+	Health         string   `json:"health"`
+	Active         string   `json:"active,omitempty"`
+	Sub            string   `json:"sub,omitempty"`
+	Result         string   `json:"result,omitempty"`
+	Restarts       int      `json:"restarts,omitempty"`
+	Since          string   `json:"since,omitempty"`
+	Count          int      `json:"count,omitempty"`    // running processes or containers
+	Replicas       int      `json:"replicas,omitempty"` // existing containers of a compose service
+	ExitCode       int      `json:"exit_code,omitempty"`
+	Enabled        string   `json:"enabled,omitempty"`
+	Ports          []string `json:"ports"`
+	UDPHigh        []string `json:"udp_high,omitempty"`
+	// Published is the part of Ports that Docker forwards from the host. It is nil
+	// for an agent that does not tell them apart, and empty when there are none.
+	Published  []string   `json:"published,omitempty"`
+	Truncated  bool       `json:"truncated,omitempty"`
+	Exposure   string     `json:"exposure"`
+	Ownership  string     `json:"ownership"`
+	WorkloadID string     `json:"workload_id,omitempty"`
+	ObservedAt time.Time  `json:"observed_at,omitzero"` // zero for a declared service nobody reported
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	Links      []Link     `json:"links"`
 
 	Balance string `json:"balance"`
 	// BalanceReason says why Balance is BalanceUnknown.
@@ -121,6 +130,9 @@ type Service struct {
 	SignableReason string    `json:"signable_reason,omitempty"`
 	Proposed       *Proposal `json:"proposed,omitempty"`
 	ObservedHash   string    `json:"observed_hash,omitempty"`
+
+	// Usage is what the service used in the last five minutes, when its agent says.
+	Usage *Usage `json:"usage,omitempty"`
 
 	// Provides is what the machine loses without the service, in words.
 	Provides string `json:"-"`
@@ -141,6 +153,18 @@ type Service struct {
 	recorded string
 	// expects are the public ports the catalogue names.
 	expects []int
+	// whole says that the agent read all rules of this front, and tunnel is the id
+	// of the tunnel in the file of cloudflared.
+	whole  bool
+	tunnel string
+}
+
+// Usage is one reading of what a service uses.
+type Usage struct {
+	CPUPercent float64   `json:"cpu_percent"` // 100 is one core
+	MemBytes   uint64    `json:"mem_bytes"`   // without the page cache, with swap
+	IOBps      float64   `json:"io_bps,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 type Link struct {
@@ -272,14 +296,7 @@ type roster struct {
 // read also takes the entities of more kinds into the snapshot. They change
 // nothing about the services.
 func read(ctx context.Context, host Host, nodes []model.Node, more ...string) (roster, error) {
-	ids := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		// Rows from before the node began to withhold them say nothing now.
-		if !agentlevel.Withholds(n, model.AgentWithheldServices) {
-			ids = append(ids, n.ID)
-		}
-	}
-	snap, err := host.NodeSnapshot(ctx, ids, append([]string{EntityKind}, more...)...)
+	snap, err := host.NodeSnapshot(ctx, reporting(nodes), append([]string{EntityKind}, more...)...)
 	if err != nil {
 		return roster{}, fmt.Errorf("read services: %w", err)
 	}
@@ -287,6 +304,18 @@ func read(ctx context.Context, host Host, nodes []model.Node, more ...string) (r
 	r.absent = Weigh(nodes, snap, r.all, r.ledger)
 	r.nameRecords(nodes, host)
 	return r, nil
+}
+
+// reporting lists the nodes that do not withhold their services. Rows from before a
+// node began to do so say nothing now.
+func reporting(nodes []model.Node) []string {
+	ids := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if !agentlevel.Withholds(n, model.AgentWithheldServices) {
+			ids = append(ids, n.ID)
+		}
+	}
+	return ids
 }
 
 type specFact struct {
@@ -317,6 +346,7 @@ type listenFact struct {
 	Ports     []string `json:"ports"`
 	UDPHigh   []string `json:"udp_high"`
 	Truncated bool     `json:"truncated"`
+	Published []string `json:"published,omitempty"`
 }
 
 // FromSnapshot derives the services of nodes, plumbing included, from a snapshot
@@ -333,8 +363,12 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	for _, e := range snap.Edges {
 		// node_id says the first already. The second comes from the certificate
 		// collector, which reports on its own schedule.
-		if e.Rel != relRunsOn && e.Rel != RelSecuredBy {
-			links[e.From] = append(links[e.From], Link{Rel: e.Rel, To: e.To})
+		if e.Rel == relRunsOn || e.Rel == RelSecuredBy {
+			continue
+		}
+		// A front has one edge for each name and port that lead to a service.
+		if l := (Link{Rel: e.Rel, To: e.To}); !slices.Contains(links[e.From], l) {
+			links[e.From] = append(links[e.From], l)
 		}
 	}
 	names := map[string]string{}
@@ -357,6 +391,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			Health:         HealthUnknown, Exposure: ExposureUnknown, Ownership: OwnershipObserved,
 			ObservedAt: e.ObservedAt, ExpiresAt: e.ExpiresAt,
 			Ports: []string{}, Links: []Link{},
+			whole: e.Labels[labelFronts] == frontsWhole, tunnel: strings.ToLower(e.Labels[labelTunnel]),
 		}
 		svc.describe()
 
@@ -389,7 +424,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 		}
 		if knowsPorts {
 			svc.Ports = append(svc.Ports, listen.Ports...)
-			svc.UDPHigh, svc.Truncated = listen.UDPHigh, listen.Truncated
+			svc.UDPHigh, svc.Truncated, svc.Published = listen.UDPHigh, listen.Truncated, listen.Published
 			svc.Exposure = exposureOf(svc.Ports)
 		}
 		svc.judge(lists, e.Source[strings.LastIndexByte(e.Source, '/')+1:], knowsSpec && knowsListen && svc.Health != HealthUnknown)

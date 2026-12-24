@@ -56,6 +56,10 @@ func principalAllowsFleetGraph(p principal) bool {
 // registerGraphRoutes wires the universal fact-graph package (Design 34) onto
 // the server's HTTP mux without adding new handler methods to server.go.
 func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
+	// These answer without the graph as well.
+	mux.HandleFunc("/api/agent/usage", s.withAgentLimit(s.handleAgentUsage))
+	mux.HandleFunc("/api/services/usage", s.withAuth("node:read", s.handleServiceUsage))
+	mux.HandleFunc("/api/placement", s.withAuth("node:read", s.handlePlacement))
 	if s.graphStore == nil {
 		return
 	}
@@ -105,6 +109,7 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 			return rbac.Allows(p, "inventory:read", "")
 		},
 		ProjectOnce: s.projectNodesToGraph,
+		OnReplay:    s.replayAttention,
 	})
 	mux.HandleFunc("/api/services", s.withAuth("node:read", s.handleServices))
 	mux.HandleFunc("/api/services/item", s.withAuth("node:read", s.handleServiceItem))

@@ -3,10 +3,13 @@ package services
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -22,8 +25,8 @@ const (
 	ReasonNobodyListens = "nobody_listens"
 	// ReasonPortShared: several services have the port.
 	ReasonPortShared = "port_shared"
-	// ReasonRuleByWildcard: a rule of nginx matches the host without naming it. An
-	// agent sends the first name of a block only, so another block can name it.
+	// ReasonRuleByWildcard: a rule of nginx matches the host without naming it, and
+	// the agent did not send all rules, so that another one can name it.
 	ReasonRuleByWildcard = "rule_by_wildcard"
 	// ReasonRuleUnnamed: no rule of nginx names the host, and one by a regular
 	// expression or without a name can take the request.
@@ -40,13 +43,30 @@ type Ground struct {
 	n     *neighbours
 	lists Lists
 	nodes map[string]*groundNode
+	// listening holds the answers of Listening: many rules and names ask the same.
+	listening map[listenKey][]*Service
 }
 
 type groundNode struct {
 	services []*Service
 	paths    []Path // without the name and the machine
+	direct   []Path // those of paths that do not begin at a tunnel
 	cut      bool   // there are more paths
 	uses     []presented
+	// loose: a front whose rules are not all known can send a request to a service
+	// behind it. read: all rules of every front that is listed are known.
+	loose, read bool
+	// open: there is a front that takes requests from outside and whose rules are not
+	// all known. targets are where the known ones lead off the machine.
+	open    bool
+	targets []Target
+}
+
+// listenKey is a question to Listening.
+type listenKey struct {
+	nodeID, proto string
+	addr          netip.Addr
+	port          int
 }
 
 // presented is a certificate that a service showed in a handshake.
@@ -77,11 +97,57 @@ func GroundOf(ctx context.Context, host Host, nodeIDs []string, earlier map[stri
 	return r.ground(nodes, earlier), nil
 }
 
+// FrontsOf is GroundOf for the question whether a machine can send a request on to
+// another one. Of a machine without a front it has the names of the services alone,
+// which settle that, because reading everything of a large fleet takes long.
+func FrontsOf(ctx context.Context, host Host, nodeIDs []string, earlier map[string]EarlierUse) (*Ground, error) {
+	nodes := visibleNodes(host, func(nodeID string) bool { return slices.Contains(nodeIDs, nodeID) })
+	snap, err := host.NodeEntities(ctx, reporting(nodes), EntityKind)
+	if err != nil {
+		return nil, fmt.Errorf("read fronts: %w", err)
+	}
+	r := roster{snap: snap, all: FromSnapshot(nodes, snap)}
+	g := r.ground(nodes, nil)
+	var fronts []string
+	for _, n := range nodes {
+		_, containers := g.lists.status[nodeSource{n.ID, SourceContainers}]
+		if slices.ContainsFunc(g.nodes[n.ID].services, func(s *Service) bool {
+			return s.whole || slices.Contains(choosers, s.Kind) || slices.Contains(otherFronts, s.Kind) || s.Kind == kindDocker && !containers
+		}) {
+			fronts = append(fronts, n.ID)
+		}
+	}
+	if len(fronts) == 0 {
+		return g, nil
+	}
+	read, err := GroundOf(ctx, host, fronts, earlier)
+	if err != nil {
+		return nil, err
+	}
+	g.Add(read)
+	return g, nil
+}
+
+// Add takes the machines of another ground into this one, in place of what it has about them.
+func (g *Ground) Add(more *Ground) {
+	for _, pair := range [][2]map[string][]link{{g.n.into, more.n.into}, {g.n.outOf, more.n.outOf}, {g.n.away, more.n.away}} {
+		maps.Copy(pair[0], pair[1])
+	}
+	maps.Copy(g.n.rows, more.n.rows)
+	maps.Copy(g.n.books, more.n.books)
+	maps.Copy(g.nodes, more.nodes)
+	maps.Copy(g.lists.status, more.lists.status)
+	maps.Copy(g.lists.scans, more.lists.scans)
+	maps.Copy(g.lists.reporting, more.lists.reporting)
+	maps.Copy(g.lists.withheld, more.lists.withheld)
+	clear(g.listening)
+}
+
 // Has reports whether the ground has the machine.
 func (g *Ground) Has(nodeID string) bool { return g != nil && g.nodes[nodeID] != nil }
 
 func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Ground {
-	g := &Ground{n: newNeighbours(model.Node{}, *r), lists: ListsOf(nodes, r.snap), nodes: map[string]*groundNode{}}
+	g := &Ground{n: newNeighbours(model.Node{}, *r), lists: ListsOf(nodes, r.snap), nodes: map[string]*groundNode{}, listening: map[listenKey][]*Service{}}
 	for _, n := range nodes {
 		g.nodes[n.ID] = &groundNode{}
 	}
@@ -92,6 +158,8 @@ func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Grou
 	}
 	for _, at := range g.nodes {
 		at.paths, at.cut = g.n.wholePaths(at.services)
+		at.direct = slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return g.n.rows[p.Hops[0].ID].Kind == kindCloudflared })
+		at.survey(g)
 	}
 	g.addUses(CertificatesOf(r.snap), r.snap.Edges, earlier)
 	return g
@@ -100,18 +168,22 @@ func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Grou
 // wholePaths lists the ways through the fronts of a machine.
 func (n *neighbours) wholePaths(on []*Service) (out []Path, cut bool) {
 	begun := map[string]bool{}
-	for _, s := range on {
-		if len(n.into[s.ID]) == 0 {
-			continue
-		}
-		paths, more := n.pathsTo(s)
+	add := func(paths []Path, more bool) {
 		cut = cut || more
 		for _, p := range paths {
 			p.Hops = slices.DeleteFunc(p.Hops, func(h Hop) bool { return h.Kind != HopService })
-			for hops := 1; hops < len(p.Hops); hops++ {
-				begun[p.first(hops)] = true
+			for _, part := range p.begins() {
+				begun[part] = true
 			}
 			out = append(out, p)
+		}
+	}
+	for _, s := range on {
+		if len(n.into[s.ID]) > 0 {
+			add(n.pathsTo(s))
+		}
+		if len(n.away[s.ID]) > 0 {
+			add(n.waysAway(s))
 		}
 	}
 	for i := range out {
@@ -132,8 +204,11 @@ func (p Path) first(hops int) string {
 }
 
 // Names lists the names that the fronts of the machines answer for.
-func (g *Ground) Names() (out []string) {
-	for _, at := range g.nodes {
+func (g *Ground) Names(may ...func(nodeID string) bool) (out []string) {
+	for id, at := range g.nodes {
+		if len(may) > 0 && may[0] != nil && !may[0](id) {
+			continue
+		}
 		for _, p := range at.paths {
 			if p.Name != "" {
 				out = append(out, p.Name)
@@ -150,13 +225,13 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 			byID[c.ID] = c
 		}
 	}
-	add := func(c Certificate, from string, port int, use EarlierUse) {
+	add := func(c Certificate, from string, port int, when time.Time, within time.Duration) {
 		row := g.n.rows[from]
 		if row == nil || g.nodes[row.NodeID] == nil {
 			return
 		}
 		h := g.n.hop(from)
-		h.How, h.At, h.WithinS = HowSeen, &use.At, int(handshakeWithin.Seconds())
+		h.How, h.At, h.WithinS = HowSeen, &when, int(within.Seconds())
 		at := g.nodes[row.NodeID]
 		at.uses = append(at.uses, presented{names: c.Names(), hop: h, port: port})
 	}
@@ -164,13 +239,14 @@ func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier m
 		if c, listed := byID[e.To]; listed && e.Rel == RelSecuredBy {
 			used[c.ID] = true
 			port, _ := strconv.Atoi(e.Attrs["port"])
-			add(c, e.From, port, EarlierUse{At: e.ObservedAt})
+			when, within := handshake(e)
+			add(c, e.From, port, when, within)
 		}
 	}
 	for id, c := range byID {
 		if !used[id] {
 			for _, from := range earlier[id].By {
-				add(c, from, 0, earlier[id])
+				add(c, from, 0, earlier[id].At, handshakeWithin)
 			}
 		}
 	}
@@ -210,7 +286,7 @@ func (g *Ground) Behind(serviceID string) bool {
 }
 
 func (g *Ground) choosesByName(serviceID string) bool {
-	return slices.ContainsFunc(g.n.outOf[serviceID], func(l link) bool { return l.rel == relProxiesTo })
+	return slices.ContainsFunc(slices.Concat(g.n.outOf[serviceID], g.n.away[serviceID]), func(l link) bool { return l.rel == relProxiesTo })
 }
 
 // Named follows a request that arrives at a machine with the name of a host. addr
@@ -228,26 +304,42 @@ func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 		port := rulePort(listen)
 		return port != 0 && !listensOnLoopback(listen) && g.n.rows[p.Hops[0].ID].accepts(port, addr)
 	}
-	exact := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Name == "" || !p.proves(host) })
-	if len(exact) > 0 {
-		unclear := g.n.rows[exact[0].Hops[0].ID].unclear()
-		exact = slices.DeleteFunc(exact, func(p Path) bool { return !arrives(p) })
-		if len(exact) == 0 {
+	// A rule for everyone that only answers itself says nothing about the name.
+	won := slices.DeleteFunc(slices.Clone(at.direct), func(p Path) bool {
+		return len(p.rules) == 0 || p.unnamed() && p.answers() || !g.n.proves(p, host)
+	})
+	// A rule for everyone on another port does not count beside one for the name.
+	if slices.ContainsFunc(won, func(p Path) bool { return !p.unnamed() }) {
+		won = slices.DeleteFunc(won, Path.unnamed)
+	}
+	if len(won) > 0 {
+		unclear := g.n.rows[won[0].Hops[0].ID].unclear()
+		won = slices.DeleteFunc(won, func(p Path) bool { return !arrives(p) })
+		if len(won) == 0 {
 			return open(cmp.Or(unclear, ReasonFrontNotListening))
 		}
-		return furthest(exact)
+		k := newWalk(nodeID, host)
+		return k.settle(g.furthest(k, won, nil))
 	}
-	if slices.ContainsFunc(at.paths, func(p Path) bool { return matches(p.Name, host) }) {
-		return open(ReasonRuleByWildcard)
+	unsure := ""
+	for _, p := range at.direct {
+		if reason := g.n.unsure(p, host); reason == ReasonRuleByWildcard {
+			return open(reason)
+		} else if reason != "" && arrives(p) {
+			unsure = reason
+		}
 	}
-	if slices.ContainsFunc(at.paths, func(p Path) bool { return p.unnamed() && arrives(p) }) {
-		return open(ReasonRuleUnnamed)
+	if unsure != "" {
+		return open(unsure)
 	}
 	var by *presented
 	for i := range at.uses {
 		use := &at.uses[i]
 		if !slices.ContainsFunc(use.names, func(name string) bool { return Covers(name, host) }) {
 			continue
+		}
+		if g.n.rows[use.hop.ID].whole && g.choosesByName(use.hop.ID) {
+			continue // all its rules are known, and none of them takes the host
 		}
 		if by != nil && by.hop.ID != use.hop.ID {
 			by = nil // several do, and nothing says which one answers
@@ -261,12 +353,12 @@ func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 		if front := g.n.rows[by.hop.ID]; !front.accepts(by.port, addr) {
 			return open(cmp.Or(front.unclear(), ReasonFrontNotListening))
 		}
-		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID, Loose: true}}
+		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID, Loose: at.loose}}
 	}
 	if gap != "" {
 		return open("")
 	}
-	return []Onward{{End: HopMachine, Reason: ReasonNoRule, Loose: true}}
+	return []Onward{{End: HopMachine, Reason: ReasonNoRule, Loose: at.loose}}
 }
 
 // rulePort is the port in the listen address of a rule. nginx takes 80 when there is
@@ -301,12 +393,23 @@ func (s *Service) accepts(port int, addr netip.Addr) bool {
 // At follows a request that a tunnel hands over at an address of the machine, which
 // is invalid for "localhost". hop has what is known about that step.
 func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop Hop) []Onward {
+	k := newWalk(nodeID, host)
+	return k.settle(g.at(k, addr, port, hop, nil))
+}
+
+// Listening finds the services with a port at an address of the machine, which is
+// invalid for "localhost".
+func (g *Ground) Listening(nodeID, proto string, addr netip.Addr, port int) (found []*Service) {
+	key := listenKey{nodeID, proto, addr, port}
+	if found, asked := g.listening[key]; asked {
+		return found
+	}
+	defer func() { g.listening[key] = found }()
 	at := g.nodes[nodeID]
-	var found []*Service
 	for _, s := range at.services {
 		if slices.ContainsFunc(s.Listeners(), func(raw string) bool {
 			l, ok := ParseListener(raw)
-			return ok && l.Proto == model.NetProtoTCP && l.First <= port && port <= l.Last && l.takes(addr)
+			return ok && l.Proto == proto && l.First <= port && port <= l.Last && l.takes(addr)
 		}) {
 			found = append(found, s)
 		}
@@ -315,6 +418,12 @@ func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop H
 		// Docker holds the published ports of its containers.
 		found = slices.DeleteFunc(found, func(s *Service) bool { return s.Kind == kindDocker })
 	}
+	return found
+}
+
+func (g *Ground) at(k *walk, addr netip.Addr, port int, hop Hop, passed []stop) []Onward {
+	nodeID, host := k.nodeID, k.host
+	at, found := g.nodes[nodeID], g.Listening(nodeID, model.NetProtoTCP, addr, port)
 	switch {
 	case len(found) > 1:
 		return []Onward{{End: StateNotKnown, Reason: ReasonPortShared}}
@@ -327,20 +436,19 @@ func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop H
 	first := g.n.hop(found[0].ID)
 	first.How, first.At, first.Port = hop.How, hop.At, port
 	through := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Hops[0].ID != first.ID || rulePort(p.Hops[0].Listen) != port })
-	out := furthest(slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !p.proves(host) }))
+	out := g.furthest(k, slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !g.n.proves(p, host) }), passed)
 	if len(out) == 0 {
 		reason := ""
-		switch {
-		case slices.ContainsFunc(through, func(p Path) bool { return matches(p.Name, host) }):
-			reason = ReasonRuleByWildcard
-		case slices.ContainsFunc(through, Path.unnamed):
-			reason = ReasonRuleUnnamed
+		for _, p := range through {
+			if unsure := g.n.unsure(p, host); reason != ReasonRuleByWildcard {
+				reason = cmp.Or(unsure, reason)
+			}
 		}
 		if reason != "" {
 			gap := g.ruleGap(nodeID)
 			return []Onward{{End: StateNotKnown, Reason: cmp.Or(gap, reason), Loose: gap == ""}}
 		}
-		return []Onward{{Hops: []Hop{first}, End: HopService, ServiceID: first.ID, Loose: g.choosesByName(first.ID)}}
+		return []Onward{{Hops: []Hop{first}, End: HopService, ServiceID: first.ID, Loose: g.choosesByName(first.ID) && !found[0].whole}}
 	}
 	for i := range out {
 		first.Listen = out[i].Hops[0].Listen
@@ -405,19 +513,13 @@ func (s *Service) unclear() string {
 	return ReasonListenCut
 }
 
-// proves reports that every rule of nginx on the way names the host itself. A
-// wildcard record stands for hosts that other rules can name.
-func (p Path) proves(host string) bool {
-	return !slices.ContainsFunc(p.rules, func(rule string) bool { return hostName(rule) != hostName(host) || strings.Contains(host, "*") })
-}
-
 // unnamed reports that the first rule of nginx on the way has a regular expression
 // for a name, or none.
 func (p Path) unnamed() bool {
 	if len(p.rules) == 0 {
 		return false
 	}
-	first := p.rules[len(p.rules)-1]
+	first := p.rules[len(p.rules)-1].name
 	return first == "" || strings.HasPrefix(first, "~")
 }
 
@@ -430,6 +532,8 @@ func matches(name, host string) bool {
 	switch {
 	case name == "" || host == "":
 		return false
+	case name == "*":
+		return true
 	case strings.HasPrefix(name, "*."):
 		return strings.HasSuffix(host, name[1:])
 	case strings.HasPrefix(name, "."):
@@ -439,27 +543,3 @@ func matches(name, host string) bool {
 	}
 	return name == host
 }
-
-// furthest leaves out the paths that another one of them continues. One that only
-// other rules continue ends there loosely.
-func furthest(paths []Path) (out []Onward) {
-	begun := map[string]bool{}
-	for _, p := range paths {
-		for hops := 1; hops < len(p.Hops); hops++ {
-			begun[p.first(hops)] = true
-		}
-	}
-	for _, p := range paths {
-		if begun[p.first(len(p.Hops))] {
-			continue
-		}
-		last := p.Hops[len(p.Hops)-1]
-		out = append(out, Onward{Hops: slices.Clone(p.Hops), End: HopService, ServiceID: last.ID, Doubt: p.Doubt, Loose: p.goesOn})
-	}
-	slices.SortStableFunc(out, func(a, b Onward) int {
-		return cmp.Or(cmp.Compare(a.ServiceID, b.ServiceID), cmp.Compare(lastPort(a), lastPort(b)))
-	})
-	return out
-}
-
-func lastPort(o Onward) string { return strconv.Itoa(o.Hops[len(o.Hops)-1].Port) }

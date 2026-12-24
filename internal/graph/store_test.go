@@ -134,6 +134,20 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 		t.Fatal("expected unregistered relation to be rejected")
 	}
 
+	// Agents send these from S4 part 5 on, and lose a whole batch when they are not
+	// registered.
+	frontBatch := batch
+	frontBatch.Collector, frontBatch.Hash = "units", "h2-fronts"
+	frontBatch.Edges = []model.GraphEdge{
+		{From: "service:node-gate-jp/systemd/app.service", To: "service:node-gate-jp/systemd/db.service", Rel: "connects_to", Attrs: map[string]string{"target_port": "5432"}},
+	}
+	frontBatch.Facts = []model.GraphFact{
+		{Entity: "service:node-gate-jp/systemd/nginx.service", Key: "service.forwards", Value: json.RawMessage(`{"rules":[]}`)},
+	}
+	if _, err := st.IngestFactBatch(ctx, frontBatch); err != nil {
+		t.Fatalf("a batch with connections and forwards: %v", err)
+	}
+
 	// 7. Cross-node writes, agent-declared metadata, and out-of-range TTLs are rejected.
 	crossNodeEntity := batch
 	crossNodeEntity.Hash = "h4-cross-entity"
@@ -316,12 +330,12 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 
 	body, _ := json.Marshal(model.FactBatch{
 		NodeID:    "node-a",
-		Collector: "kernelnet",
+		Collector: "sockmem",
 		Schema:    model.GraphSchemaV1,
 		Hash:      "h-http-1",
 		TTLSec:    60,
 		Entities:  []model.GraphEntity{{ID: "node:node-a", Kind: "node", Name: "Node A", Scope: "team-a"}},
-		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "kernel.net_counters", Value: json.RawMessage(`{"udp_sndbuf_errors":0}`)}},
+		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "socket.skmem", Value: json.RawMessage(`{"drops":0}`)}},
 	})
 
 	// Unauthenticated agent post is rejected with 401.

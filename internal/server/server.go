@@ -2800,7 +2800,15 @@ type agentRuntimeConfig struct {
 	ReportedAt            time.Time `json:"reported_at,omitzero"`
 }
 
-func (s *Server) toNodeView(n model.Node) nodeView {
+// toNodeView is the node as p may see it: its groups need group:read and what an
+// operator noted about where it comes from needs inventory:read.
+func (s *Server) toNodeView(p principal, n model.Node) nodeView {
+	if !rbac.Allows(p.Principal, "group:read", n.ID) {
+		n.GroupIDs = nil
+	}
+	if !rbac.Allows(p.Principal, "inventory:read", n.ID) {
+		n.Inventory = nil
+	}
 	now := s.now()
 	st := s.nodeStatusFor(n, now)
 	assess := computeNodeAssessment(n, now)
@@ -3077,7 +3085,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, p principal
 	for _, n := range nodes {
 		if rbac.Allows(p.Principal, "node:read", n.ID) {
 			n.GroupIDs = groups.GroupIDsForNode(n.ID, resolvedGroups)
-			views = append(views, s.toNodeView(n))
+			views = append(views, s.toNodeView(p, n))
 		}
 	}
 	writeJSON(w, http.StatusOK, views)
@@ -3740,7 +3748,11 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request, p prin
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: req.NodeID, Action: "node.update", Scope: "node:admin"})
 	// Tags and role decide group selector membership.
 	s.resyncCheckDefinitions("node")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": node.Name, "role": node.Role, "comment": node.Comment, "tags": node.Tags, "agent_source_allowlist": append([]string{}, node.AgentSourceAllowlist...), "inventory": node.Inventory})
+	var inv *model.NodeInventory
+	if rbac.Allows(p.Principal, "inventory:read", node.ID) {
+		inv = node.Inventory
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": node.Name, "role": node.Role, "comment": node.Comment, "tags": node.Tags, "agent_source_allowlist": append([]string{}, node.AgentSourceAllowlist...), "inventory": inv})
 }
 
 // handleTasks serves GET and POST /api/tasks.
@@ -9613,6 +9625,20 @@ func (s *Server) handleAgentMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if agentlevel.Withholds(current, model.AgentWithheldMetrics) {
 		req.Metrics = model.Metrics{}
+	} else {
+		clampFloat := func(v, hi float64) float64 {
+			if !(v >= 0) {
+				return 0
+			}
+			if !(v <= hi) {
+				return hi
+			}
+			return v
+		}
+		req.Metrics.CPUPercent = clampFloat(req.Metrics.CPUPercent, 100)
+		req.Metrics.Load1 = clampFloat(req.Metrics.Load1, 1e6)
+		req.Metrics.Load5 = clampFloat(req.Metrics.Load5, 1e6)
+		req.Metrics.Load15 = clampFloat(req.Metrics.Load15, 1e6)
 	}
 	v4, v6 := s.agentPublicIPs(r, current, req.agentAuthRequest)
 	inV4, inV6 := "", ""

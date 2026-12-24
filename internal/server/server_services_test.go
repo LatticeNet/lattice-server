@@ -61,6 +61,8 @@ type observed struct {
 	state  string
 	listen string
 	links  []model.GraphEdge
+	// forwards is the service.forwards of an agent that sends it.
+	forwards string
 	// enabled is the state of the unit file, "enabled" when empty.
 	enabled string
 	typ     string
@@ -98,7 +100,10 @@ func (f *servicesFixture) batch(nodeID, collector string, list ...observed) mode
 		b.Entities = append(b.Entities, model.GraphEntity{ID: id, Kind: "service", Name: o.name, Labels: o.labels})
 		b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "node:" + nodeID, Rel: "runs_on"})
 		for _, l := range o.links {
-			b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "service:" + nodeID + "/" + l.To, Rel: l.Rel, Attrs: l.Attrs})
+			b.Edges = append(b.Edges, model.GraphEdge{From: id, To: "service:" + nodeID + "/" + l.To, Rel: l.Rel, Seq: l.Seq, Attrs: l.Attrs})
+		}
+		if o.forwards != "" {
+			b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "service.forwards", Value: json.RawMessage(o.forwards)})
 		}
 		b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "service.state", Value: json.RawMessage(o.state)})
 		if o.listen != "" {

@@ -33,6 +33,9 @@
   {"kind": "nginx", "title": "nginx", "category": "web", "unit": ["nginx.service", "nginx@*.service"], "exe": ["nginx"], "image": ["nginx", "nginxinc/nginx-unprivileged"], "expect": {"public": [80, 443]}},
   {"kind": "haproxy", "title": "HAProxy", "category": "web", "unit": ["haproxy.service"], "exe": ["haproxy"], "image": ["haproxy"], "expect": {"public": [80, 443]}},
   {"kind": "caddy", "title": "Caddy", "category": "web", "unit": ["caddy.service", "caddy-api.service", "caddy@*.service"], "exe": ["caddy"], "image": ["caddy"], "expect": {"public": [80, 443]}},
+  {"kind": "traefik", "title": "Traefik", "category": "web", "unit": ["traefik.service", "traefik@*.service"], "exe": ["traefik"], "image": ["traefik"], "expect": {"public": [80, 443]}},
+  {"kind": "envoy", "title": "Envoy", "category": "web", "unit": ["envoy.service", "envoy@*.service"], "exe": ["envoy"], "image": ["envoyproxy/envoy"], "expect": {"public": [80, 443]}},
+  {"kind": "apache", "title": "Apache HTTP Server", "category": "web", "unit": ["apache2.service", "apache2@*.service", "httpd.service", "httpd@*.service"], "exe": ["apache2", "httpd"], "image": ["httpd"], "expect": {"public": [80, 443]}},
   {"kind": "certbot", "title": "Certbot renewal", "category": "web", "unit": ["certbot*.service", "snap.certbot.renew.service"], "exe": ["certbot"], "image": ["certbot/*"]},
 
   {"kind": "dnsproxy", "title": "DNS proxy", "category": "dns", "provides": "DNS answers", "unit": ["dnsproxy*.service"], "exe": ["dnsproxy"], "image": ["adguard/dnsproxy"], "expect": {"public": [53, 443, 853]}},

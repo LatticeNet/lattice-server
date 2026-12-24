@@ -77,7 +77,26 @@ func (s *Server) evaluateAttention(now time.Time) {
 		return
 	}
 	st.evaluatedAt = now
+	s.evaluateAttentionAt(now, now, "")
+}
 
+// replayAttention lets a batch that waited on its node be stored, and evaluates
+// the node as it was then, before another batch or a sweep can come between. A
+// problem that the batch confirms is as old as the problem and not as the message.
+// A sweep takes the rows for expired, so what they say would be lost.
+func (s *Server) replayAttention(nodeID string, store func() time.Time) {
+	s.attention.mu.Lock()
+	defer s.attention.mu.Unlock()
+	if at := store(); !at.IsZero() {
+		s.evaluateAttentionAt(at, s.now(), nodeID)
+	}
+}
+
+// evaluateAttentionAt evaluates the fleet as it was at an instant and writes what
+// it finds now. With a node, only what concerns that node counts: an earlier
+// instant says nothing new about the others. The caller holds attention.mu.
+func (s *Server) evaluateAttentionAt(at, now time.Time, replayed string) {
+	st := &s.attention
 	// A disabled node is refused at the door, and one that withholds its
 	// services reports none: their last reports prove nothing.
 	withheld := map[string]bool{}
@@ -92,16 +111,21 @@ func (s *Server) evaluateAttention(now time.Time) {
 		ctx, cancel := context.WithTimeout(context.Background(), attentionReadTimeout)
 		defer cancel()
 		var err error
-		if snap, err = s.serviceHost().NodeSnapshot(ctx, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
+		if snap, err = s.serviceHost().NodeSnapshotAt(ctx, at, attention.NodeIDs(nodes), attention.EntityKinds...); err != nil {
 			s.logger.Printf("attention: %v", err)
 			return
 		}
 	}
+	active := s.store.ActiveIncidents()
+	if replayed != "" {
+		// The past cannot end what began after it.
+		active = slices.DeleteFunc(active, func(inc store.Incident) bool { return inc.NodeID != replayed || inc.Since.After(at) })
+	}
 	ledger := s.store.ServiceLedger()
 	out := st.watch.Evaluate(attention.Input{
-		Now: now, Nodes: nodes, Withheld: withheld, Snapshot: snap,
+		Now: at, Nodes: nodes, Withheld: withheld, Snapshot: snap,
 		Controls: s.attentionControls(nodes, now),
-		Active:   s.store.ActiveIncidents(),
+		Active:   active,
 		Ledger:   ledger, Networks: s.meshAddresses(nodes, ledger),
 	})
 	uses := st.watch.Uses()
@@ -118,6 +142,9 @@ func (s *Server) evaluateAttention(now time.Time) {
 		}
 	}
 	for _, p := range out.Problems {
+		if replayed != "" && p.NodeID != replayed {
+			continue
+		}
 		s.openIncident(incidentSignal{
 			kind: p.Kind, nodeID: p.NodeID, subject: p.SubjectName, since: p.Since,
 			msg: incidentMessage{title: p.Title, detail: p.Detail, line: p.Line},
@@ -127,7 +154,9 @@ func (s *Server) evaluateAttention(now time.Time) {
 			},
 		}, now)
 	}
-	s.settleRetiredCores(out.Cores, now)
+	if replayed == "" {
+		s.settleRetiredCores(out.Cores, now)
+	}
 }
 
 // meshAddresses names the addresses of the nodes with a baseline or a

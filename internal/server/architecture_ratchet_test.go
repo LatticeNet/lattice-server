@@ -77,6 +77,7 @@ func TestDomainImportBoundary(t *testing.T) {
 		"server_attention.go":       true,
 		"server_names.go":           true,
 		"server_network_plugins.go": true,
+		"server_placement.go":       true,
 		"server_service_page.go":    true,
 		"server_services.go":        true,
 		"server_sovereign_v3.go":    true,

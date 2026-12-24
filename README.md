@@ -68,18 +68,25 @@ The server also keeps its own long-term history in `metrics.db` beside the
 state file: its process (CPU, RSS, Go heap, goroutines, GC pause, open files)
 and host as the container sees it (load, memory, the data volume, the sizes
 of the data files), state writes by caller, HTTP route groups, plugin calls
-by method with their processes' CPU and peak memory, and the metrics each
-node beats in. Points are kept at 1 minute for 48 hours, 5 minutes for 14
+by method with their processes' CPU and peak memory, the metrics each node
+beats in, and every five minutes what the kernel of a node counted and what up
+to 64 of its services used (`POST /api/agent/usage`). Points are kept at 1 minute for 48 hours, 5 minutes for 14
 days, 1 hour for 90 days and 1 day for five years, and the number of series is
-capped (1024 by default, `LATTICE_METRICS_MAX_SERIES` to change it), so the
+capped (4096 by default, `LATTICE_METRICS_MAX_SERIES` to change it), so the
 file stops growing at a size the series count fixes. A full administrator
 reads it on the console's System page (`/api/system/health`,
 `/api/system/series`); a node's history is a node read
-(`/api/nodes/history`). It holds no secrets and no authority: deleting it
+(`/api/nodes/history`), and so is that of a service (`/api/services/usage`).
+It holds no secrets and no authority: deleting it
 loses history only, and backups may leave it out. A `metrics.db` the server
 cannot read (damaged, or written by a newer release before a rollback) is
 moved aside as `metrics.db.unreadable-<unix time>` and a fresh one started;
 the server never refuses to start over it.
+
+`GET /api/placement` ranks the nodes for a program by what they have had free for
+a day or a week, taken from the same history, and names for every other node the
+reasons why nothing can run there or why it does not fit. It needs `node:read`; what
+a node costs and what is left of its monthly volume also need `inventory:read`.
 
 The server can read from Cloudflare where the names of the fleet lead, and shows
 them on the pages of services and at `GET /api/names`. It is off until

@@ -47,6 +47,22 @@ func (h serviceHost) UpdateServiceLedger(change func(*store.ServiceLedger) error
 // node withholds its services or withheld them after it sent the rows.
 func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
 	snap, err := h.graph.NodeSnapshot(ctx, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
+// NodeSnapshotAt is NodeSnapshot with everything fresh that was so at an instant.
+func (h serviceHost) NodeSnapshotAt(ctx context.Context, at time.Time, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	snap, err := h.graph.NodeSnapshotAt(ctx, at, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
+// NodeEntities is NodeSnapshot without the facts and edges.
+func (h serviceHost) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	snap, err := h.graph.NodeEntities(ctx, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
+func (h serviceHost) current(snap graph.NodeSnapshot) graph.NodeSnapshot {
 	stale := func(nodeID string, observed time.Time) bool {
 		// The graph keeps whole seconds: a row counts for all of its second.
 		return !h.EvidenceCounts(nodeID, model.AgentWithheldServices, observed.Add(time.Second-time.Nanosecond))
@@ -58,7 +74,7 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 	snap.Facts = slices.DeleteFunc(snap.Facts, func(f graph.FactRecord) bool { return stale(entityNodeID(f.Entity), f.ObservedAt) })
 	snap.Edges = slices.DeleteFunc(snap.Edges, func(e graph.EdgeRecord) bool { return stale(entityNodeID(e.From), e.ObservedAt) })
 	snap.Sources = slices.DeleteFunc(snap.Sources, func(r graph.SourceRecord) bool { return stale(r.NodeID, r.ObservedAt) })
-	return snap, err
+	return snap
 }
 
 // entityNodeID is the node in an entity id, "<kind>:<node>/<rest>".
@@ -99,7 +115,76 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, p princi
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	for i := range report.Services {
+		s.addServiceUsage(&report.Services[i])
+	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+// addServiceUsage adds the last reading of what a service uses, unless its node
+// withholds its metrics or did so since then.
+func (s *Server) addServiceUsage(svc *services.Service) {
+	_, key, _ := services.SplitID(svc.ID)
+	u, ok := s.selfmon.serviceUsage(svc.NodeID, key, s.now())
+	if ok && s.store.EvidenceCounts(svc.NodeID, model.AgentWithheldMetrics, u.at) {
+		svc.Usage = &services.Usage{CPUPercent: u.CPUPercent, MemBytes: u.MemBytes, IOBps: u.IOBps, At: u.at.UTC()}
+	}
+}
+
+// handleServiceUsage answers GET /api/services/usage?id=&range=24h: what a service
+// used, as handleNodeHistory does for a node. A service that is not listed and not
+// declared is answered for as long as something is recorded of it. An unknown one
+// and one of a node that the caller may not read get the same answer.
+func (s *Server) handleServiceUsage(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	notFound := func() { writeError(w, http.StatusNotFound, apiError(model.APIErrorNotFound, "service not found")) }
+	rawNodeID, key, ok := services.SplitID(r.URL.Query().Get("id"))
+	nodeID := s.store.ResolveNodeID(rawNodeID)
+	if ok = ok && rbac.Allows(p.Principal, "node:read", nodeID); ok {
+		_, ok = s.store.Node(nodeID)
+	}
+	if !ok {
+		notFound()
+		return
+	}
+	if s.selfmon == nil {
+		writeError(w, http.StatusServiceUnavailable, s.metricsUnavailable())
+		return
+	}
+	from, to, _, points, err := parseMetricsWindow(r.URL.Query(), s.now(), "24h")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	res, err := s.selfmon.db.Query(selfMonOwnerServicePrefix+nodeID, []string{key + seriesServiceCPU, key + seriesServiceMem, key + seriesServiceIO}, from, to, points)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if len(res.Series) == 0 {
+		known, err := s.serviceKnown(r.Context(), nodeID, key)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if !known {
+			notFound()
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, metricsQuery(res))
+}
+
+// serviceKnown reports a service that its node lists or that is declared.
+func (s *Server) serviceKnown(ctx context.Context, nodeID, key string) (bool, error) {
+	if _, declared := s.store.ServiceLedger().Declarations[nodeID+"/"+key]; declared || s.graphStore == nil {
+		return declared, nil
+	}
+	snap, err := s.serviceHost().NodeEntities(ctx, []string{nodeID}, services.EntityKind)
+	return slices.ContainsFunc(snap.Entities, func(e graph.EntityRecord) bool { return e.ID == services.EntityKind+":"+nodeID+"/"+key }), err
 }
 
 // DiscoveredWorkloadCandidate is an observed service that can be adopted into

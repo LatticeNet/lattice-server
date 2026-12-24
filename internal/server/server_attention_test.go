@@ -114,6 +114,7 @@ type testCert struct {
 	consumers     string   // JSON of tls.consumers, which agents no longer send
 	servedBy      []string // service ids after "service:<node>/"
 	unreadable    bool     // its file gave no tls.cert
+	at, within    string   // of the handshakes, from an agent that sends them
 }
 
 // postCerts returns the hash of the batch, which is all an agent sends while
@@ -137,7 +138,11 @@ func (f *attentionFixture) postCerts(nodeID string) (hash string) {
 			b.Facts = append(b.Facts, model.GraphFact{Entity: id, Key: "tls.consumers", Value: json.RawMessage(c.consumers)})
 		}
 		for _, from := range c.servedBy {
-			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: map[string]string{"how": "handshake", "current": "true"}})
+			attrs := map[string]string{"how": "handshake", "current": "true"}
+			if c.at != "" {
+				attrs["at"], attrs["within_s"] = c.at, c.within
+			}
+			b.Edges = append(b.Edges, model.GraphEdge{From: "service:" + nodeID + "/" + from, To: id, Rel: "secured_by", Attrs: attrs})
 		}
 	}
 	if f.shortCertFacts {
@@ -551,7 +556,9 @@ func TestWhatDependsOnAServiceIsNamed(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	front := unit("nginx.service", "nginx", "active", "running", "tcp/0.0.0.0:443")
 	front.links = []model.GraphEdge{{Rel: "proxies_to", To: "systemd/web.service", Attrs: map[string]string{"server_name": "git.example"}}}
-	f.units("node-a", front, failed("web.service"), failed("ssh.service"))
+	web := failed("web.service")
+	web.links = []model.GraphEdge{{Rel: "connects_to", To: "systemd/ssh.service", Attrs: map[string]string{"target_port": "22"}}} // says nothing about a failure
+	f.units("node-a", front, web, failed("ssh.service"))
 	f.minutes(2)
 	byName := func() map[string]string {
 		out := map[string]string{}

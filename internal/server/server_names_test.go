@@ -35,6 +35,8 @@ type namesFixture struct {
 	fake  *cffake.Server
 	file  string // with the token of Cloudflare
 	rules []cffake.Rule
+	// homeFile: the tunnel of node-a is configured by a file there.
+	homeFile bool
 }
 
 func newNamesFixture(t *testing.T) *namesFixture {
@@ -64,6 +66,9 @@ func (f *namesFixture) read() {
 	f.t.Helper()
 	home := cffake.Tunnel{ID: homeTunnel, Name: "home", Status: "healthy", ConfigSrc: "cloudflare", Account: "acc1", Origins: []string{"203.0.113.10"},
 		Rules: append(slices.Clone(f.rules), cffake.Rule{Service: "http_status:404"})}
+	if f.homeFile {
+		home.ConfigSrc, home.Rules = "local", nil
+	}
 	away := cffake.Tunnel{ID: awayTunnel, Name: "hidden tunnel", Status: "healthy", ConfigSrc: "cloudflare", Account: "acc1", Origins: []string{"198.51.100.77"},
 		Rules: []cffake.Rule{{Hostname: "shop.example.org", Service: "http://10.66.0.10:8081"}, {Service: "http_status:404"}}}
 	f.fake.Configure(func(c *cffake.Setup) { c.SetTunnels(home, away) })

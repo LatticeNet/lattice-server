@@ -15,6 +15,7 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/domains/attention"
+	"github.com/LatticeNet/lattice-server/internal/domains/names"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/netguard"
 	"github.com/LatticeNet/lattice-server/internal/network"
@@ -175,7 +176,12 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if err := s.placeServiceTargets(r, p, node, &item); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	s.addServiceMachines(p, node, &item)
+	s.addServiceUsage(&item.Service)
 	item.ReachedBy.Forwards = serviceForwards(node, &item.Service)
 	item.ReachedBy.Settle()
 	item.Reaches.Settle()
@@ -288,6 +294,75 @@ func (s *Server) addServiceMachines(p principal, node model.Node, item *services
 	item.Reaches.Items = append(item.Reaches.Items, sorted(out, services.HopMachine)...)
 }
 
+// placeServiceTargets replaces the targets of a front that are addresses of the
+// fleet by the machine or the service there. The answer does not say that an address
+// is one of a machine the caller may not read, only that something is hidden.
+func (s *Server) placeServiceTargets(r *http.Request, p principal, node model.Node, item *services.Item) error {
+	items := item.Reaches.Items
+	places := make([][]string, len(items)) // the machines that have the address
+	var others []string
+	machines := []names.Machine(nil)
+	for i, h := range items {
+		addr, err := netip.ParseAddr(h.Label)
+		if h.Kind != services.HopOutside || err != nil {
+			continue
+		}
+		if machines == nil {
+			machines = s.namesMachines()
+		}
+		for _, m := range machines {
+			if slices.Contains(m.Public, addr) || slices.Contains(m.Mesh, addr) || m.ID == node.ID && slices.Contains(m.Own, addr) {
+				places[i] = append(places[i], m.ID)
+			}
+		}
+		if slices.Contains(places[i], node.ID) {
+			places[i] = []string{node.ID}
+		}
+		if len(places[i]) == 1 && places[i][0] != node.ID && rbac.Allows(p.Principal, "node:read", places[i][0]) {
+			others = append(others, places[i][0])
+		}
+	}
+	var ground *services.Ground
+	if len(others) > 0 {
+		var err error
+		if ground, err = services.GroundOf(r.Context(), s.serviceHost(), others, s.earlierUses()); err != nil {
+			return err
+		}
+	}
+	out, hidden := []services.Hop(nil), false
+	for i, h := range items {
+		switch {
+		case slices.ContainsFunc(places[i], func(nodeID string) bool { return !rbac.Allows(p.Principal, "node:read", nodeID) }):
+			hidden = true
+			continue
+		case len(places[i]) == 1:
+			at := ground
+			if places[i][0] == node.ID {
+				at = item.Ground
+			}
+			h.Kind, h.ID, h.Label = services.HopMachine, places[i][0], s.nodeDisplayName(places[i][0])
+			if !at.Has(h.ID) {
+				break
+			}
+			addr, _ := netip.ParseAddr(items[i].Label)
+			if found := at.Listening(h.ID, cmp.Or(h.Protocol, model.NetProtoTCP), addr, h.Port); len(found) == 1 {
+				h.Kind, h.ID, h.Label = services.HopService, found[0].ID, found[0].Title
+			}
+		}
+		// Two addresses of a machine are one place.
+		if !slices.ContainsFunc(out, func(other services.Hop) bool {
+			return other.Kind == h.Kind && other.ID == h.ID && other.Label == h.Label && other.Port == h.Port && other.Protocol == h.Protocol
+		}) {
+			out = append(out, h)
+		}
+	}
+	if hidden {
+		out = append(out, services.Hop{Kind: services.HopHidden})
+	}
+	item.Reaches.Items = out
+	return nil
+}
+
 // serviceForwards lists the ports of the provider that lead to the service.
 func serviceForwards(node model.Node, svc *services.Service) (out []services.Forward) {
 	if node.Reachability == nil {
@@ -357,7 +432,7 @@ func (s *Server) serviceFirewall(p principal, node model.Node, svc *services.Ser
 		l, ok := services.ParseListener(raw)
 		row := serviceListener{Listen: raw, Applies: appliesNotKnown, Rules: []serviceGuardRule{}}
 		switch {
-		case svc.Container():
+		case svc.PastInput(raw):
 			row.Reason = serviceReasonContainer
 		case ok && l.Loopback():
 			row.Applies, row.Reason = appliesNo, serviceReasonLoopback

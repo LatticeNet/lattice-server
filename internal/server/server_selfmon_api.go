@@ -6,12 +6,15 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	sdkid "github.com/LatticeNet/lattice-sdk/id"
 	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/id"
 	"github.com/LatticeNet/lattice-server/internal/metricsdb"
 	"github.com/LatticeNet/lattice-server/internal/rbac"
@@ -247,6 +250,47 @@ func (s *Server) handleNodeHistory(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	writeJSON(w, http.StatusOK, metricsQuery(res))
+}
+
+// maxUsageBodyBytes bounds one POST /api/agent/usage.
+const maxUsageBodyBytes = 256 << 10
+
+// handleAgentUsage answers POST /api/agent/usage: what the kernel counted and what
+// the services used in the last five minutes. It goes to metrics.db and to no
+// other store. A node that withholds its metrics has nothing recorded, and one that
+// withholds its services nothing about those.
+func (s *Server) handleAgentUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	var report model.UsageReport
+	if !decodeLimitedJSON(w, r, &report, maxUsageBodyBytes) {
+		return
+	}
+	node, ok := s.authenticateAgentRequest(r, report.NodeID)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, apiError(model.APIErrorInvalidNodeToken, "invalid node token"))
+		return
+	}
+	if report.WindowSec <= 0 {
+		writeError(w, http.StatusBadRequest, fieldErrorf("window_sec", "window_sec must be positive"))
+		return
+	}
+	if agentlevel.Withholds(node, model.AgentWithheldMetrics) {
+		report.KernelNet, report.Services = nil, nil
+	}
+	if agentlevel.Withholds(node, model.AgentWithheldServices) {
+		report.Services = nil
+	}
+	// A key that no service can have costs its row and not the report.
+	report.Services = slices.DeleteFunc(report.Services, func(u model.ServiceUsageSample) bool {
+		return u.LocalKey == "" || len(u.LocalKey) > maxUsageKeyBytes || u.CPUPercent < 0 || u.IOBps < 0 ||
+			!sdkid.ValidGraphEntityID("service:"+node.ID+"/"+u.LocalKey)
+	})
+	report.Services = report.Services[:min(len(report.Services), maxUsageServices)]
+	s.selfmon.observeUsage(node.ID, report.KernelNet, report.Services, s.now())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "services": len(report.Services)})
 }
 
 // handleSystemSeries answers GET /api/system/series?owner=&series=a,b&range=

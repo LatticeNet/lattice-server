@@ -42,7 +42,8 @@ const (
 	HopName    = "name"
 	HopMachine = "machine"
 	HopService = "service"
-	HopTunnel  = "tunnel" // of cloudflared
+	HopTunnel  = "tunnel"  // of cloudflared
+	HopOutside = "outside" // an address or host that is not known to be of the fleet
 	// HopHidden stands for a machine the caller may not read, and says nothing else.
 	HopHidden = "hidden"
 
@@ -57,7 +58,7 @@ const (
 	relForwardsTo = "forwards_to"
 
 	// handshakeWithin is how old the answers of the listeners may be when an agent
-	// reports them. It repeats the last ones in every report.
+	// reports them without their time. It repeats the last ones in every report.
 	handshakeWithin = 6 * time.Hour
 
 	maxPaths  = 200
@@ -82,16 +83,19 @@ func Refused(scope string) Section   { return Section{State: StateRefused, Scope
 // At describe what leads into it, and Reason stands in for How where nobody saw
 // that.
 type Hop struct {
-	Kind   string     `json:"kind,omitempty"`
-	ID     string     `json:"id,omitempty"`
-	Label  string     `json:"label,omitempty"`
-	Listen string     `json:"listen,omitempty"`
-	Port   int        `json:"port,omitempty"`
-	Lines  int        `json:"lines,omitempty"`
-	How    string     `json:"how,omitempty"`
-	At     *time.Time `json:"at,omitempty"`
-	Reason string     `json:"reason,omitempty"`
-	// WithinS is set for a handshake, which happened at most that long before At.
+	Kind   string `json:"kind,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Listen string `json:"listen,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	Lines  int    `json:"lines,omitempty"`
+	// Protocol is "udp" for a port that is not one of TCP.
+	Protocol string     `json:"protocol,omitempty"`
+	How      string     `json:"how,omitempty"`
+	At       *time.Time `json:"at,omitempty"`
+	Reason   string     `json:"reason,omitempty"`
+	// WithinS is set for a handshake, which happened at most that long before At. It
+	// is absent when that is less than a second.
 	WithinS int `json:"within_s,omitempty"`
 
 	// For a name that was read from Cloudflare. Wildcard is the record that answers
@@ -120,10 +124,13 @@ type Path struct {
 	Reason string   `json:"reason,omitempty"`
 	Doubt  []string `json:"doubt,omitempty"`
 	Hops   []Hop    `json:"hops"`
-	// rules are the names in the rules of nginx on the way.
-	rules []string
+	// rules are the rules on the way that choose by name, the first one last.
+	rules []link
 	// goesOn: rules on the machine lead on from its last service.
 	goesOn bool
+	// away is the rule of its last service by which it goes on, when no edge can say
+	// where to.
+	away *link
 }
 
 // Entry is where the path enters the machine: what its first service listens on.
@@ -264,16 +271,21 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 	if row.gone() {
 		lacking = Section{State: StateNone}
 	}
-	item.ReachedBy = ReachedBy{lacking: lacking, NotVisible: []string{"clients", "other_fronts"}}
+	item.ReachedBy = ReachedBy{lacking: lacking, NotVisible: []string{"clients"}}
+	// A front of another machine can lead here as well, with or without a name.
+	if len(host.Nodes()) > 1 || !item.Ground.readsFronts(node.ID) {
+		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, "other_fronts")
+	}
 	item.Reaches = Reaches{lacking: lacking, NotVisible: []string{"outgoing"}}
 	if unread == ReasonListCut {
 		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, ReasonListCut)
 		item.Reaches.NotVisible = append(item.Reaches.NotVisible, ReasonListCut)
 	}
-	var cut bool
-	if item.ReachedBy.Paths, cut = n.pathsTo(row); cut {
+	paths, cut := n.pathsTo(row)
+	if cut {
 		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, morePaths)
 	}
+	item.ReachedBy.SetPaths(append(paths, n.callersOf(row)...))
 	item.Reaches.Items = n.reachedFrom(row)
 	item.Certificates = n.certificates(row, item.ReachedBy.Paths, CertificatesOf(r.snap), earlier)
 
@@ -335,9 +347,21 @@ func (s *Service) gone() bool {
 }
 
 // Container reports a service whose traffic Docker may forward past the input hook
-// of the machine.
+// of the machine. See PastInput for one of its ports.
 func (s *Service) Container() bool {
 	return s.Supervisor == SupervisorCompose || s.Supervisor == SupervisorContainer
+}
+
+// PastInput reports that Docker can forward what arrives at a listener past the
+// input hook of the machine. An agent that does not say which ports are published
+// leaves that open for all of a container. The address does not count, because
+// Docker and the kernel can write the same one in two ways.
+func (s *Service) PastInput(listener string) bool {
+	l, ok := ParseListener(listener)
+	return s.Container() && (s.Published == nil || !ok || slices.ContainsFunc(s.Published, func(raw string) bool {
+		p, ok := ParseListener(raw)
+		return !ok || p.Proto == l.Proto && p.First <= l.Last && l.First <= p.Last
+	}))
 }
 
 // Open reports that the service listens on a port beyond loopback. An empty proto
@@ -355,43 +379,63 @@ func (s *Service) Listeners() []string { return slices.Concat(s.Ports, s.UDPHigh
 // Loopback reports a listener that only the machine itself can reach.
 func (l Listener) Loopback() bool { return l.exposure() == ExposureLocal }
 
-// link is a forwarding rule that an agent read in the configuration of nginx or
-// realm.
+// link is a forwarding rule that an agent read in the configuration of a front, or
+// a connection that it saw.
 type link struct {
 	rel          string
 	from, to     string
 	name, listen string
 	port         int // where the target listens
 	at           time.Time
+	// away is the target of a rule that no edge can have. to and port are empty then.
+	away *target
+	udp  bool // of a rule with away
 }
 
 // neighbours is one node seen from its forwarding rules. All ids in it belong to
 // that node.
 type neighbours struct {
-	node     model.Node
-	snap     graph.NodeSnapshot
-	rows     map[string]*Service
-	into     map[string][]link
-	outOf    map[string][]link
-	withheld bool
+	node  model.Node
+	snap  graph.NodeSnapshot
+	rows  map[string]*Service
+	into  map[string][]link
+	outOf map[string][]link
+	// away are the rules of a front without an edge, callers and calls the open
+	// connections by the service at either end.
+	away, callers, calls map[string][]link
+	books                map[bookKey]*rulebook
+	withheld             bool
 }
 
 func newNeighbours(node model.Node, r roster) *neighbours {
 	n := &neighbours{node: node, snap: r.snap, rows: map[string]*Service{}, into: map[string][]link{}, outOf: map[string][]link{},
+		away: map[string][]link{}, callers: map[string][]link{}, calls: map[string][]link{}, books: map[bookKey]*rulebook{},
 		withheld: agentlevel.Withholds(node, model.AgentWithheldServices)}
 	for i := range r.all {
 		n.rows[r.all[i].ID] = &r.all[i]
 	}
+	forwards := n.readForwards()
 	for _, e := range r.snap.Edges {
 		from, to := n.rows[e.From], n.rows[e.To]
 		// A row has the links of its service only while they are current.
-		if e.Rel != relProxiesTo && e.Rel != relForwardsTo || from == nil || to == nil || !slices.Contains(from.Links, Link{Rel: e.Rel, To: e.To}) {
+		if from == nil || to == nil || !slices.Contains(from.Links, Link{Rel: e.Rel, To: e.To}) {
 			continue
 		}
 		port, _ := strconv.Atoi(e.Attrs["target_port"])
 		l := link{rel: e.Rel, from: e.From, to: e.To, name: e.Attrs["server_name"], listen: e.Attrs["listen"], port: port, at: e.ObservedAt}
-		n.into[e.To] = append(n.into[e.To], l)
-		n.outOf[e.From] = append(n.outOf[e.From], l)
+		switch {
+		case e.Rel == RelConnectsTo && e.From != e.To:
+			n.callers[e.To] = append(n.callers[e.To], l)
+			n.calls[e.From] = append(n.calls[e.From], l)
+		case (e.Rel == relProxiesTo || e.Rel == relForwardsTo) && n.enter(l):
+			n.into[e.To] = append(n.into[e.To], l)
+			n.outOf[e.From] = append(n.outOf[e.From], l)
+		}
+	}
+	for _, l := range forwards {
+		if n.enter(l) {
+			n.away[l.from] = append(n.away[l.from], l)
+		}
 	}
 	return n
 }
@@ -402,6 +446,11 @@ func (n *neighbours) hop(id string) Hop {
 
 func configured(h Hop, at time.Time) Hop {
 	h.How, h.At = HowConfigured, &at
+	return h
+}
+
+func seen(h Hop, at time.Time) Hop {
+	h.How, h.At = HowSeen, &at
 	return h
 }
 
@@ -424,19 +473,78 @@ func listensOnLoopback(listen string) bool {
 	return host == "localhost" || err == nil && addr.IsLoopback()
 }
 
+// approach is the last part of some ways: a front, the rule by which it takes a
+// request, and where that leads.
+type approach struct {
+	rule link
+	tail []Hop
+	away *link // see Path
+}
+
 // pathsTo lists the ways to a service: through the fronts that forward to it, and
 // by the names it answers for when it is a front itself. cut says that there are
 // more.
 func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
+	var ends []approach
+	for _, l := range slices.Concat(n.outOf[s.ID], n.away[s.ID]) {
+		if l.name != "" {
+			own := n.hop(s.ID)
+			own.Listen = l.listen
+			ends = append(ends, approach{rule: l, tail: []Hop{own}})
+		}
+	}
+	for _, l := range n.into[s.ID] {
+		front, target := n.hop(l.from), configured(n.hop(s.ID), l.at)
+		front.Listen, target.Port = l.listen, l.port
+		if l.from != s.ID {
+			ends = append(ends, approach{rule: l, tail: []Hop{front, target}})
+		}
+	}
+	paths, cut = n.waysTo(s.ID, ends)
+	slices.SortStableFunc(paths, func(a, b Path) int {
+		// Paths without a name last.
+		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
+	})
+	return paths, cut
+}
+
+// callersOf lists the services of the machine that were seen connected to a
+// service, except for the fronts whose configuration says so already.
+func (n *neighbours) callersOf(s *Service) (paths []Path) {
+	type caller struct {
+		id   string
+		port int
+	}
+	known := map[caller]bool{}
+	for _, l := range n.into[s.ID] {
+		known[caller{l.from, l.port}] = true
+	}
+	for _, l := range n.callers[s.ID] {
+		if from := (caller{l.from, l.port}); !known[from] {
+			known[from] = true
+			target := seen(n.hop(s.ID), l.at)
+			target.Port = l.port
+			paths = append(paths, Path{End: HopService, Hops: []Hop{{Kind: HopMachine, ID: s.NodeID, Label: s.NodeName}, seen(n.hop(l.from), l.at), target}})
+		}
+	}
+	slices.SortStableFunc(paths, func(a, b Path) int {
+		return cmp.Or(cmp.Compare(a.Hops[1].Label, b.Hops[1].Label), cmp.Compare(a.Hops[2].Port, b.Hops[2].Port))
+	})
+	return paths
+}
+
+// waysTo follows some ends of ways back to where a request enters the machine. s is
+// the service they are about.
+func (n *neighbours) waysTo(s string, ends []approach) (paths []Path, cut bool) {
 	seen, climbs := map[string]bool{}, 0
-	with := func(l link, rules []string) []string {
+	with := func(l link, rules []link) []link {
 		if l.rel != relProxiesTo {
 			return rules // realm forwards whatever comes
 		}
-		return append(slices.Clone(rules), l.name)
+		return append(slices.Clone(rules), l)
 	}
-	var climb func(name string, at time.Time, tail []Hop, rules []string)
-	climb = func(name string, at time.Time, tail []Hop, rules []string) {
+	var climb func(name string, at time.Time, tail []Hop, rules []link, away *link)
+	climb = func(name string, at time.Time, tail []Hop, rules []link, away *link) {
 		if climbs++; len(paths) >= maxPaths || climbs > maxClimbs {
 			cut = true
 			return
@@ -452,7 +560,7 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 		}
 		// Only a front on the machine itself gets through to a loopback address.
 		if !listensOnLoopback(front.Listen) || len(before) == 0 {
-			p := Path{Name: name, End: HopService, rules: rules}
+			p := Path{Name: name, End: HopService, rules: rules, away: away}
 			machine := Hop{Kind: HopMachine, ID: n.node.ID, Label: n.node.EffectiveDisplayName()}
 			if name != "" {
 				p.Hops = append(p.Hops, Hop{Kind: HopName, Label: name})
@@ -463,11 +571,14 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 			key := name
 			for _, h := range p.Hops {
 				key += "|" + h.ID + " " + h.Listen
-				if h.ID != s.ID && h.Kind == HopService && n.rows[h.ID].Health != HealthRunning {
+				if h.ID != s && h.Kind == HopService && n.rows[h.ID].Health != HealthRunning {
 					p.Doubt = []string{DoubtFrontDown}
 				}
 			}
-			if key += "|" + strconv.Itoa(tail[len(tail)-1].Port); !seen[key] {
+			if key += "|" + strconv.Itoa(tail[len(tail)-1].Port); away != nil {
+				key += "|" + away.away.raw
+			}
+			if !seen[key] {
 				seen[key] = true
 				paths = append(paths, p)
 			}
@@ -477,43 +588,46 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 			through.Port = l.port
 			next := n.hop(l.from)
 			next.Listen = l.listen
-			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...), with(l, rules))
+			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...), with(l, rules), away)
 		}
 	}
-	for _, l := range n.outOf[s.ID] {
-		if l.name != "" {
-			own := n.hop(s.ID)
-			own.Listen = l.listen
-			climb(l.name, l.at, []Hop{own}, with(l, nil))
-		}
+	for _, end := range ends {
+		climb(end.rule.name, end.rule.at, end.tail, with(end.rule, nil), end.away)
 	}
-	for _, l := range n.into[s.ID] {
-		front, target := n.hop(l.from), configured(n.hop(s.ID), l.at)
-		front.Listen, target.Port = l.listen, l.port
-		if l.from != s.ID {
-			climb(l.name, l.at, []Hop{front, target}, with(l, nil))
-		}
-	}
-	slices.SortStableFunc(paths, func(a, b Path) int {
-		// Paths without a name last.
-		return cmp.Or(cmp.Compare(min(1, len(b.Name)), min(1, len(a.Name))), cmp.Compare(a.Name, b.Name), cmp.Compare(len(a.Hops), len(b.Hops)))
-	})
 	return paths, cut
 }
 
-// reachedFrom lists what a front forwards to, each target and port once.
+// reachedFrom lists what a front forwards to, on the machine and beyond, and what a
+// service was seen connected to, each target and port once.
 func (n *neighbours) reachedFrom(s *Service) (out []Hop) {
-	type target struct {
-		id   string
-		port int
+	type place struct {
+		id       string
+		port     int
+		protocol string
 	}
-	seen := map[target]bool{}
-	for _, l := range n.outOf[s.ID] {
-		if at := (target{l.to, l.port}); l.to != s.ID && !seen[at] {
-			seen[at] = true
-			h := configured(n.hop(l.to), l.at)
-			h.Port = l.port
+	had := map[place]bool{}
+	add := func(at place, h Hop) {
+		if !had[at] {
+			had[at] = true
+			h.Port, h.Protocol = at.port, at.protocol
 			out = append(out, h)
+		}
+	}
+	for _, l := range n.outOf[s.ID] {
+		if l.to != s.ID {
+			add(place{l.to, l.port, ""}, configured(n.hop(l.to), l.at))
+		}
+	}
+	for _, l := range n.calls[s.ID] {
+		add(place{l.to, l.port, ""}, seen(n.hop(l.to), l.at))
+	}
+	for _, l := range n.away[s.ID] {
+		if l.away.outside() {
+			protocol := ""
+			if l.udp {
+				protocol = model.NetProtoUDP
+			}
+			add(place{l.away.host, l.away.port, protocol}, configured(Hop{Kind: HopOutside, Label: l.away.host}, l.at))
 		}
 	}
 	slices.SortStableFunc(out, func(a, b Hop) int { return cmp.Or(cmp.Compare(a.Label, b.Label), cmp.Compare(a.Port, b.Port)) })
@@ -564,12 +678,12 @@ func (n *neighbours) certificates(s *Service, paths []Path, certs Certificates, 
 		byID[c.ID] = c
 	}
 	out := CertSection{}
-	add := func(c Certificate, from string, port int, still *bool, at time.Time) {
+	add := func(c Certificate, from string, port int, still *bool, at time.Time, within time.Duration) {
 		if !concerns(from, c, port) {
 			return
 		}
 		use := CertUse{ID: c.ID, Renewal: CertRenewal{Manager: c.Manager, Scheduled: c.Scheduled}, UsedBy: from, Port: port,
-			Current: still, How: HowSeen, At: at, WithinS: int(handshakeWithin.Seconds())}
+			Current: still, How: HowSeen, At: at, WithinS: int(within.Seconds())}
 		if c.Known {
 			use.Names, use.NotAfter = c.Names(), &c.NotAfter
 		}
@@ -586,12 +700,13 @@ func (n *neighbours) certificates(s *Service, paths []Path, certs Certificates, 
 		if v, err := strconv.ParseBool(e.Attrs["current"]); err == nil {
 			still = &v
 		}
-		add(c, e.From, port, still, e.ObservedAt)
+		at, within := handshake(e)
+		add(c, e.From, port, still, at, within)
 	}
 	for _, c := range certs.List {
 		if !used[c.ID] {
 			for _, from := range earlier[c.ID].By {
-				add(c, from, 0, nil, earlier[c.ID].At)
+				add(c, from, 0, nil, earlier[c.ID].At, handshakeWithin)
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package names
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -10,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/ddns/cffake"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
+	"github.com/LatticeNet/lattice-server/internal/graph"
 )
 
 // newFleet is the fixture with the machines of the tests. edge-01 runs cloudflared.
@@ -37,14 +40,38 @@ func (f *fixture) proxied(typ, name, content string) {
 
 func (f *fixture) resolver() *Resolver {
 	r := f.Resolver()
-	r.Connect(func(nodeID string) bool { return nodeID == "a" }, nil)
+	r.Connect(func(nodeID string) bool { return nodeID == "a" }, func(string, string) bool { return false }, nil)
 	return r
+}
+
+// quietFleet has the machines of the tests, current and without a single service.
+type quietFleet struct{ services.Host }
+
+func (quietFleet) Nodes() []model.Node {
+	return []model.Node{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}, {ID: "z"}}
+}
+
+func (h quietFleet) NodeEntities(_ context.Context, nodeIDs []string, _ ...string) (graph.NodeSnapshot, error) {
+	var snap graph.NodeSnapshot
+	for _, id := range nodeIDs {
+		snap.Sources = append(snap.Sources, graph.SourceRecord{NodeID: id, Collector: services.SourceUnits, Status: graph.StatusFresh, CapturedAt: time.Unix(1, 0)})
+	}
+	return snap, nil
+}
+
+func (f *fixture) ground() *services.Ground {
+	f.t.Helper()
+	g, err := services.FrontsOf(f.t.Context(), quietFleet{}, []string{"a", "b", "c", "d", "z"}, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return g
 }
 
 // complete is why a machine without any name of the tests can have one.
 func (f *fixture) complete() string {
 	r := f.resolver()
-	_, gap := r.OnPage(Page{NodeID: "z", May: func(string) bool { return true }})
+	_, gap := r.OnPage(Page{NodeID: "z", Ground: f.ground(), May: func(string) bool { return true }})
 	return cmp.Or(r.Unread(), gap)
 }
 
@@ -475,7 +502,7 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 	f.tunnel(nil, cffake.Rule{Hostname: "app.example.org", Service: "http://localhost:8080"}, cffake.Rule{Hostname: "own.example.org", Service: "http://localhost:1"},
 		cffake.Rule{Hostname: "x.example.com", Service: "http://localhost:1"}, cffake.Rule{Service: "http_status:404"})
 	r := f.Resolver()
-	r.Connect(func(string) bool { return true }, []string{"front.example.org", "~^regex", "_", ""})
+	r.Connect(func(string) bool { return true }, func(string, string) bool { return false }, []string{"front.example.org", "~^regex", "_", ""})
 	got := map[string]string{}
 	r.All(func(ways []Way) bool { got[ways[0].Name] = ways[0].End + ways[0].NodeID; return true })
 	want := map[string]string{"*.example.org": "nowhere", "app.example.org": "a", "front.example.org": "nowhere", "own.example.org": "b"}
@@ -529,7 +556,7 @@ func TestWhichPrivateAddressesCanBeOfAMachine(t *testing.T) {
 		t.Helper()
 		f.run()
 		for id, want := range map[string]string{"a": reported, "b": silent} {
-			if _, got := f.resolver().OnPage(Page{NodeID: id, May: func(string) bool { return true }}); got != want {
+			if _, got := f.resolver().OnPage(Page{NodeID: id, Ground: f.ground(), May: func(string) bool { return true }}); got != want {
 				t.Errorf("%s: names of %s = %q, want %q", what, id, got, want)
 			}
 		}
@@ -719,7 +746,7 @@ func TestANameThatWasNotReachedIsNotElsewhere(t *testing.T) {
 		for _, name := range []string{"early.example.org", "push.example.org", "none.example.org", "push.example.net"} {
 			paths = append(paths, services.Path{Name: name, Hops: []services.Hop{{Kind: services.HopName, Label: name}, {Kind: services.HopMachine, ID: "z"}}})
 		}
-		out, gap := f.resolver().OnPage(Page{NodeID: "z", Paths: paths, May: func(string) bool { return true }})
+		out, gap := f.resolver().OnPage(Page{NodeID: "z", Ground: f.ground(), Paths: paths, May: func(string) bool { return true }})
 		reasons := map[string]string{"names": gap}
 		for _, p := range out {
 			reasons[p.Name] = p.Hops[1].Reason

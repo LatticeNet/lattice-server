@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
 )
 
 // This file alone decides which reports follow each other. A batch is identified
@@ -98,6 +101,27 @@ func (o *captureOrder) place(captured, now, ttl int64, current, same bool) place
 		}
 	}
 	return placeDoubt
+}
+
+// ReplayedAfter is how long a batch has to wait on its node to count as replayed.
+const ReplayedAfter = 30 * time.Second
+
+// waited is how long a batch was held on its node, by the clock of the node, before
+// it was sent. An agent that does not say sent it at once.
+func waited(batch model.FactBatch) time.Duration {
+	if batch.SentAt.IsZero() || batch.ObservedAt.IsZero() {
+		return 0
+	}
+	return min(max(batch.SentAt.Sub(batch.ObservedAt), 0), MaxFactTTLSec*time.Second)
+}
+
+// countsFrom is when a batch would have arrived without the wait, by the clock of
+// this server, so what it says is as old as it is, and place sees the batches of an
+// outage as far apart as they were captured. Both clocks may be wrong: it is never
+// before the last batch that counted, nor after now.
+func countsFrom(batch model.FactBatch, order captureOrder, now time.Time) time.Time {
+	at := max(order.knownAt, now.UnixMilli()-waited(batch).Milliseconds())
+	return time.UnixMilli(min(at, now.UnixMilli())).UTC()
 }
 
 // captureFamily names a collector and the one it replaces alike.

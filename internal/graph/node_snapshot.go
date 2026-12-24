@@ -40,15 +40,21 @@ type NodeSnapshot struct {
 // no row limit: the node set bounds it, and a cut list would read as "this
 // service does not exist".
 func (s *Store) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
-	return s.nodeSnapshot(ctx, nodeIDs, true, kinds)
+	return s.nodeSnapshot(ctx, s.now(), nodeIDs, true, kinds)
+}
+
+// NodeSnapshotAt is NodeSnapshot with everything fresh that was so at an earlier
+// instant. The rows are those of now.
+func (s *Store) NodeSnapshotAt(ctx context.Context, at time.Time, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
+	return s.nodeSnapshot(ctx, at, nodeIDs, true, kinds)
 }
 
 // NodeEntities is NodeSnapshot without the facts and edges, which are most of it.
 func (s *Store) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (NodeSnapshot, error) {
-	return s.nodeSnapshot(ctx, nodeIDs, false, kinds)
+	return s.nodeSnapshot(ctx, s.now(), nodeIDs, false, kinds)
 }
 
-func (s *Store) nodeSnapshot(ctx context.Context, nodeIDs []string, whole bool, kinds []string) (NodeSnapshot, error) {
+func (s *Store) nodeSnapshot(ctx context.Context, at time.Time, nodeIDs []string, whole bool, kinds []string) (NodeSnapshot, error) {
 	var out NodeSnapshot
 	// One transaction, so a batch that lands between two reads cannot leave an
 	// entity without its facts. Read-only, or it would take the write lock.
@@ -58,7 +64,7 @@ func (s *Store) nodeSnapshot(ctx context.Context, nodeIDs []string, whole bool, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	nowUnix := s.now().UTC().Unix()
+	nowUnix := at.UTC().Unix()
 	for _, nodeID := range nodeIDs {
 		for _, kind := range kinds {
 			// "0" is the byte after "/": the range holds exactly the ids that start

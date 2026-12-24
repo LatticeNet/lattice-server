@@ -616,7 +616,17 @@ func dropGoneCollectors(ctx context.Context, tx *sql.Tx, nodeID, reporting strin
 // What identifies a report is when the agent captured it, not when it arrived;
 // see captureOrder.place for one that is not the latest. A batch that changes
 // nothing does not extend the expiry either.
+//
+// A batch that waited on the node counts from when it was captured, see
+// countsFrom.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
+	var from time.Time
+	return s.ingest(ctx, batch, &from)
+}
+
+// ingest is IngestFactBatch. It sets from to when the batch counts from, if that
+// became the latest report of its collector.
+func (s *Store) ingest(ctx context.Context, batch model.FactBatch, from *time.Time) (model.FactBatchAck, error) {
 	if err := validateBatchHeader(batch); err != nil {
 		return model.FactBatchAck{}, err
 	}
@@ -628,9 +638,7 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{}, err
 	}
 	now := s.now().UTC()
-	observed := now
 	ttlSec := clampTTLSec(batch.TTLSec)
-	expires := observed.Add(time.Duration(ttlSec) * time.Second)
 	source := fmt.Sprintf("agent:%s/%s", batch.NodeID, batch.Collector)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -673,7 +681,9 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 	if !batch.ObservedAt.IsZero() {
 		captured = batch.ObservedAt.UnixMilli()
 	}
-	place := order.place(captured, now.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
+	observed := countsFrom(batch, order, now)
+	expires := observed.Add(ttl)
+	place := order.place(captured, observed.UnixMilli(), ttl.Milliseconds(), valid > 0, storedHash != "")
 	if err := order.store(ctx, tx, batch.NodeID, batch.Collector); err != nil {
 		return model.FactBatchAck{}, err
 	}
@@ -690,6 +700,8 @@ func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (mod
 		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: storedHash}, nil
 	case placeDoubt:
 		expires = observed.Add(-time.Second)
+	case placeStore:
+		*from = observed
 	}
 	follows := order.Row >= 2 // so the stored report is the one before this one
 	previousAt := int64(0)

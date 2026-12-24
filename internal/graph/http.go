@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LatticeNet/lattice-sdk/model"
 )
@@ -33,6 +34,10 @@ type Deps struct {
 	WrapRead          func(scope string, next http.HandlerFunc) http.HandlerFunc
 	CanReadCosts      func(r *http.Request) bool // gates cost_totals inside /api/graph/summary
 	ProjectOnce       func()                     // optional lazy projection hook before read queries
+	// OnReplay takes over a batch that waited on its node for ReplayedAfter. It calls
+	// store, and looks at the fleet as it was at the instant that store returns
+	// before anything else does. That instant is zero when nothing new was stored.
+	OnReplay func(nodeID string, store func() (from time.Time))
 }
 
 // Register wires the v1 fact ingestion and graph read endpoints onto mux.
@@ -113,7 +118,22 @@ func handleAgentFacts(w http.ResponseWriter, r *http.Request, deps Deps) {
 			}
 		}
 	}
-	ack, err := deps.Store.IngestFactBatch(r.Context(), batch)
+	var (
+		ack  model.FactBatchAck
+		err  error
+		from time.Time
+	)
+	ingest := func() time.Time {
+		if ack, err = deps.Store.ingest(r.Context(), batch, &from); err != nil {
+			return time.Time{}
+		}
+		return from
+	}
+	if deps.OnReplay != nil && waited(batch) >= ReplayedAfter {
+		deps.OnReplay(batch.NodeID, ingest)
+	} else {
+		ingest()
+	}
 	if err != nil {
 		writeGraphError(w, http.StatusBadRequest, "invalid_fact_batch", err.Error())
 		return

@@ -105,6 +105,7 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 			return rbac.Allows(p, "inventory:read", "")
 		},
 		ProjectOnce: s.projectNodesToGraph,
+		OnReplay:    s.replayAttention,
 	})
 	mux.HandleFunc("/api/services", s.withAuth("node:read", s.handleServices))
 	mux.HandleFunc("/api/services/item", s.withAuth("node:read", s.handleServiceItem))

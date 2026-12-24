@@ -50,6 +50,12 @@ func (h serviceHost) NodeSnapshot(ctx context.Context, nodeIDs []string, kinds .
 	return h.current(snap), err
 }
 
+// NodeSnapshotAt is NodeSnapshot with everything fresh that was so at an instant.
+func (h serviceHost) NodeSnapshotAt(ctx context.Context, at time.Time, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
+	snap, err := h.graph.NodeSnapshotAt(ctx, at, nodeIDs, kinds...)
+	return h.current(snap), err
+}
+
 // NodeEntities is NodeSnapshot without the facts and edges.
 func (h serviceHost) NodeEntities(ctx context.Context, nodeIDs []string, kinds ...string) (graph.NodeSnapshot, error) {
 	snap, err := h.graph.NodeEntities(ctx, nodeIDs, kinds...)

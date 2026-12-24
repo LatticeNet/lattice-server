@@ -59,6 +59,7 @@ func (s *Server) registerGraphRoutes(mux graph.RouteMux) {
 	// These answer without the graph as well.
 	mux.HandleFunc("/api/agent/usage", s.withAgentLimit(s.handleAgentUsage))
 	mux.HandleFunc("/api/services/usage", s.withAuth("node:read", s.handleServiceUsage))
+	mux.HandleFunc("/api/placement", s.withAuth("node:read", s.handlePlacement))
 	if s.graphStore == nil {
 		return
 	}

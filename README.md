@@ -83,6 +83,11 @@ cannot read (damaged, or written by a newer release before a rollback) is
 moved aside as `metrics.db.unreadable-<unix time>` and a fresh one started;
 the server never refuses to start over it.
 
+`GET /api/placement` ranks the nodes for a program by what they have had free for
+a day or a week, taken from the same history, and names for every other node the
+reasons why nothing can run there or why it does not fit. It needs `node:read`; what
+a node costs and what is left of its monthly volume also need `inventory:read`.
+
 The server can read from Cloudflare where the names of the fleet lead, and shows
 them on the pages of services and at `GET /api/names`. It is off until
 `LATTICE_CLOUDFLARE_TOKEN_FILE` names a file with an API token that can read:

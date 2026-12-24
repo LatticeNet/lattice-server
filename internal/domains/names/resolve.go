@@ -270,6 +270,9 @@ func (r *Resolver) All(visit func(ways []Way) bool) (whole bool) {
 				}
 			}
 			from = to
+			if r.held.zoneOf(name) == z {
+				records = r.held.leading[name]
+			}
 			if len(records) > 0 && !see(r.ways(z, records, name, "")) {
 				return false
 			}

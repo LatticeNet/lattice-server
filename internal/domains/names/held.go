@@ -5,6 +5,7 @@
 package names
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -212,11 +213,24 @@ func (h *Held) index() *Held {
 			}
 		}
 	}
+	for _, records := range h.leading {
+		proxyAll(records)
+	}
 	for i := range h.Accounts {
 		h.accounts[h.Accounts[i].ID] = &h.Accounts[i]
 		h.guards[h.Accounts[i].ID] = guardsOf(h.Accounts[i].Apps)
 	}
 	return h
+}
+
+// proxyAll makes the A and AAAA records of a name proxied when one of them is, as
+// Cloudflare does.
+func proxyAll(records []Record) {
+	if slices.ContainsFunc(records, func(r Record) bool { return r.Proxied && r.Type != "CNAME" }) {
+		for i := range records {
+			records[i].Proxied = records[i].Proxied || records[i].Type != "CNAME"
+		}
+	}
 }
 
 func parentOf(name string) string {

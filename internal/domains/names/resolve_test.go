@@ -588,3 +588,27 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 		t.Errorf("complete = %q", got)
 	}
 }
+
+// "If you have multiple A or AAAA records on the same name and at least one of them
+// is proxied, Cloudflare will treat all A or AAAA records on this name as being
+// proxied."
+func TestOneProxiedAddressMakesAllOfANameProxied(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.proxied("A", "www.example.org", "203.0.113.10")
+	f.record("AAAA", "www.example.org", "2001:db8::10")
+	f.record("A", "plain.example.org", "203.0.113.10")
+	f.fake.Configure(func(c *cffake.Setup) {
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Site", "type": "self_hosted", "domain": "www.example.org", "policies": []any{}})
+	})
+	f.run()
+	rows, _ := f.resolver().Rows(nil, func(string) bool { return true })
+	if len(rows) != 3 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for _, row := range rows {
+		www := row.Name == "www.example.org"
+		if row.Proxied != www || *row.Path[0].Proxied != www || slices.Contains(row.Doubt, DoubtProxied) != www || www != (row.Access.State == AccessApp) {
+			t.Errorf("%s %s = %+v", row.Name, row.Type, row)
+		}
+	}
+}

@@ -34,6 +34,9 @@ const (
 	maxRecords     = 10000
 	maxTunnels     = 100
 	maxApps        = 500
+	maxAppHosts    = 5000 // of all applications of an account
+	maxRules       = 1000 // of one tunnel
+	maxConnectors  = 200  // of one tunnel
 	maxAddresses   = 2000
 )
 

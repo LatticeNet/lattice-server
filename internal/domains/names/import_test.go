@@ -747,3 +747,69 @@ func TestAnIDOfCloudflareIsAWord(t *testing.T) {
 		}
 	}
 }
+
+func TestAnAnswerIsMeasuredBeforeItIsKept(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	record := `{"id":"r%d","name":"%s","type":"A","content":"203.0.113.1","proxied":false}`
+	many := []string{}
+	for i := range 101 {
+		many = append(many, fmt.Sprintf(record, i, "a.example.org"))
+	}
+	for _, c := range []struct{ what, path, part, result string }{
+		{"more records than were asked for", "/zones/zone1/dns_records", "records", "[" + strings.Join(many, ",") + "]"},
+		{"a long name", "/zones/zone1/dns_records", "records", "[" + fmt.Sprintf(record, 1, long) + "]"},
+		{"a large item", "/zones/zone1/dns_records", "records", `[{"id":"r","name":"a.example.org","type":"TXT","comment":"` + strings.Repeat("x", maxItem) + `"}]`},
+		{"a large answer", "/zones/zone1/dns_records", "records", `["` + strings.Repeat("x", maxBody) + `"]`},
+		{"a long zone", "/zones", "zones", `[{"id":"zone1","name":"` + long + `","status":"active","account":{"id":"acc1"}}]`},
+		{"a long service", "/accounts/acc1/cfd_tunnel/*/configurations", "tunnel_rules", `{"config":{"ingress":[{"service":"http://` + long + `:80"}]}}`},
+		{"many connectors", "/accounts/acc1/cfd_tunnel/*/connections", "tunnel_connectors", `[{}` + strings.Repeat(",{}", maxConnectors) + `]`},
+		{"a long host", "/accounts/acc1/access/apps", "access", `[{"id":"1","type":"self_hosted","policies":[],"domain":"` + long + `"}]`},
+	} {
+		f := newFixture(t, "example.org")
+		f.seed()
+		f.run()
+		f.fake.Fault(c.path, cffake.Fault{Status: 200, Body: `{"success":true,"result":` + c.result + `,"result_info":{"total_count":1}}`})
+		f.run()
+		if p := f.part(c.part); p.Status != PartFailed || p.Count == 0 {
+			t.Errorf("%s: %+v", c.what, p)
+		}
+	}
+
+	// A text that is not kept can be as long as it likes.
+	f := newFixture(t, "example.org")
+	f.fake.Seed(cffake.Record{Type: "TXT", Name: "example.org", Content: long})
+	f.run()
+	if p := f.part("records"); p.Status != PartOK {
+		t.Errorf("a long TXT record: %+v", p)
+	}
+}
+
+func TestTheRulesOfATunnelHaveALimit(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.proxied("CNAME", "first.example.org", tunnelA+".cfargotunnel.com")
+	f.proxied("CNAME", "last.example.org", tunnelA+".cfargotunnel.com")
+	rules := []cffake.Rule{{Hostname: "first.example.org", Service: "http://localhost:80"}}
+	for i := range maxRules {
+		rules = append(rules, cffake.Rule{Hostname: fmt.Sprintf("r%d.example.org", i), Service: "http://localhost:80"})
+	}
+	f.tunnel(nil, append(rules, cffake.Rule{Hostname: "last.example.org", Service: "http://localhost:80"})...)
+	if p := f.part("tunnel_rules"); p.Status != PartCut || p.Count != maxRules {
+		t.Errorf("rules = %+v", p)
+	}
+	f.leads("first.example.org", "arrives a | tunnel:home > machine:edge-01")
+	f.leads("last.example.org", "not_known part_cut | tunnel:home")
+
+	apps := []map[string]any{}
+	for i := range 30 {
+		to := []map[string]any{}
+		for n := range 200 {
+			to = append(to, map[string]any{"type": "public", "uri": fmt.Sprintf("a%d-%d.example.org", i, n)})
+		}
+		apps = append(apps, map[string]any{"id": fmt.Sprint(i), "type": "self_hosted", "policies": []any{}, "destinations": to})
+	}
+	f.fake.Configure(func(c *cffake.Setup) { c.SetApps("acc1", apps...) })
+	f.run()
+	if p := f.part("access"); p.Status != PartCut || p.Count != maxAppHosts/200 {
+		t.Errorf("applications = %+v", p)
+	}
+}

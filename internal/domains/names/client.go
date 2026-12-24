@@ -1,6 +1,7 @@
 package names
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -20,9 +21,12 @@ const (
 	apiBase = "https://api.cloudflare.com/client/v4"
 
 	callTimeout = 10 * time.Second
-	maxCalls    = 200     // of one run
-	maxBody     = 8 << 20 // of one answer
-	maxText     = 200     // bytes of a text for people
+	maxCalls    = 200       // of one run
+	maxBody     = 4 << 20   // of one answer
+	maxItem     = 256 << 10 // of one item of a list
+	maxField    = 2048      // of one field that is kept
+	maxHost     = 255
+	maxText     = 200 // bytes of a text for people
 )
 
 // client reads the Cloudflare API for one run and is dropped with the token at
@@ -185,6 +189,27 @@ func retryAfter(raw string) time.Duration {
 	return min(time.Duration(seconds)*time.Second, time.Hour)
 }
 
+// itemsOf decodes the first items of a JSON list, one by one: a short text can stand
+// for a much larger value. whole says that there are no more than limit.
+func itemsOf[T any](raw json.RawMessage, limit int) (items []T, whole, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
+		return nil, false, false
+	}
+	for dec.More() {
+		if len(items) == limit {
+			return items, false, true
+		}
+		var one json.RawMessage
+		var item T
+		if dec.Decode(&one) != nil || len(one) > maxItem || json.Unmarshal(one, &item) != nil {
+			return nil, false, false
+		}
+		items = append(items, item)
+	}
+	return items, true, true
+}
+
 // list reads the pages of a list until it is whole. It reports a list as cut that is
 // longer than limit, or that changed between two pages: what one page loses can move
 // an item out of the next. total is what Cloudflare says the list has, 0 when it does not.
@@ -196,10 +221,14 @@ func list[T any](ctx context.Context, c *client, path string, query url.Values, 
 	moved := false
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
-		var more []T
-		info, fail := c.get(ctx, path, query, &more)
+		var raw json.RawMessage
+		info, fail := c.get(ctx, path, query, &raw)
 		if fail != nil {
 			return nil, 0, false, fail
+		}
+		more, whole, ok := itemsOf[T](raw, size)
+		if !ok || !whole {
+			return nil, 0, false, &callError{status: http.StatusOK, code: http.StatusOK, message: "a page has another shape or size than expected"}
 		}
 		moved = moved || page > 1 && info.TotalCount != total
 		items, total = append(items, more...), info.TotalCount

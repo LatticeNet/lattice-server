@@ -139,14 +139,14 @@ func TestConfinedViewerSeesNoNodeIDsOutsideItsAllowlist(t *testing.T) {
 // with no record keeps its id.
 func TestOutboundPolicyLabelNamesNodesAndGroups(t *testing.T) {
 	groups := map[string]string{"g-web": "Web edge"}
-	nodes := map[string]string{"hk-edge-2": "[Metix]-HK-Edge-2", "sg-1": "[Metix]-SG-1"}
+	nodes := map[string]string{"hk-edge-2": "[Team-B]-HK-Edge-2", "sg-1": "[Team-B]-SG-1"}
 	cases := []struct {
 		sel  model.TargetSelector
 		want string
 	}{
-		{model.TargetSelector{All: true, Exclude: []string{"hk-edge-2"}}, "targeting the whole fleet except [Metix]-HK-Edge-2"},
-		{model.TargetSelector{Groups: []string{"g-web", "g-gone"}, Nodes: []string{"sg-1", "gone"}}, "targeting Web edge, g-gone, [Metix]-SG-1 and 1 more"},
-		{model.TargetSelector{Groups: []string{"g-web"}, Exclude: []string{"sg-1"}}, "targeting Web edge except [Metix]-SG-1"},
+		{model.TargetSelector{All: true, Exclude: []string{"hk-edge-2"}}, "targeting the whole fleet except [Team-B]-HK-Edge-2"},
+		{model.TargetSelector{Groups: []string{"g-web", "g-gone"}, Nodes: []string{"sg-1", "gone"}}, "targeting Web edge, g-gone, [Team-B]-SG-1 and 1 more"},
+		{model.TargetSelector{Groups: []string{"g-web"}, Exclude: []string{"sg-1"}}, "targeting Web edge except [Team-B]-SG-1"},
 	}
 	for _, c := range cases {
 		if got := outboundPolicyLabel("", c.sel, 0, groups, nodes); got != c.want {

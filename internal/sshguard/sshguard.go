@@ -153,7 +153,7 @@ type Hardening struct {
 }
 
 // DefaultHardening is what the one-click path applies. It is the configuration
-// verified on gomami-hkg on 2026-08-20, not a guess.
+// verified on gate-hkg on 2026-08-20, not a guess.
 func DefaultHardening() Hardening {
 	return Hardening{
 		LoginGraceTimeSec:    20,
@@ -171,7 +171,7 @@ func DefaultHardening() Hardening {
 //
 // The sequence is UDP and the package refuses anything else. This is not a
 // preference: knocking a TCP port with no listener makes the kernel retransmit
-// the SYN, and a packet capture on gomami-hkg showed nine retransmissions to a
+// the SYN, and a packet capture on gate-hkg showed nine retransmissions to a
 // single port. By the time the second port's packet arrives, knockd's state
 // machine has seen the same port repeatedly and never advances past stage one.
 // One UDP datagram is one datagram.

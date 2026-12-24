@@ -10,7 +10,7 @@ import (
 )
 
 // The shape this suite is built from was read off a production node
-// (dmit-eb-wee). Every conf file in /etc/sing-box/conf follows the helper
+// (door-lb-two). Every conf file in /etc/sing-box/conf follows the helper
 // script's convention that the inbound tag is the file name, except one
 // hand-written file that holds a relay pair: two inbounds whose tags are
 // neither the file name nor each other, forwarding to a second node.
@@ -20,8 +20,8 @@ import (
 // the read model had ever seen.
 const (
 	relayFile    = "VLESS-REALITY-17893.json"
-	relayVLESS   = "inbound-for-aaitr-frontier-nat-vless-7899"
-	relayHy2     = "inbound-for-aaitr-frontier-nat-hy2-7898"
+	relayVLESS   = "inbound-for-cache-fiber-nat-vless-7899"
+	relayHy2     = "inbound-for-cache-fiber-nat-hy2-7898"
 	relayTagsRaw = `["` + relayHy2 + `","` + relayVLESS + `"]`
 	plainFile    = "Hysteria2-17892.json"
 )
@@ -30,10 +30,10 @@ const (
 // relay-pair file, with one identity bound to the relay-pair line.
 func seedRelayPairNode(t *testing.T, srv *Server, inboundTags string) (relay Line, user VpnUser) {
 	t.Helper()
-	if err := srv.store.UpsertNode(model.Node{ID: "dmit-eb-wee", Name: "DMIT EB", PublicIP: "203.0.113.7"}); err != nil {
+	if err := srv.store.UpsertNode(model.Node{ID: "door-lb-two", Name: "DOOR EB", PublicIP: "203.0.113.7"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.store.UpsertProxyNodeProfile(model.ProxyNodeProfile{ID: "prof-dmit", NodeID: "dmit-eb-wee", Core: "sing-box"}); err != nil {
+	if err := srv.store.UpsertProxyNodeProfile(model.ProxyNodeProfile{ID: "prof-door", NodeID: "door-lb-two", Core: "sing-box"}); err != nil {
 		t.Fatal(err)
 	}
 	metadata := map[string]string{}
@@ -42,20 +42,20 @@ func seedRelayPairNode(t *testing.T, srv *Server, inboundTags string) (relay Lin
 	}
 	srv.singboxInvMu.Lock()
 	srv.singboxInv = map[string]model.SingBoxInventory{
-		"dmit-eb-wee": {NodeID: "dmit-eb-wee", At: srv.now(), Status: "ok", Nodes: []model.SingBoxNode{
+		"door-lb-two": {NodeID: "door-lb-two", At: srv.now(), Status: "ok", Nodes: []model.SingBoxNode{
 			// Reports nothing, the way a node whose sing-box helper predates the
 			// field does. Its tag is reachable only through the line's own name,
 			// so the primary pass stays load-bearing in this fixture rather than
 			// being shadowed by a reported tag that happens to equal the name.
 			{Name: plainFile, Protocol: "hysteria2", Network: "hy2", Address: "203.0.113.7", Port: "17892", OutboundRef: "direct"},
 			{Name: relayFile, Protocol: "vless", Network: "reality", Address: "203.0.113.7", Port: "7899",
-				OutboundRef: "out-to-aaitr-frontier-nat-vless-7899", OutboundServer: "nat-us-28tz.aproxy.top", OutboundPort: "25499",
+				OutboundRef: "out-to-cache-fiber-nat-vless-7899", OutboundServer: "nat-us-28tz.example.net", OutboundPort: "25499",
 				Metadata: metadata},
 		}},
 	}
 	srv.singboxInvMu.Unlock()
 	groups := srv.buildLineGroups()
-	relay = findLine(t, groups, "dmit-eb-wee", relayFile)
+	relay = findLine(t, groups, "door-lb-two", relayFile)
 	user = VpnUser{ID: "vpnuser_relay", Email: "relay@example.com", Enabled: true,
 		Credentials: []VpnCredential{{Protocol: "vless", UUID: "7b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"}},
 		Bindings:    []LineBinding{{LineHashID: relay.LineHashID, Enabled: true}}}
@@ -138,10 +138,10 @@ func TestTraceTopologyRelayPairInboundTags(t *testing.T) {
 	srv := usageTestServer(t, now)
 	relay, _ := seedRelayPairNode(t, srv, relayTagsRaw)
 	records := []model.ConnRecord{
-		{NodeID: "dmit-eb-wee", InboundTag: relayVLESS},
-		{NodeID: "dmit-eb-wee", InboundTag: relayHy2},
-		{NodeID: "dmit-eb-wee", InboundTag: plainFile},
-		{NodeID: "dmit-eb-wee", InboundTag: "never-configured"},
+		{NodeID: "door-lb-two", InboundTag: relayVLESS},
+		{NodeID: "door-lb-two", InboundTag: relayHy2},
+		{NodeID: "door-lb-two", InboundTag: plainFile},
+		{NodeID: "door-lb-two", InboundTag: "never-configured"},
 	}
 	srv.attributeTraceRecords(records)
 	for i, want := range []string{relay.LineHashID, relay.LineHashID, "", ""} {
@@ -224,7 +224,7 @@ func TestLineInboundTagIndexDoesNotCaptureALiveTagWithAFileName(t *testing.T) {
 	live := Line{NodeID: "n1", LineHashID: "line_live", Tag: "relay.json",
 		InboundTags: []string{"VLESS-REALITY-17893.json"}}
 	named := Line{NodeID: "n1", LineHashID: "line_named", Tag: "VLESS-REALITY-17893.json",
-		InboundTags: []string{"inbound-for-aaitr-frontier-nat-vless-7899"}}
+		InboundTags: []string{"inbound-for-cache-fiber-nat-vless-7899"}}
 	index := lineInboundTagIndex([]LineGroup{{NodeID: "n1", Lines: []Line{named, live}}})
 
 	got, ok := index[nodeTagKey{NodeID: "n1", Tag: "VLESS-REALITY-17893.json"}]
@@ -234,7 +234,7 @@ func TestLineInboundTagIndexDoesNotCaptureALiveTagWithAFileName(t *testing.T) {
 	}
 	// The file-named line keeps its own reported tag; it loses only the string
 	// it never loaded.
-	if got := index[nodeTagKey{NodeID: "n1", Tag: "inbound-for-aaitr-frontier-nat-vless-7899"}]; got.LineHashID != "line_named" {
+	if got := index[nodeTagKey{NodeID: "n1", Tag: "inbound-for-cache-fiber-nat-vless-7899"}]; got.LineHashID != "line_named" {
 		t.Fatalf("line_named lost its own reported tag: %q", got.LineHashID)
 	}
 
@@ -312,11 +312,11 @@ func TestDiscoveredInboundTagsRejectsUnreadableReports(t *testing.T) {
 // core actually loaded: the two relay-pair inbounds and the conventional line.
 func reportRelayPairUsage(t *testing.T, srv *Server) proxyUsageApplyResult {
 	t.Helper()
-	mustApplyUsage(t, srv, model.ProxyUsageSnapshot{NodeID: "dmit-eb-wee", CoreUptimeSec: 100,
+	mustApplyUsage(t, srv, model.ProxyUsageSnapshot{NodeID: "door-lb-two", CoreUptimeSec: 100,
 		InboundTraffic: map[string]model.ProxyTrafficCounter{
 			relayVLESS: counter(1000, 2000), relayHy2: counter(10, 20), plainFile: counter(5, 5),
 		}})
-	return mustApplyUsage(t, srv, model.ProxyUsageSnapshot{NodeID: "dmit-eb-wee", CoreUptimeSec: 200,
+	return mustApplyUsage(t, srv, model.ProxyUsageSnapshot{NodeID: "door-lb-two", CoreUptimeSec: 200,
 		InboundTraffic: map[string]model.ProxyTrafficCounter{
 			relayVLESS: counter(1500, 2600), relayHy2: counter(50, 90), plainFile: counter(15, 25),
 		}})

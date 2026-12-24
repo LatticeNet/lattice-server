@@ -242,7 +242,7 @@ func (s *Server) handlePendingSSOSecondFactor(w http.ResponseWriter, r *http.Req
 
 // maskSSOEmail keeps the first and last character of the local part and the
 // whole domain, with a fixed-width mask between so the length does not show:
-// lidongguinb@gmail.com reads l***b@gmail.com. A value that is not an address
+// lookupb@example.com reads l***b@example.com. A value that is not an address
 // is masked as a subject.
 func maskSSOEmail(email string) string {
 	email = strings.TrimSpace(email)

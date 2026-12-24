@@ -12,7 +12,7 @@ import (
 //
 // This is pinned because the failure is invisible from the control plane: the
 // task reports a curl exit 28 and the node stays on its old agent, while the
-// task itself had minutes of unused deadline. xuezhang-jp fetches at about
+// task itself had minutes of unused deadline. worker-jp fetches at about
 // 34 KiB/s and needs roughly 385 s for a 13 MiB agent; with the fetch capped at
 // 300 s it died having pulled 10 MiB, from the control-plane source as well as
 // the upstream one, and could never be updated by any number of retries.

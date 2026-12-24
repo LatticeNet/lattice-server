@@ -348,8 +348,8 @@ Use the compose file and deployment guide in the umbrella repository:
   - **Relying-party identity.** The RP ID and origin are derived from the
     server's external URL (`PublicURL` / `LATTICE_PUBLIC_URL`, the same value
     that anchors OIDC, so there is no new config surface): `RPID = host` (no scheme/port),
-    `RPOrigin = scheme://host[:port]`. For `https://lattice.roobli.org` that is
-    `RPID=lattice.roobli.org`, origin `https://lattice.roobli.org`, so **zero
+    `RPOrigin = scheme://host[:port]`. For `https://lattice.example.org` that is
+    `RPID=lattice.example.org`, origin `https://lattice.example.org`, so **zero
     Apple-specific configuration**. If `PublicURL` is unset, passkey endpoints
     fail closed with `503` (`passkeys are not configured (server public URL
     unset)`), exactly as the OIDC login handlers do. A prod RP ID will not match

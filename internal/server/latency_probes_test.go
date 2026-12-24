@@ -186,8 +186,8 @@ func latencyFleet(t *testing.T) (*Server, http.Handler, *store.Store) {
 	srv.latencyEdges.lookup = fakeEdgeResolver(map[string][]string{"edge.example.net": {"203.0.113.50"}}).lookup
 	nodes := []model.Node{
 		{ID: "node-sh", Name: "cd-hs-sh", PublicIP: "203.0.113.1", Geo: &model.NodeGeo{Country: "CN"}},
-		{ID: "node-bj", Name: "cd-bj", PublicIP: "203.0.113.2", Geo: &model.NodeGeo{Country: "cn"}},
-		{ID: "node-jp", Name: "gomami-jp", PublicIP: "203.0.113.3", Geo: &model.NodeGeo{Country: "JP"}},
+		{ID: "node-bj", Name: "team-a-bj", PublicIP: "203.0.113.2", Geo: &model.NodeGeo{Country: "cn"}},
+		{ID: "node-jp", Name: "gate-jp", PublicIP: "203.0.113.3", Geo: &model.NodeGeo{Country: "JP"}},
 		{ID: "node-hk", Name: "hk-relay", PublicIP: "203.0.113.4", Geo: &model.NodeGeo{Country: "HK"}},
 		{ID: "node-us", Name: "us-nat", PublicIP: "198.51.100.9", Geo: &model.NodeGeo{Country: "US"}},
 		{ID: "node-xx", Name: "no-geo", PublicIP: "203.0.113.6"},
@@ -582,7 +582,7 @@ func TestLatencyProbeSyncStopsOnClose(t *testing.T) {
 }
 
 // The default source matches the node id as well as the name. Production
-// enrolled cd-hs-sh with that id and the display name [cd]-huoshan-shanghai,
+// enrolled cd-hs-sh with that id and the display name [team-a]-mirror-shanghai,
 // and a name-only match left the unsaved defaults with no source at all.
 func TestLatencyDefaultSourceMatchesIDOrName(t *testing.T) {
 	cases := []struct {
@@ -590,10 +590,10 @@ func TestLatencyDefaultSourceMatchesIDOrName(t *testing.T) {
 		nodes []model.Node
 		want  []string
 	}{
-		{"by id", []model.Node{{ID: "cd-hs-sh", Name: "[cd]-huoshan-shanghai"}, {ID: "node-jp", Name: "jp"}}, []string{"cd-hs-sh"}},
+		{"by id", []model.Node{{ID: "cd-hs-sh", Name: "[team-a]-mirror-shanghai"}, {ID: "node-jp", Name: "jp"}}, []string{"cd-hs-sh"}},
 		{"by name", []model.Node{{ID: "node-sh", Name: "cd-hs-sh"}, {ID: "node-jp", Name: "jp"}}, []string{"node-sh"}},
 		{"both on one node", []model.Node{{ID: "cd-hs-sh", Name: "CD-HS-SH"}}, []string{"cd-hs-sh"}},
-		{"neither", []model.Node{{ID: "node-sh", Name: "[cd]-huoshan-shanghai"}}, nil},
+		{"neither", []model.Node{{ID: "node-sh", Name: "[team-a]-mirror-shanghai"}}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

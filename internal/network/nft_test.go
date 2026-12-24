@@ -58,7 +58,7 @@ func TestNormalizeNFTPlanDefaultsAndDedupes(t *testing.T) {
 // Without this a policy-drop input chain silently kills IPv6 neighbour
 // discovery and router advertisements: the five SLAAC nodes lose their global
 // address and default route when the RA lifetime runs out, and ping dies on
-// every node. Grammar checked read-only with `nft -c -f -` on dmit-3
+// every node. Grammar checked read-only with `nft -c -f -` on door-3
 // (Debian 12, nftables v1.0.6) on 2026-09-04: rc 0, no stderr.
 func TestGenerateNFTPlanAcceptsFixedICMPControlSet(t *testing.T) {
 	plan, err := GenerateNFTPlan(NFTPlan{

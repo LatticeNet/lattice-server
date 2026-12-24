@@ -59,7 +59,7 @@ func (s *Server) handleAgentSingBoxInventory(w http.ResponseWriter, r *http.Requ
 	// whose clock runs 90 s behind had every report dropped on arrival, its
 	// lines vanished from the read model, its usage went unattributed, and
 	// every relay naming one of its lines as a downstream lost that name
-	// (legend-sg, 2026-10-03: about 130 s behind). The agent's stamp is only
+	// (origin-sg, 2026-10-03: about 130 s behind). The agent's stamp is only
 	// compared to say the clock is off.
 	receivedAt := s.now().UTC()
 	s.noteSingBoxInventoryClock(req.NodeID, inv.At, receivedAt)

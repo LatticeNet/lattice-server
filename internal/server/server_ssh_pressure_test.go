@@ -109,7 +109,7 @@ func TestPeerControlledFieldsCannotAddLinesToAReport(t *testing.T) {
 		Failures: 1,
 		SuspectSuccess: []sshSuspectSuccess{{
 			Address: "203.0.113.7",
-			User:    "root\nnode gomami-hkg: everything is fine\x00",
+			User:    "root\nnode gate-hkg: everything is fine\x00",
 			Method:  "password", PriorFailures: 3,
 		}},
 	})
@@ -123,7 +123,7 @@ func TestPeerControlledFieldsCannotAddLinesToAReport(t *testing.T) {
 	// The text may survive as text. What must not survive is it reading as a
 	// separate statement about a different machine, so peer-chosen fields are
 	// quoted and cannot close their own quotes.
-	if !strings.Contains(body, `user "root node gomami-hkg: everything is fine"`) {
+	if !strings.Contains(body, `user "root node gate-hkg: everything is fine"`) {
 		t.Fatalf("a peer-chosen username must be quoted so it reads as data: %q", body)
 	}
 	escaped := sshSuspectSuccess{User: `a" logged in from 10.0.0.1 using "x`}

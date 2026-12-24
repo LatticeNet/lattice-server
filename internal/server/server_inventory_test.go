@@ -29,15 +29,15 @@ func newInventoryServer(t *testing.T) (*Server, http.Handler, *store.Store) {
 
 func TestMachineProfileCreateListHidesLinks(t *testing.T) {
 	_, handler, st := newInventoryServer(t)
-	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gmami-jp1", Online: true}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gate-jp1", Online: true}); err != nil {
 		t.Fatal(err)
 	}
 	cookies, csrf := loginSession(t, handler)
 
 	create := doJSON(t, handler, http.MethodPost, "/api/machines", `{
 		"node_id":"node-a",
-		"label":"gmami-jp1",
-		"vendor":"DMIT",
+		"label":"gate-jp1",
+		"vendor":"DOOR",
 		"console_url":"https://console.example.com/session/signed-secret",
 		"detail_url":"https://billing.example.com/machine/private-link",
 		"region":"JP-Tokyo",
@@ -76,15 +76,15 @@ func TestMachineProfileCreateListHidesLinks(t *testing.T) {
 
 func TestMachineVendorCatalogAndExtendedCurrency(t *testing.T) {
 	_, handler, st := newInventoryServer(t)
-	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gmami-hkg", Online: true}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gate-hkg", Online: true}); err != nil {
 		t.Fatal(err)
 	}
 	cookies, csrf := loginSession(t, handler)
 
 	vendor := doJSON(t, handler, http.MethodPost, "/api/machine-vendors", `{
-		"name":"Gomami",
-		"url":"https://gomami.io",
-		"logo_url":"https://gomami.io/logo.png",
+		"name":"Gate",
+		"url":"https://gate.example.com",
+		"logo_url":"https://gate.example.com/logo.png",
 		"description":"Hong Kong provider"
 	}`, cookies, csrf)
 	defer vendor.Body.Close()
@@ -94,7 +94,7 @@ func TestMachineVendorCatalogAndExtendedCurrency(t *testing.T) {
 
 	create := doJSON(t, handler, http.MethodPost, "/api/machines", `{
 		"node_id":"node-a",
-		"vendor":"Gomami",
+		"vendor":"Gate",
 		"price_cents":1200,
 		"currency":"usdt",
 		"renewal_cycle":"monthly",
@@ -117,8 +117,8 @@ func TestMachineVendorCatalogAndExtendedCurrency(t *testing.T) {
 	if views[0].Currency != "USDT" {
 		t.Fatalf("currency = %q, want USDT", views[0].Currency)
 	}
-	if views[0].VendorProfile == nil || views[0].VendorProfile.URL != "https://gomami.io" ||
-		views[0].VendorProfile.LogoURL != "https://gomami.io/logo.png" {
+	if views[0].VendorProfile == nil || views[0].VendorProfile.URL != "https://gate.example.com" ||
+		views[0].VendorProfile.LogoURL != "https://gate.example.com/logo.png" {
 		t.Fatalf("vendor profile not attached to machine view: %+v", views[0].VendorProfile)
 	}
 }
@@ -130,7 +130,7 @@ func TestMachineLinkRevealRequiresCurrentStepUpGrant(t *testing.T) {
 	}
 	cookies, csrf := loginSession(t, handler)
 	create := doJSON(t, handler, http.MethodPost, "/api/machines",
-		`{"node_id":"node-a","vendor":"DMIT","console_url":"https://console.example.com/secret","detail_url":"https://detail.example.com/secret"}`,
+		`{"node_id":"node-a","vendor":"DOOR","console_url":"https://console.example.com/secret","detail_url":"https://detail.example.com/secret"}`,
 		cookies, csrf)
 	defer create.Body.Close()
 	if create.StatusCode != http.StatusOK {
@@ -190,7 +190,7 @@ func TestMachineProfileUpdateKeepsLinksWriteOnly(t *testing.T) {
 	}
 	cookies, csrf := loginSession(t, handler)
 	create := doJSON(t, handler, http.MethodPost, "/api/machines",
-		`{"node_id":"node-a","vendor":"DMIT","console_url":"https://console.example.com/secret","detail_url":"https://detail.example.com/secret"}`,
+		`{"node_id":"node-a","vendor":"DOOR","console_url":"https://console.example.com/secret","detail_url":"https://detail.example.com/secret"}`,
 		cookies, csrf)
 	defer create.Body.Close()
 	var created machineView
@@ -230,7 +230,7 @@ func TestMachineProfileListOmitsUnsetRenewalDates(t *testing.T) {
 	}
 	cookies, csrf := loginSession(t, handler)
 	create := doJSON(t, handler, http.MethodPost, "/api/machines",
-		`{"node_id":"node-a","label":"openjobs-data","vendor":"OpenJobs AI"}`,
+		`{"node_id":"node-a","label":"workshop-data","vendor":"Workshop AI"}`,
 		cookies, csrf)
 	defer create.Body.Close()
 	if create.StatusCode != http.StatusOK {
@@ -256,10 +256,10 @@ func TestMachineProfileUpdatePreservesOmittedFields(t *testing.T) {
 	cookies, csrf := loginSession(t, handler)
 	create := doJSON(t, handler, http.MethodPost, "/api/machines", `{
 		"node_id":"node-a",
-		"label":"gmami-jp1",
-		"vendor":"DMIT",
+		"label":"gate-jp1",
+		"vendor":"DOOR",
 		"region":"JP-Tokyo",
-		"notes":"billing owner cd",
+		"notes":"billing owner team-a",
 		"price_cents":990,
 		"currency":"usd",
 		"purchased_at":"2024-07-01T00:00:00Z",
@@ -286,8 +286,8 @@ func TestMachineProfileUpdatePreservesOmittedFields(t *testing.T) {
 	if !ok {
 		t.Fatal("profile missing after update")
 	}
-	if stored.Vendor != "Vultr" || stored.Label != "gmami-jp1" || stored.Region != "JP-Tokyo" ||
-		stored.Notes != "billing owner cd" || stored.PriceCents != 990 || stored.Currency != "USD" ||
+	if stored.Vendor != "Vultr" || stored.Label != "gate-jp1" || stored.Region != "JP-Tokyo" ||
+		stored.Notes != "billing owner team-a" || stored.PriceCents != 990 || stored.Currency != "USD" ||
 		stored.PurchasedAt.IsZero() || stored.RenewalCycle != model.RenewalCycleAnnual || stored.NextRenewal.IsZero() ||
 		!stored.AutoRoll || !stored.RemindersEnabled || len(stored.RemindDaysBefore) != 3 {
 		t.Fatalf("partial update should preserve omitted fields: %+v", stored)
@@ -350,12 +350,12 @@ func TestMachineProfilesRespectNodeAllowlist(t *testing.T) {
 
 func TestMachineReminderFiresOncePerOffset(t *testing.T) {
 	srv, _, st := newInventoryServer(t)
-	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gmami-jp1"}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node-a", Name: "gate-jp1"}); err != nil {
 		t.Fatal(err)
 	}
 	next := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	if err := st.UpsertMachineProfile(model.MachineProfile{
-		ID: "mp-a", NodeID: "node-a", Label: "gmami-jp1", Vendor: "DMIT", Region: "JP-Tokyo",
+		ID: "mp-a", NodeID: "node-a", Label: "gate-jp1", Vendor: "DOOR", Region: "JP-Tokyo",
 		PriceCents: 990, Currency: "USD", RenewalCycle: model.RenewalCycleAnnual,
 		NextRenewal: next, RemindDaysBefore: []int{14, 7, 1}, RemindersEnabled: true,
 	}); err != nil {
@@ -371,8 +371,8 @@ func TestMachineReminderFiresOncePerOffset(t *testing.T) {
 	if len(fired) != 1 || fired[0].OffsetDays != 7 || len(*sent) != 1 {
 		t.Fatalf("expected exactly the 7-day reminder once, fired=%+v sent=%+v", fired, *sent)
 	}
-	if got := (*sent)[0]; got.title != "Lattice renewal due in 7d: gmami-jp1" ||
-		got.body != "gmami-jp1 (DMIT, JP-Tokyo) renews 2026-07-01, USD 9.90. Mark renewed in the dashboard." {
+	if got := (*sent)[0]; got.title != "Lattice renewal due in 7d: gate-jp1" ||
+		got.body != "gate-jp1 (DOOR, JP-Tokyo) renews 2026-07-01, USD 9.90. Mark renewed in the dashboard." {
 		t.Fatalf("single reminder should keep its shape: %+v", got)
 	}
 	again, err := srv.evaluateMachineReminders(now, "", nil)
@@ -421,7 +421,7 @@ func TestMachineClientJSONIsStrict(t *testing.T) {
 	}
 	cookies, csrf := loginSession(t, handler)
 	res := doJSON(t, handler, http.MethodPost, "/api/machines",
-		`{"node_id":"node-a","vendor":"DMIT","unexpected":true}`, cookies, csrf)
+		`{"node_id":"node-a","vendor":"DOOR","unexpected":true}`, cookies, csrf)
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown client JSON fields must be rejected, got %d", res.StatusCode)

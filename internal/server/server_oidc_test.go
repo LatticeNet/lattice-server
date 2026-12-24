@@ -756,13 +756,13 @@ func TestPendingSSOSecondFactorCancel(t *testing.T) {
 
 func TestMaskSSOIdentity(t *testing.T) {
 	email := map[string]string{
-		"twofa@example.com":     "t***a@example.com",
-		"lidongguinb@gmail.com": "l***b@gmail.com",
-		"ab@example.com":        "a***@example.com",
-		"a@example.com":         "***@example.com",
-		"not-an-email":          "***mail",
-		"@example.com":          "***",
-		"":                      "",
+		"twofa@example.com":   "t***a@example.com",
+		"lookupb@example.com": "l***b@example.com",
+		"ab@example.com":      "a***@example.com",
+		"a@example.com":       "***@example.com",
+		"not-an-email":        "***mail",
+		"@example.com":        "***",
+		"":                    "",
 	}
 	for in, want := range email {
 		if got := maskSSOEmail(in); got != want {

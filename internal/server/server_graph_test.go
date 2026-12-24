@@ -38,7 +38,7 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	}
 	h := srv.Handler()
 	cookies, csrf := loginSession(t, h)
-	nodeToken := enrollNamedNodeToken(t, h, cookies, csrf, "node-jp", "gomami-jp")
+	nodeToken := enrollNamedNodeToken(t, h, cookies, csrf, "node-jp", "gate-jp")
 
 	// Agent posts a sockmem batch with valid bearer token.
 	batch := model.FactBatch{
@@ -48,7 +48,7 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 		Hash:      "e2e-hash-1",
 		TTLSec:    120,
 		Entities: []model.GraphEntity{
-			{ID: "listener:node-jp/udp/37443", Kind: "listener", Name: "sing-box :37443", Scope: "metix"},
+			{ID: "listener:node-jp/udp/37443", Kind: "listener", Name: "sing-box :37443", Scope: "team-b"},
 		},
 		Edges: []model.GraphEdge{
 			{From: "listener:node-jp/udp/37443", To: "node:node-jp", Rel: "runs_on"},
@@ -180,7 +180,7 @@ func TestServerGraphRoutesEndToEnd(t *testing.T) {
 	if err := st.UpsertMachineProfile(model.MachineProfile{
 		ID:           "machine_jp_cost",
 		NodeID:       "node-jp",
-		Vendor:       "Gomami",
+		Vendor:       "Gate",
 		PriceCents:   2900,
 		Currency:     "USD",
 		RenewalCycle: "monthly",

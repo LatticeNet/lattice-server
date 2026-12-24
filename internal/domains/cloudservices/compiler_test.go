@@ -26,7 +26,7 @@ func TestCompileQuadletBindsToWireGuardByDefaultAndRejectsControlChars(t *testin
 		Image:       "ghcr.io/dani-garcia/vaultwarden:1.32.0",
 		ListenPort:  8080,
 		ListenProto: "tcp",
-		EnvVars:     map[string]string{"DOMAIN": "https://vw.roobli.org"},
+		EnvVars:     map[string]string{"DOMAIN": "https://vw.example.org"},
 		MemoryMaxMB: 512,
 	}, "10.66.0.14/24")
 	if err != nil {
@@ -58,7 +58,7 @@ func TestCompileCaddyTailscaleAndWGValidation(t *testing.T) {
 	caddy := CompileCaddyIngressFragment([]model.PublishedRoute{
 		{
 			ID:          "rt_01j9z2k4m8n6p4q2",
-			Hostname:    "vw.roobli.org",
+			Hostname:    "vw.example.org",
 			IngressMode: model.IngressModeDirect,
 			OriginRef:   "http://10.66.0.14:8080",
 			AuthPolicy:  "passkey_session",
@@ -66,15 +66,15 @@ func TestCompileCaddyTailscaleAndWGValidation(t *testing.T) {
 		},
 		{
 			ID:        "rt_injected",
-			Hostname:  "evil.roobli.org {\n respond 200",
+			Hostname:  "evil.example.org {\n respond 200",
 			OriginRef: "127.0.0.1:8080",
 			Enabled:   true,
 		},
 	})
-	if !strings.Contains(caddy, "vw.roobli.org") || !strings.Contains(caddy, "reverse_proxy http://10.66.0.14:8080") {
+	if !strings.Contains(caddy, "vw.example.org") || !strings.Contains(caddy, "reverse_proxy http://10.66.0.14:8080") {
 		t.Fatalf("unexpected caddy fragment:\n%s", caddy)
 	}
-	if strings.Contains(caddy, "evil.roobli.org") {
+	if strings.Contains(caddy, "evil.example.org") {
 		t.Fatalf("injected route should have been rejected:\n%s", caddy)
 	}
 
@@ -87,7 +87,7 @@ func TestCompileCaddyTailscaleAndWGValidation(t *testing.T) {
 		Name:      "MacBook Pro",
 		PublicKey: testWGKey(t),
 		Address:   "10.66.99.2/32",
-	}, testWGKey(t), testWGKey(t), "vpn.roobli.org:51820", []string{"1.1.1.1"})
+	}, testWGKey(t), testWGKey(t), "vpn.example.org:51820", []string{"1.1.1.1"})
 	if err != nil || !strings.Contains(cfg, "Address = 10.66.99.2/32") {
 		t.Fatalf("CompileClientWGConfig failed: err=%v cfg=%s", err, cfg)
 	}

@@ -53,7 +53,7 @@ func detectDuplicateNodes(nodes []model.Node) []duplicateGroup {
 		// hostname, its address, its agent identity and often its hardware
 		// fingerprint all at once, so none of the signals below fire. The name
 		// is the only thing that survives, because an operator types it. That
-		// is exactly how [cd]-xuezhang-ca-NAT came to exist twice on
+		// is exactly how [team-a]-worker-ca-NAT came to exist twice on
 		// 2026-08-20, with one record silently never reporting again.
 		//
 		// A disabled node still holds its name, and reusing the name of a

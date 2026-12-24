@@ -68,7 +68,7 @@ func (s *Server) usageIngest(ctx *usageAttributionContext, snapshot, previous mo
 	namedDelta := diffTrafficCounters(snapshot.UserTraffic, previous.UserTraffic, hadPrevious, reset)
 	nodeLines := ctx.byNodeTag[snapshot.NodeID]
 
-	// Outbound-only fallback for multi-exit relay hubs (e.g. Metix relays where
+	// Outbound-only fallback for multi-exit relay hubs (e.g. Team-B relays where
 	// experimental.v2ray_api.stats.inbounds still lists retired inbound tags so
 	// InboundTraffic is empty, while OutboundTraffic carries every relayed and
 	// direct egress byte). When the node owns exactly one discovered line and

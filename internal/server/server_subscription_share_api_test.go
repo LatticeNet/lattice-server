@@ -138,7 +138,7 @@ func postShare(t *testing.T, s *Server, body string) *httptest.ResponseRecorder 
 // place the operator can be told.
 func TestCreatingAShareForAMissingProxyUserIsRefused(t *testing.T) {
 	s, st := newShareTestServer(t)
-	rec := postShare(t, s, `{"slug":"openjobs-mobile","source":{"kind":"core.proxy_user","proxy_user_id":"openjobs-mobile-team"}}`)
+	rec := postShare(t, s, `{"slug":"workshop-mobile","source":{"kind":"core.proxy_user","proxy_user_id":"workshop-mobile-team"}}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("create returned %d, want 400: %s", rec.Code, rec.Body.String())
 	}
@@ -149,7 +149,7 @@ func TestCreatingAShareForAMissingProxyUserIsRefused(t *testing.T) {
 	if reply.Error.Code != model.APIErrorBadRequest {
 		t.Fatalf("error code %q, want %q", reply.Error.Code, model.APIErrorBadRequest)
 	}
-	if reply.Error.Message != "proxy user openjobs-mobile-team does not exist" {
+	if reply.Error.Message != "proxy user workshop-mobile-team does not exist" {
 		t.Fatalf("error message %q", reply.Error.Message)
 	}
 	if shares := st.SubscriptionShares(); len(shares) != 0 {

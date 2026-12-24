@@ -30,8 +30,8 @@ func TestGeoRoutingCreateListPlanDelete(t *testing.T) {
 	cookies, csrf := loginSession(t, handler)
 
 	create := doJSON(t, handler, http.MethodPost, "/api/geo-routing", `{
-		"name":"roobli dns",
-		"hostname":"dns.roobli.org",
+		"name":"example dns",
+		"hostname":"dns.example.org",
 		"node_ids":["eu1","as1","na1"],
 		"dns_node_ids":["eu1"]
 	}`, cookies, csrf)
@@ -98,7 +98,7 @@ func TestGeoRoutingAdminOnlyPATCanWriteButNotRead(t *testing.T) {
 
 	create := doBearerJSON(t, handler, http.MethodPost, "/api/geo-routing", `{
 		"name":"admin only",
-		"hostname":"geo.roobli.org",
+		"hostname":"geo.example.org",
 		"node_ids":["eu1"],
 		"dns_node_ids":["eu1"]
 	}`, token)
@@ -119,12 +119,12 @@ func TestGeoRoutingValidation(t *testing.T) {
 	seedGeoNode(t, st, "eu1", "192.0.2.1", 50, 8)
 	cookies, csrf := loginSession(t, handler)
 	bad := []string{
-		`{"hostname":"dns.roobli.org","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,             // no name
-		`{"name":"x","hostname":"bad host","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,        // bad hostname
-		`{"name":"x","hostname":"dns.roobli.org","node_ids":["nope"],"dns_node_ids":["eu1"]}`, // missing node
-		`{"name":"x","hostname":"dns.roobli.org","node_ids":["eu1"],"dns_node_ids":[]}`,       // no dns node
-		`{"name":"x","hostname":"dns.roobli.org","strategy":"weird","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,
-		`{"name":"x","hostname":"dns.roobli.org","node_ids":["eu1"],"dns_node_ids":["eu1"],"geoip_db_path":"relative/path"}`,
+		`{"hostname":"dns.example.org","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,             // no name
+		`{"name":"x","hostname":"bad host","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,         // bad hostname
+		`{"name":"x","hostname":"dns.example.org","node_ids":["nope"],"dns_node_ids":["eu1"]}`, // missing node
+		`{"name":"x","hostname":"dns.example.org","node_ids":["eu1"],"dns_node_ids":[]}`,       // no dns node
+		`{"name":"x","hostname":"dns.example.org","strategy":"weird","node_ids":["eu1"],"dns_node_ids":["eu1"]}`,
+		`{"name":"x","hostname":"dns.example.org","node_ids":["eu1"],"dns_node_ids":["eu1"],"geoip_db_path":"relative/path"}`,
 	}
 	for i, body := range bad {
 		res := doJSON(t, handler, http.MethodPost, "/api/geo-routing", body, cookies, csrf)
@@ -137,10 +137,10 @@ func TestGeoRoutingValidation(t *testing.T) {
 
 func TestTouchGeoRoutingsForNodeFlagsDependents(t *testing.T) {
 	srv, _, st := newInventoryServer(t)
-	if err := st.UpsertGeoRouting(model.GeoRouting{ID: "gr1", Name: "x", Hostname: "dns.roobli.org", NodeIDs: []string{"eu1"}, DNSNodeIDs: []string{"eu1"}, Status: "configured"}); err != nil {
+	if err := st.UpsertGeoRouting(model.GeoRouting{ID: "gr1", Name: "x", Hostname: "dns.example.org", NodeIDs: []string{"eu1"}, DNSNodeIDs: []string{"eu1"}, Status: "configured"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertGeoRouting(model.GeoRouting{ID: "gr2", Name: "y", Hostname: "x.roobli.org", NodeIDs: []string{"as1"}, DNSNodeIDs: []string{"as1"}, Status: "configured"}); err != nil {
+	if err := st.UpsertGeoRouting(model.GeoRouting{ID: "gr2", Name: "y", Hostname: "x.example.org", NodeIDs: []string{"as1"}, DNSNodeIDs: []string{"as1"}, Status: "configured"}); err != nil {
 		t.Fatal(err)
 	}
 	srv.touchGeoRoutingsForNode("eu1")

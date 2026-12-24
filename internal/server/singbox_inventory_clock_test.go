@@ -13,7 +13,7 @@ import (
 // A node whose clock runs behind the control plane by more than
 // nodeOfflineThreshold used to have every inventory dropped on arrival:
 // liveSingBoxInventories judged freshness by the agent's own stamp, so the
-// node's lines never reached the read model (legend-sg, about 130 s behind,
+// node's lines never reached the read model (origin-sg, about 130 s behind,
 // 2026-10-03). The inventory now carries the time it arrived.
 func TestALaggingNodeClockKeepsItsLinesInTheReadModel(t *testing.T) {
 	f := openIngestFixture(t, t.TempDir())

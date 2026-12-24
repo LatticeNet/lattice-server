@@ -53,9 +53,9 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 	handler := srv.Handler()
 	cookies, csrf := loginSession(t, handler)
 
-	// 1. Enroll a bracketed legacy node ID (`[cd]-Legend-sg`).
+	// 1. Enroll a bracketed legacy node ID (`[team-a]-Origin-sg`).
 	res := doJSON(t, handler, http.MethodPost, "/api/nodes/enroll-token",
-		`{"node_id":"[cd]-Legend-sg","name":"[cd]-Legend-sg","role":"relay"}`, cookies, csrf)
+		`{"node_id":"[team-a]-Origin-sg","name":"[team-a]-Origin-sg","role":"relay"}`, cookies, csrf)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("enroll bracketed node: %d", res.StatusCode)
 	}
@@ -94,7 +94,7 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 	rekeyBody := decodeBody[struct {
 		Remapped map[string]string `json:"remapped"`
 	}](t, rekeyRes)
-	canonID := rekeyBody.Remapped["[cd]-Legend-sg"]
+	canonID := rekeyBody.Remapped["[team-a]-Origin-sg"]
 	if !sdkid.ValidNodeID(canonID) {
 		t.Fatalf("expected canonical node_* ID, got %q", canonID)
 	}
@@ -109,8 +109,8 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 		t.Fatalf("expected 100%% graph parity after rekey, got %+v", gSumAfter)
 	}
 
-	// Legacy agent still authenticating with old ID `[cd]-Legend-sg` succeeds and learns CanonicalNodeID!
-	cfgRec := doAgentRaw(t, handler, http.MethodGet, "/api/agent/config?node_id=%5Bcd%5D-Legend-sg", "", enrolled.Token)
+	// Legacy agent still authenticating with old ID `[team-a]-Origin-sg` succeeds and learns CanonicalNodeID!
+	cfgRec := doAgentRaw(t, handler, http.MethodGet, "/api/agent/config?node_id=%5Bteam-a%5D-Origin-sg", "", enrolled.Token)
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("agent config via legacy alias failed: %d (%s)", cfgRec.Code, cfgRec.Body.String())
 	}
@@ -207,7 +207,7 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 		t.Fatal("correlation timeline must strip raw ChangeSet script")
 	}
 
-	// 4. Witness maintenance lease signature verification + Declared Expiry (`roobli.org`) + `CHY->CNY` renewal receipt.
+	// 4. Witness maintenance lease signature verification + Declared Expiry (`example.org`) + `CHY->CNY` renewal receipt.
 	leaseRes := doJSON(t, handler, http.MethodPost, "/api/notify/witness/maintenance-lease",
 		`{"duration_minutes":20,"reason":"v3 cutover"}`, cookies, csrf)
 	if leaseRes.StatusCode != http.StatusOK {
@@ -225,7 +225,7 @@ func TestSovereignV3RekeyGraphParityOnlineBackupAndAutomationTokenFence(t *testi
 	}
 
 	declRes := doJSON(t, handler, http.MethodPost, "/api/inventory/declared-expiries",
-		`{"category":"domain","name":"roobli.org","vendor":"Cloudflare","expires_at":"2027-01-15T00:00:00Z"}`,
+		`{"category":"domain","name":"example.org","vendor":"Cloudflare","expires_at":"2027-01-15T00:00:00Z"}`,
 		cookies, csrf)
 	if declRes.StatusCode != http.StatusOK {
 		t.Fatalf("declared expiry create: %d", declRes.StatusCode)

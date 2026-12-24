@@ -3189,7 +3189,7 @@ func (s *Server) handleEnrollNode(w http.ResponseWriter, r *http.Request, p prin
 	// The failure this closes: a rebuilt machine gets re-enrolled as a NEW
 	// record beside the old one, which then never reports again. Every count,
 	// list and bulk action afterwards quietly means something other than what
-	// the operator reads. It happened to [cd]-xuezhang-ca-NAT on 2026-08-20.
+	// the operator reads. It happened to [team-a]-worker-ca-NAT on 2026-08-20.
 	if conflict := s.nodeNameConflict(req.NodeID, req.Name); conflict != nil && !req.AllowDuplicateName {
 		writeJSON(w, http.StatusConflict, conflict)
 		return
@@ -8095,7 +8095,7 @@ func applyScriptForWithServer(approval model.Approval, serverURL string) string 
 	default:
 		// The task runner narrows PATH to /usr/bin:/bin:/usr/local/bin, which
 		// has no sbin directory, so a bare `nft` is "command not found" on a
-		// node whose /usr/sbin is not merged into /usr/bin (legend-sg,
+		// node whose /usr/sbin is not merged into /usr/bin (origin-sg,
 		// nftables 1.0.6, 2026-09-04). Widen it here rather than spelling
 		// out one path: the sshguard package hard-codes /usr/sbin/nft, and
 		// the watchdog's `sh -c` child needs the same PATH.

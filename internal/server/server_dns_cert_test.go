@@ -58,7 +58,7 @@ func TestDNSMeasureCertCreatesOneTLSCheckPerListener(t *testing.T) {
 	typed := time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)
 
 	// The operator already watches one of the endpoints by hand.
-	code, body := postBody(t, handler, "/api/monitors", `{"name":"doh by hand","type":"tls","target":"DNS.roobli.org:2053"}`, cookies, csrf)
+	code, body := postBody(t, handler, "/api/monitors", `{"name":"doh by hand","type":"tls","target":"DNS.example.org:2053"}`, cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("hand-made tls check: %d %s", code, body)
 	}
@@ -72,7 +72,7 @@ func TestDNSMeasureCertCreatesOneTLSCheckPerListener(t *testing.T) {
 		t.Fatalf("want one check created and the hand-made one linked, got created %v linked %v", got.Created, got.Linked)
 	}
 	created, ok := st.Monitor(got.Created[0])
-	if !ok || created.Target != "dns.roobli.org:8443" || created.ManagedBy != "" || created.CheckDefinitionID != "" ||
+	if !ok || created.Target != "dns.example.org:8443" || created.ManagedBy != "" || created.CheckDefinitionID != "" ||
 		created.AssignAll || len(created.NodeIDs) != 0 || !created.Enabled || created.ThresholdDays != tlsMonitorDefaultThresholdDays ||
 		!strings.Contains(created.Name, "operator dnsproxy") {
 		t.Fatalf("the created check is an ordinary tls check named after the deployment: %+v", created)
@@ -243,7 +243,7 @@ func TestDNSMeasureCertNeedsAHostname(t *testing.T) {
 	if n := len(tlsMonitorsOf(st)); n != 0 {
 		t.Fatalf("a refused measure created %d checks", n)
 	}
-	address := strings.Replace(externalDNSBody, `"hostname":"dns.roobli.org"`, `"hostname":"203.0.113.5"`, 1)
+	address := strings.Replace(externalDNSBody, `"hostname":"dns.example.org"`, `"hostname":"203.0.113.5"`, 1)
 	code, body := postBody(t, handler, "/api/dns/deployments", address, cookies, csrf)
 	if refusal := apiErrorOf(t, body); code != http.StatusBadRequest || refusal.Field != "hostname" {
 		t.Fatalf("an external engine with an address for a hostname = %d %s, want 400 on hostname", code, body)

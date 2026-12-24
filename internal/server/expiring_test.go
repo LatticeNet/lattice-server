@@ -19,9 +19,9 @@ func seedExpiring(t *testing.T, srv *Server, st *store.Store) {
 	t.Helper()
 	mustUpsertNodes(t, st, "node-a", "node-b")
 	mustUpsertProfiles(t, st,
-		model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "openjobs-vpn-dmit-1", Vendor: "DMIT", Region: "LAX", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7, 1}, RemindersEnabled: true, PriceCents: 500, Currency: "USD"},
-		model.MachineProfile{ID: "mp-b", NodeID: "node-b", Label: "legend-sg", NextRenewal: day(2026, 9, 20), AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly, RemindDaysBefore: []int{7}, RemindersEnabled: true, PriceCents: 1250, Currency: "USD"},
-		model.MachineProfile{ID: "mp-c", NodeID: "node-b", Label: "cd-xuezhang-jp-nat", Vendor: "Xuezhang", Region: "Tokyo", NextRenewal: day(2026, 9, 25), PriceCents: 3000, Currency: "CNY"},
+		model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "workshop-vpn-door-1", Vendor: "DOOR", Region: "LAX", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7, 1}, RemindersEnabled: true, PriceCents: 500, Currency: "USD"},
+		model.MachineProfile{ID: "mp-b", NodeID: "node-b", Label: "origin-sg", NextRenewal: day(2026, 9, 20), AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly, RemindDaysBefore: []int{7}, RemindersEnabled: true, PriceCents: 1250, Currency: "USD"},
+		model.MachineProfile{ID: "mp-c", NodeID: "node-b", Label: "team-a-worker-jp-nat", Vendor: "Worker", Region: "Tokyo", NextRenewal: day(2026, 9, 25), PriceCents: 3000, Currency: "CNY"},
 		model.MachineProfile{ID: "mp-d", NodeID: "node-a", Label: "far-away", NextRenewal: day(2027, 3, 1)},
 		model.MachineProfile{ID: "mp-e", NodeID: "node-b", Label: "undated"},
 	)
@@ -104,13 +104,13 @@ func TestExpiringListsEveryKindInDateOrder(t *testing.T) {
 	if out.WithinDays != 60 || out.HiddenKinds == nil || len(out.HiddenKinds) != 0 || !out.GeneratedAt.Equal(now) {
 		t.Fatalf("envelope: within=%d hidden_kinds=%v generated_at=%v", out.WithinDays, out.HiddenKinds, out.GeneratedAt)
 	}
-	overdue, alice, dmit, cert, auto := out.Items[0], out.Items[1], out.Items[2], out.Items[3], out.Items[4]
-	if overdue.Title != "cd-xuezhang-jp-nat" || overdue.Subtitle != "Xuezhang · Tokyo" || overdue.CostCents != 3000 || overdue.Currency != "CNY" ||
+	overdue, alice, door, cert, auto := out.Items[0], out.Items[1], out.Items[2], out.Items[3], out.Items[4]
+	if overdue.Title != "team-a-worker-jp-nat" || overdue.Subtitle != "Worker · Tokyo" || overdue.CostCents != 3000 || overdue.Currency != "CNY" ||
 		overdue.Reminder == nil || overdue.Reminder.Enabled || overdue.Reminder.NextOffsetDays != nil {
 		t.Fatalf("overdue machine row: %+v", overdue)
 	}
-	if dmit.Reminder == nil || !dmit.Reminder.Enabled || dmit.Reminder.NextOffsetDays == nil || *dmit.Reminder.NextOffsetDays != 7 || !dmit.DueAt.Equal(day(2026, 10, 6)) {
-		t.Fatalf("reminded machine row: %+v %+v", dmit, dmit.Reminder)
+	if door.Reminder == nil || !door.Reminder.Enabled || door.Reminder.NextOffsetDays == nil || *door.Reminder.NextOffsetDays != 7 || !door.DueAt.Equal(day(2026, 10, 6)) {
+		t.Fatalf("reminded machine row: %+v %+v", door, door.Reminder)
 	}
 	// The auto_roll machine reads at its rolled date before the scheduler writes it.
 	if !auto.DueAt.Equal(day(2026, 10, 20)) || auto.Reminder.NextOffsetDays == nil || *auto.Reminder.NextOffsetDays != 7 {
@@ -316,8 +316,8 @@ func TestExpiringSubtitlesAreDataAndUsersCarryQuota(t *testing.T) {
 		got[id] = r
 	}
 	want := map[string]row{
-		"mp-a":          {subtitle: "DMIT · LAX"},
-		"mp-c":          {subtitle: "Xuezhang · Tokyo"},
+		"mp-a":          {subtitle: "DOOR · LAX"},
+		"mp-c":          {subtitle: "Worker · Tokyo"},
 		"mp-b":          {},
 		"vpnuser_alice": {subtitle: "Alice"},
 		"vpnuser_life":  {subtitle: "Life", used: 20_500, quota: 50_000, hasUsed: true, hasQuota: true},

@@ -73,7 +73,7 @@ func TestDerivePostureReadsTheNodeNotTheApproval(t *testing.T) {
 
 func hardeningOnlyProfile(keyObserved bool) Profile {
 	return Profile{
-		NodeID: "dmit-2", KeepLegacyPort: true,
+		NodeID: "door-2", KeepLegacyPort: true,
 		Hardening:         DefaultHardening(),
 		KeyAccessObserved: keyObserved,
 		ConfirmWindowSec:  900,
@@ -90,7 +90,7 @@ func TestHardeningOnlyArmIsDurableWhenTheNodeShowsAKey(t *testing.T) {
 	if !p.Durable() {
 		t.Fatal("no firewall plus an observed key is the durable shape")
 	}
-	plan, err := RenderArmPlan(p, "DMIT 2")
+	plan, err := RenderArmPlan(p, "DOOR 2")
 	if err != nil {
 		t.Fatal(err)
 	}

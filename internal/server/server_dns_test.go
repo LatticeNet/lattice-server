@@ -601,7 +601,7 @@ func TestDNSPublishUsesDDNSProviderAndRecordsStatus(t *testing.T) {
 	create := doJSON(t, handler, http.MethodPost, "/api/dns/deployments", `{
 		"name":"private dns",
 		"node_id":"n1",
-		"hostname":"gmami-jp1.dns.roobli.org",
+		"hostname":"gate-jp1.dns.example.org",
 		"cf_api_token":"super-secret-dns-token",
 		"publish_ipv4":true,
 		"publish_ipv6":true,
@@ -627,13 +627,13 @@ func TestDNSPublishUsesDDNSProviderAndRecordsStatus(t *testing.T) {
 		t.Fatalf("publish response leaked secret: %s", body.String())
 	}
 	if seen.Provider != model.DDNSProviderCloudflare || seen.CFAPIToken != "super-secret-dns-token" ||
-		len(seen.Domains) != 1 || seen.Domains[0] != "gmami-jp1.dns.roobli.org" || seen.TTL != 120 {
+		len(seen.Domains) != 1 || seen.Domains[0] != "gate-jp1.dns.example.org" || seen.TTL != 120 {
 		t.Fatalf("bad publish profile: %+v", seen)
 	}
 	if len(fp.records) != 2 {
 		t.Fatalf("expected A+AAAA publish records, got %+v", fp.records)
 	}
-	if fp.records[0].Name != "gmami-jp1.dns.roobli.org" || fp.records[0].TTL != 120 {
+	if fp.records[0].Name != "gate-jp1.dns.example.org" || fp.records[0].TTL != 120 {
 		t.Fatalf("bad record metadata: %+v", fp.records)
 	}
 	dep, ok := st.DNSDeployment(created.ID)
@@ -686,7 +686,7 @@ func TestDNSPublishReusesCloudflareDDNSProfileCredential(t *testing.T) {
 	create := doJSON(t, handler, http.MethodPost, "/api/dns/deployments", `{
 		"name":"private dns",
 		"node_id":"n1",
-		"hostname":"profile.dns.roobli.org",
+		"hostname":"profile.dns.example.org",
 		"ddns_profile_id":"ddns_cf",
 		"publish_ipv4":true,
 		"publish_ipv6":false,
@@ -706,7 +706,7 @@ func TestDNSPublishReusesCloudflareDDNSProfileCredential(t *testing.T) {
 	if publish.StatusCode != http.StatusOK {
 		t.Fatalf("publish with profile failed: %d", publish.StatusCode)
 	}
-	if seen.CFAPIToken != "shared-token" || seen.Domains[0] != "profile.dns.roobli.org" || seen.TTL != 60 || seen.MaxRetries != 3 {
+	if seen.CFAPIToken != "shared-token" || seen.Domains[0] != "profile.dns.example.org" || seen.TTL != 60 || seen.MaxRetries != 3 {
 		t.Fatalf("dns publish did not build the expected profile: %+v", seen)
 	}
 	if len(fp.records) != 1 || fp.records[0].Type != "A" || fp.records[0].IP != "203.0.113.88" {
@@ -733,7 +733,7 @@ func TestDNSPublishFailureIsAuditedAndRecorded(t *testing.T) {
 	create := doJSON(t, handler, http.MethodPost, "/api/dns/deployments", `{
 		"name":"private dns",
 		"node_id":"n1",
-		"hostname":"missing-ip.dns.roobli.org",
+		"hostname":"missing-ip.dns.example.org",
 		"cf_api_token":"super-secret-dns-token",
 		"publish_ipv4":true,
 		"publish_ipv6":false,
@@ -780,7 +780,7 @@ func TestDNSPublishRunsOnNodeIPChange(t *testing.T) {
 		EnableTCP:   true,
 		Exposure:    model.DNSExposureMesh,
 		Zones:       []model.DNSZone{{Suffix: ".", Mode: model.DNSZoneForward, Upstreams: []string{"1.1.1.1"}}},
-		Hostname:    "auto.dns.roobli.org",
+		Hostname:    "auto.dns.example.org",
 		PublishIPv4: true,
 		CFAPIToken:  "auto-token",
 		Status:      model.DNSStatusRunning,
@@ -791,7 +791,7 @@ func TestDNSPublishRunsOnNodeIPChange(t *testing.T) {
 	srv.maybeTriggerDDNS("n1", "203.0.113.1", "", "203.0.113.99", "")
 	select {
 	case rec := <-cap.ch:
-		if rec.Type != "A" || rec.Name != "auto.dns.roobli.org" || rec.IP != "203.0.113.99" {
+		if rec.Type != "A" || rec.Name != "auto.dns.example.org" || rec.IP != "203.0.113.99" {
 			t.Fatalf("unexpected auto publish record: %+v", rec)
 		}
 	case <-time.After(2 * time.Second):

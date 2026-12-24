@@ -9,7 +9,7 @@ import (
 
 // The task runner hands scripts PATH=/usr/bin:/bin:/usr/local/bin. On a node
 // whose sbin is not merged into /usr/bin, a bare `nft` is exit 127, which on
-// legend-sg (nftables 1.0.6) stopped the netguard canary at its first line.
+// origin-sg (nftables 1.0.6) stopped the netguard canary at its first line.
 func TestNFTApplyScriptsPutSbinOnPathBeforeTheFirstNFT(t *testing.T) {
 	const pathLine = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
 	cases := map[string]string{

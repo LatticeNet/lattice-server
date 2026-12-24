@@ -83,7 +83,7 @@ func TestMachineCreateDefaultsRemindersOn(t *testing.T) {
 		}
 		return view
 	}
-	dated := create(`{"node_id":"node-a","label":"openjobs-vpn-dmit-1","renewal_cycle":"monthly","next_renewal":"2026-10-06T00:00:00Z","price_cents":500,"currency":"USD"}`)
+	dated := create(`{"node_id":"node-a","label":"workshop-vpn-door-1","renewal_cycle":"monthly","next_renewal":"2026-10-06T00:00:00Z","price_cents":500,"currency":"USD"}`)
 	if !dated.RemindersEnabled || !reflect.DeepEqual(dated.RemindDaysBefore, []int{14, 7, 3, 1, 0}) {
 		t.Fatalf("dated profile should default to reminders on with 14,7,3,1,0: %+v", dated)
 	}
@@ -169,9 +169,9 @@ func TestRenewalRemindersArriveAsOneDigest(t *testing.T) {
 	serverClock(t, srv).set(now)
 	mustUpsertNodes(t, st, "node-a", "node-b", "node-c", "node-d")
 	mustUpsertProfiles(t, st,
-		model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "openjobs-vpn-dmit-1", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true, PriceCents: 500, Currency: "USD"},
-		model.MachineProfile{ID: "mp-b", NodeID: "node-b", Label: "cd-xuezhang-jp-nat", NextRenewal: day(2026, 9, 30), RemindDaysBefore: []int{1}, RemindersEnabled: true, PriceCents: 3000, Currency: "CNY"},
-		model.MachineProfile{ID: "mp-c", NodeID: "node-c", Label: "legend-sg", NextRenewal: day(2026, 10, 2), RemindDaysBefore: []int{3}, RemindersEnabled: true, PriceCents: 1250, Currency: "USD", AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly},
+		model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "workshop-vpn-door-1", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true, PriceCents: 500, Currency: "USD"},
+		model.MachineProfile{ID: "mp-b", NodeID: "node-b", Label: "team-a-worker-jp-nat", NextRenewal: day(2026, 9, 30), RemindDaysBefore: []int{1}, RemindersEnabled: true, PriceCents: 3000, Currency: "CNY"},
+		model.MachineProfile{ID: "mp-c", NodeID: "node-c", Label: "origin-sg", NextRenewal: day(2026, 10, 2), RemindDaysBefore: []int{3}, RemindersEnabled: true, PriceCents: 1250, Currency: "USD", AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly},
 		model.MachineProfile{ID: "mp-d", NodeID: "node-d", Label: "no-price", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true},
 	)
 	sent := captureRenewalNotifications(t, srv)
@@ -196,10 +196,10 @@ func TestRenewalRemindersArriveAsOneDigest(t *testing.T) {
 		t.Fatalf("digest title: %q", msg.title)
 	}
 	wantBody := strings.Join([]string{
-		"09-30  cd-xuezhang-jp-nat  in 1d  CNY 30.00",
-		"10-02  legend-sg  auto-renews in 3d  USD 12.50",
+		"09-30  team-a-worker-jp-nat  in 1d  CNY 30.00",
+		"10-02  origin-sg  auto-renews in 3d  USD 12.50",
 		"10-06  no-price  in 7d",
-		"10-06  openjobs-vpn-dmit-1  in 7d  USD 5.00",
+		"10-06  workshop-vpn-door-1  in 7d  USD 5.00",
 		"",
 		"Total CNY 30.00",
 		"Total USD 17.50",
@@ -215,7 +215,7 @@ func TestAutoRollMachineRollsInsteadOfGoingOverdue(t *testing.T) {
 	srv, _, st := newInventoryServer(t)
 	mustUpsertNodes(t, st, "node-a")
 	mustUpsertProfiles(t, st, model.MachineProfile{
-		ID: "mp-a", NodeID: "node-a", Label: "legend-sg", Vendor: "DMIT", Region: "SG",
+		ID: "mp-a", NodeID: "node-a", Label: "origin-sg", Vendor: "DOOR", Region: "SG",
 		RenewalCycle: model.RenewalCycleMonthly, AutoRoll: true, NextRenewal: day(2026, 9, 20),
 		RemindDaysBefore: []int{7, 0}, RemindersEnabled: true, LastRemindedKey: "2026-09-20:0",
 		PriceCents: 500, Currency: "USD",
@@ -245,8 +245,8 @@ func TestAutoRollMachineRollsInsteadOfGoingOverdue(t *testing.T) {
 	if len(fired) != 1 || fired[0].OffsetDays != 7 || len(*sent) != 1 {
 		t.Fatalf("7-day reminder for the rolled date: fired=%+v sent=%+v", fired, *sent)
 	}
-	if got := (*sent)[0]; got.title != "Lattice renewal auto-renews in 7d: legend-sg" ||
-		got.body != "legend-sg (DMIT, SG) auto-renews 2026-10-20, USD 5.00. The renewal date rolls to the next cycle by itself." {
+	if got := (*sent)[0]; got.title != "Lattice renewal auto-renews in 7d: origin-sg" ||
+		got.body != "origin-sg (DOOR, SG) auto-renews 2026-10-20, USD 5.00. The renewal date rolls to the next cycle by itself." {
 		t.Fatalf("auto-roll wording: %+v", got)
 	}
 
@@ -269,7 +269,7 @@ func TestManualMachineOverdueRemindsDailyForSevenDays(t *testing.T) {
 	mustUpsertNodes(t, st, "node-a")
 	due := day(2026, 9, 20)
 	mustUpsertProfiles(t, st, model.MachineProfile{
-		ID: "mp-a", NodeID: "node-a", Label: "cd-xuezhang-jp-nat", NextRenewal: due,
+		ID: "mp-a", NodeID: "node-a", Label: "team-a-worker-jp-nat", NextRenewal: due,
 		RemindDaysBefore: []int{1}, RemindersEnabled: true, LastRemindedKey: "2026-09-20:1",
 		PriceCents: 500, Currency: "USD",
 	})
@@ -289,8 +289,8 @@ func TestManualMachineOverdueRemindsDailyForSevenDays(t *testing.T) {
 	if want := []int{-1, -2, -3, -4, -5, -6, -7}; !reflect.DeepEqual(overdue, want) {
 		t.Fatalf("overdue fires = %v, want %v", overdue, want)
 	}
-	if len(*sent) != 7 || (*sent)[0].title != "Lattice renewal overdue 1d: cd-xuezhang-jp-nat" ||
-		(*sent)[6].title != "Lattice renewal overdue 7d: cd-xuezhang-jp-nat" {
+	if len(*sent) != 7 || (*sent)[0].title != "Lattice renewal overdue 1d: team-a-worker-jp-nat" ||
+		(*sent)[6].title != "Lattice renewal overdue 7d: team-a-worker-jp-nat" {
 		t.Fatalf("overdue messages: %+v", *sent)
 	}
 
@@ -307,7 +307,7 @@ func TestOverdueCatchUpIsTheDaysOneMessage(t *testing.T) {
 	srv, _, st := newInventoryServer(t)
 	mustUpsertNodes(t, st, "node-a")
 	mustUpsertProfiles(t, st, model.MachineProfile{
-		ID: "mp-a", NodeID: "node-a", Label: "gmami-jp1", NextRenewal: day(2026, 9, 20),
+		ID: "mp-a", NodeID: "node-a", Label: "gate-jp1", NextRenewal: day(2026, 9, 20),
 		RemindDaysBefore: []int{7, 1}, RemindersEnabled: true, LastRemindedKey: "2026-09-20:7",
 	})
 	sent := captureRenewalNotifications(t, srv)
@@ -327,7 +327,7 @@ func TestOverdueCatchUpIsTheDaysOneMessage(t *testing.T) {
 	if fired, _ := srv.evaluateMachineReminders(morning.AddDate(0, 0, 1), "", nil); len(fired) != 1 || fired[0].OffsetDays != -3 {
 		t.Fatalf("next day's overdue reminder: %+v", fired)
 	}
-	if len(*sent) != 2 || (*sent)[0].title != "Lattice renewal overdue 2d: gmami-jp1" {
+	if len(*sent) != 2 || (*sent)[0].title != "Lattice renewal overdue 2d: gate-jp1" {
 		t.Fatalf("messages: %+v", *sent)
 	}
 }
@@ -367,7 +367,7 @@ func TestReminderRunKeepsAnEditMadeAfterItReadTheList(t *testing.T) {
 	srv, _, st := newInventoryServer(t)
 	mustUpsertNodes(t, st, "node-a", "node-b")
 	mustUpsertProfiles(t, st,
-		model.MachineProfile{ID: "mp-auto", NodeID: "node-a", Label: "legend-sg", AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly, NextRenewal: day(2026, 9, 20), RemindDaysBefore: []int{7}, RemindersEnabled: true},
+		model.MachineProfile{ID: "mp-auto", NodeID: "node-a", Label: "origin-sg", AutoRoll: true, RenewalCycle: model.RenewalCycleMonthly, NextRenewal: day(2026, 9, 20), RemindDaysBefore: []int{7}, RemindersEnabled: true},
 		model.MachineProfile{ID: "mp-manual", NodeID: "node-b", Label: "old label", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true},
 	)
 	captureRenewalNotifications(t, srv)
@@ -475,7 +475,7 @@ func TestReminderSentWhenItsWriteCommitsWithoutDurability(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustUpsertNodes(t, st, "node-a")
-	mustUpsertProfiles(t, st, model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "gmami-jp1", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true})
+	mustUpsertProfiles(t, st, model.MachineProfile{ID: "mp-a", NodeID: "node-a", Label: "gate-jp1", NextRenewal: day(2026, 10, 6), RemindDaysBefore: []int{7}, RemindersEnabled: true})
 	sent := captureRenewalNotifications(t, srv)
 
 	if err := os.Chmod(dir, 0o300); err != nil {
@@ -490,7 +490,7 @@ func TestReminderSentWhenItsWriteCommitsWithoutDurability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a committed write must not fail the run: %v", err)
 	}
-	if len(fired) != 1 || len(*sent) != 1 || (*sent)[0].title != "Lattice renewal due in 7d: gmami-jp1" {
+	if len(fired) != 1 || len(*sent) != 1 || (*sent)[0].title != "Lattice renewal due in 7d: gate-jp1" {
 		t.Fatalf("the recorded reminder was not sent: fired=%+v sent=%+v", fired, *sent)
 	}
 	if stored, _ := st.MachineProfile("mp-a"); stored.LastRemindedKey != "2026-10-06:7" {

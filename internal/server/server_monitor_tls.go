@@ -18,7 +18,7 @@ import (
 // A tls monitor watches one endpoint's certificate expiry. It is the one
 // monitor type the server evaluates itself: the endpoints worth watching are
 // the operator's own service front doors (the first is the dnsproxy DoH
-// listener at dns.roobli.org:8443), which no Lattice agent runs and which the
+// listener at dns.example.org:8443), which no Lattice agent runs and which the
 // control plane can reach directly. Results are stored with an empty NodeID
 // and feed the same monitor.down / monitor.recovered notifications as an
 // agent's tcp and http probes.

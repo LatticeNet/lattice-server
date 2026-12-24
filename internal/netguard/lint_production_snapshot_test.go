@@ -12,7 +12,7 @@ import (
 //
 // The other tests in this package build their reality by hand, which proves the
 // logic but not that the shape the agent sends matches the shape the lint
-// expects. This one uses the verbatim JSON that node_ob46mh4ltshdpkhc reported
+// expects. This one uses the verbatim JSON that node_samplea2samplea2 reported
 // to production on 2026-08-19, captured while a second sshd was briefly bound
 // to 2222 so the interesting branch had real data behind it. Process names
 // arrive as "sshd(645)", with the pid, which is exactly the detail a hand-built
@@ -21,7 +21,7 @@ import (
 // Trimmed to the listeners: the full snapshot carries 21 of them and the rest
 // are irrelevant to a management-path decision.
 const productionSnapshotJSON = `{
-  "node_id": "node_ob46mh4ltshdpkhc",
+  "node_id": "node_samplea2samplea2",
   "collected_at": "2026-08-19T08:49:05.630450121Z",
   "listeners": [
     {"protocol":"tcp","port":22,"address":"0.0.0.0","process":"sshd(645)"},

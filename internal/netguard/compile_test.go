@@ -72,8 +72,8 @@ func TestLegacyBaselineRendersByteIdentically(t *testing.T) {
 			PublicTCP: []int{22, 443}, PublicUDP: []int{51820},
 			WireGuardTCP: []int{9100}, WireGuardUDP: []int{53},
 		}},
-		{"dmit-eb-wee real baseline", model.NFTInputs{
-			NodeID: "dmit-eb-wee", InterfaceName: "eth0", WireGuardCIDR: "10.66.0.0/24",
+		{"door-lb-two real baseline", model.NFTInputs{
+			NodeID: "door-lb-two", InterfaceName: "eth0", WireGuardCIDR: "10.66.0.0/24",
 			PublicTCP: []int{115, 3433, 7443, 7500, 7780, 9009, 9010, 9011, 9012, 9013, 17891, 17893, 42622, 48358, 57289},
 			PublicUDP: []int{115, 3433, 7443, 7500, 7780, 9009, 9010, 9011, 9012, 9013, 17891, 17893, 42622, 48358, 57289},
 		}},
@@ -481,7 +481,7 @@ func TestLintLockoutRisk(t *testing.T) {
 		Interfaces: []model.GuardInterface{{Name: "eth0", Up: true}, {Name: "tailscale0", Up: true}},
 	}}
 
-	// The dmit-eb-wee shape: 15 public ports, none of them 22.
+	// The door-lb-two shape: 15 public ports, none of them 22.
 	risky := compile(model.NodeGuardBinding{NodeID: "n1"}, []model.GuardRule{{
 		ID: "svc", Action: model.NetRuleAllow, Direction: model.NetDirIngress,
 		Protocol: model.NetProtoTCP, Ports: []model.GuardPortRange{{From: 7443, To: 7443}},

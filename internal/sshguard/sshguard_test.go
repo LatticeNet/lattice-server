@@ -7,10 +7,10 @@ import (
 
 func hkProfile() Profile {
 	return Profile{
-		NodeID: "gomami-hkg", Name: "hk",
+		NodeID: "gate-hkg", Name: "hk",
 		SSHPort: 58394, KeepLegacyPort: true,
 		Hardening:        DefaultHardening(),
-		MgmtSources:      []string{"154.17.12.165"},
+		MgmtSources:      []string{"192.0.2.103"},
 		Knock:            &KnockPolicy{Ports: []int{34719, 51283, 42906}, SeqTimeoutSec: 15, OpenFor: "12h"},
 		ConfirmWindowSec: 900,
 	}
@@ -313,7 +313,7 @@ func TestRevertTouchesOnlyItsOwnTable(t *testing.T) {
 }
 
 func TestConfirmRefusesANodeThatIsNotArmed(t *testing.T) {
-	confirm, _ := RenderConfirmPlan("gomami-hkg", "hk")
+	confirm, _ := RenderConfirmPlan("gate-hkg", "hk")
 	script, err := ApplyScriptFromPlan(confirm)
 	if err != nil {
 		t.Fatal(err)
@@ -477,7 +477,7 @@ func TestLintWarnsRatherThanBlocksOnThinEvidence(t *testing.T) {
 	if !codes[FindingSingleWayIn] {
 		t.Fatal("a single-host-only fallback must be surfaced")
 	}
-	p.MgmtSources = []string{"154.17.12.0/24"}
+	p.MgmtSources = []string{"198.51.100.0/24"}
 	for _, f := range LintProfile(p, NodeReality{Reported: true}) {
 		if f.Code == FindingSingleWayIn {
 			t.Fatal("a network-range fallback is not narrow")
@@ -566,7 +566,7 @@ func TestNodeIDCannotInjectDirectivesIntoRenderedConfigs(t *testing.T) {
 			}
 		})
 	}
-	if err := (Profile{NodeID: "gomami-hkg"}).Validate(); err != nil && strings.Contains(err.Error(), "node_id") {
+	if err := (Profile{NodeID: "gate-hkg"}).Validate(); err != nil && strings.Contains(err.Error(), "node_id") {
 		t.Fatalf("a normal node id must pass: %v", err)
 	}
 }
@@ -603,7 +603,7 @@ func TestDisplayNameCannotForgeAHeaderKey(t *testing.T) {
 }
 
 func TestSanitizeDisplayTextKeepsRealisticNames(t *testing.T) {
-	for _, name := range []string{"[Metix]-gomami-hk-turin-mini", "节点 A / 香港", "dmit-eb-wee"} {
+	for _, name := range []string{"[Team-B]-gate-hk-metro-mini", "节点 A / 香港", "door-lb-two"} {
 		if got := SanitizeDisplayText(name); got != name {
 			t.Fatalf("a legitimate name must survive intact: %q became %q", name, got)
 		}
@@ -714,7 +714,7 @@ func TestARebootInsideTheWindowLosesTheGateNotTheRevert(t *testing.T) {
 }
 
 func TestConfirmRequiresTheGateToHaveAdmittedSomething(t *testing.T) {
-	confirmPlan, _ := RenderConfirmPlan("gomami-hkg", "")
+	confirmPlan, _ := RenderConfirmPlan("gate-hkg", "")
 	script, err := ApplyScriptFromPlan(confirmPlan)
 	if err != nil {
 		t.Fatal(err)
@@ -1307,7 +1307,7 @@ func TestArmMigratesTheLegacyDropInAndTheRevertRestoresIt(t *testing.T) {
 
 // An apply may add a port; it must never take one away. The keyword checks
 // cannot see this, because a lost port is not a wrong value, it is an absent
-// one. gomami-hkg carried Port 58394 inside the drop-in this package used to
+// one. gate-hkg carried Port 58394 inside the drop-in this package used to
 // write, so migrating off that file removed the operator's only path in while
 // every keyword check passed and the apply reported success.
 func TestApplyRefusesToLoseAListeningPort(t *testing.T) {

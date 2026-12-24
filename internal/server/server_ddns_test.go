@@ -44,7 +44,7 @@ func newDDNSServerWithCloudflare(t *testing.T) (*Server, http.Handler, *store.St
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := cffake.New(t, "example.com", "roobli.org")
+	fake := cffake.New(t, "example.com", "example.org")
 	srv.ddnsProvider = func(p model.DDNSProfile) (ddns.Provider, error) {
 		prov, err := ddns.NewProvider(p, fake.Client())
 		if cf, ok := prov.(*ddns.Cloudflare); ok {
@@ -54,7 +54,7 @@ func newDDNSServerWithCloudflare(t *testing.T) (*Server, http.Handler, *store.St
 	}
 	// A CNAME profile's save resolves its target; keep that off real DNS.
 	srv.ddnsLookupHost = func(_ context.Context, host string) ([]string, error) {
-		return []string{"40.160.254.9"}, nil
+		return []string{"192.0.2.110"}, nil
 	}
 	return srv, srv.Handler(), st, fake
 }

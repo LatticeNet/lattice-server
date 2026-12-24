@@ -165,7 +165,9 @@ func NormalizeTrial(r model.ServiceTrialProposalRequest) (model.ServiceTrialProp
 	switch {
 	case len(r.UnitContent) > maxUnitContent:
 		return r, problem("unit_content", "must be at most %d KiB", maxUnitContent>>10)
-	case !utf8.ValidString(r.UnitContent) || strings.ContainsFunc(r.UnitContent, func(c rune) bool { return (c != '\n' && c != '\t') && (unicode.IsControl(c) || unicode.Is(unicode.Cf, c)) }):
+	case !utf8.ValidString(r.UnitContent) || strings.ContainsFunc(r.UnitContent, func(c rune) bool {
+		return (c != '\n' && c != '\t') && (unicode.IsControl(c) || unicode.Is(unicode.Cf, c))
+	}):
 		return r, problem("unit_content", "must be plain text")
 	case strings.HasSuffix(r.UnitContent, `\`):
 		return r, problem("unit_content", "must not end in the middle of a line")

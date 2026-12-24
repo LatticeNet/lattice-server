@@ -39,6 +39,12 @@ func (f *fixture) resolver() *Resolver {
 	return r
 }
 
+// all follows every name.
+func (f *fixture) all() (out []Way) {
+	f.resolver().All(func(ways []Way) bool { out = append(out, ways...); return true })
+	return out
+}
+
 // way writes a way in one line: "end reason node hop>hop".
 func way(w Way) string {
 	hops := []string{}
@@ -142,11 +148,11 @@ func TestAWildcardAnswersAsInDNS(t *testing.T) {
 	if ways, _ := f.resolver().Name("any.example.org"); ways[0].Hops[0].Wildcard != "*.example.org" || ways[0].Name != "any.example.org" {
 		t.Errorf("the name hop = %+v", ways[0].Hops[0])
 	}
-	f.resolver().All(func(w Way) {
+	for _, w := range f.all() {
 		if w.Name == "x.other.example.org" && w.Reason != ReasonDelegated {
 			t.Errorf("a record below a delegation = %s", way(w))
 		}
-	})
+	}
 
 	// A record that was not read can hide the wildcard.
 	f.fake.Configure(func(c *cffake.Setup) { c.SetMissing(1) })
@@ -167,7 +173,9 @@ func TestZonesThatCloudflareDoesNotAnswerFor(t *testing.T) {
 	f.run()
 	f.leads("a.pending.example", "- zone_not_served")
 	seen := map[string]Way{}
-	f.resolver().All(func(w Way) { seen[w.Name] = w })
+	for _, w := range f.all() {
+		seen[w.Name] = w
+	}
 	for _, name := range []string{"a.pending.example", "a.partial.example"} {
 		if w := seen[name]; w.End != EndNotKnown || w.Reason != ReasonZoneNotServed || f.resolver().Access(w).Reason != ReasonZoneNotServed {
 			t.Errorf("%s = %+v", name, w)
@@ -385,7 +393,7 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 	r := f.Resolver()
 	r.Connect(func(string) bool { return true }, []string{"front.example.org", "~^regex", "_", ""})
 	got := map[string]string{}
-	r.All(func(w Way) { got[w.Name] = w.End + w.NodeID })
+	r.All(func(ways []Way) bool { got[ways[0].Name] = ways[0].End + ways[0].NodeID; return true })
 	want := map[string]string{"*.example.org": "nowhere", "app.example.org": "a", "front.example.org": "nowhere", "own.example.org": "b"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -522,4 +530,61 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	f.fake.Configure(func(c *cffake.Setup) { c.SetApps("acc1", many...) })
 	f.run()
 	check(f, name, unknown(ReasonPartCut))
+}
+
+// Records multiply: many names to one that has many addresses.
+func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
+	f := newFleet(t, "example.org")
+	for i := range maxWays {
+		f.record("A", "wide.example.org", fmt.Sprintf("198.51.100.%d", i))
+		f.record("A", "wider.example.org", fmt.Sprintf("198.51.100.%d", i))
+	}
+	f.record("A", "wider.example.org", "203.0.113.10")
+	f.record("CNAME", "to-wide.example.org", "wide.example.org")
+	f.record("CNAME", "to-wider.example.org", "wider.example.org")
+	f.record("CNAME", "on.example.org", "to-wider.example.org")
+	f.proxied("CNAME", "tunnel.example.org", tunnelA+".cfargotunnel.com")
+	rules := []cffake.Rule{}
+	for i := range maxWays + 1 {
+		rules = append(rules, cffake.Rule{Hostname: "tunnel.example.org", Path: fmt.Sprintf("^/%d", i), Service: "http_status:404"})
+	}
+	f.tunnel(nil, rules...)
+	if got := f.ways("wide.example.org"); len(got) != maxWays {
+		t.Errorf("%d ways", len(got))
+	}
+	if got := f.ways("to-wide.example.org"); len(got) != maxWays {
+		t.Errorf("%d ways over a CNAME", len(got))
+	}
+	for _, name := range []string{"wider.example.org", "to-wider.example.org", "on.example.org", "tunnel.example.org"} {
+		f.leads(name, "not_known too_many_ways |")
+	}
+	ways, _ := f.resolver().Name("to-wider.example.org")
+	if a := f.resolver().Access(ways[0]); a.State != EndNotKnown || a.Reason != ReasonTooManyWays {
+		t.Errorf("access = %+v", a)
+	}
+	rows, whole := f.resolver().Rows(nil, func(string) bool { return true })
+	if !whole || len(rows) != 2*maxWays+4 {
+		t.Errorf("%d rows, whole %t", len(rows), whole)
+	}
+
+	for i := range maxRows/maxWays + 1 {
+		f.record("CNAME", fmt.Sprintf("many%d.example.org", i), "wide.example.org")
+	}
+	f.run()
+	rows, whole = f.resolver().Rows(nil, func(string) bool { return true })
+	of := map[string]int{}
+	for _, row := range rows {
+		of[row.Name]++
+	}
+	if whole || len(rows) > maxRows || len(rows) < maxRows-maxWays {
+		t.Errorf("%d rows, whole %t", len(rows), whole)
+	}
+	for name, n := range of {
+		if strings.HasPrefix(name, "many") && n != maxWays {
+			t.Errorf("%s has %d rows", name, n)
+		}
+	}
+	if got := f.resolver().Complete(); got != ReasonUnfollowed {
+		t.Errorf("complete = %q", got)
+	}
 }

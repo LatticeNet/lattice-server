@@ -83,6 +83,8 @@ func (r *Resolver) Access(w Way) services.Access {
 		return unknown(ReasonZoneNotServed)
 	case !proxied && slices.Contains(w.Doubt, DoubtProxied):
 		return unknown(ReasonChainProxied)
+	case !proxied && w.Reason == ReasonTooManyWays && w.Type == "CNAME":
+		return unknown(ReasonTooManyWays) // one of them can be proxied
 	case !proxied:
 		return services.Access{State: AccessNoEffect}
 	}
@@ -139,6 +141,9 @@ func (r *Resolver) Access(w Way) services.Access {
 func coversLabels(pattern, host string) bool {
 	if pattern == host {
 		return true
+	}
+	if star := strings.LastIndexByte(pattern, '*'); !strings.HasSuffix(host, pattern[star+1:]) {
+		return false
 	}
 	p, h := strings.Split(pattern, "."), strings.Split(host, ".")
 	if len(p) != len(h) {

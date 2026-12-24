@@ -82,42 +82,58 @@ func hide(hops []services.Hop, may func(nodeID string) bool) []services.Hop {
 	return out
 }
 
-// Rows lists every way of every imported name.
-func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) []Row {
+// Rows lists every way of every imported name. It reports false when there are more
+// than one answer has, and leaves whole names out then.
+func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) ([]Row, bool) {
 	out := []Row{}
-	r.All(func(w Way) {
+	whole := r.All(func(ways []Way) bool {
 		type target struct {
 			service string
 			port    int
 		}
-		had := map[target]bool{}
-		for _, row := range r.Join(w, ground, may) {
-			// A front can listen on several ports for one name and target.
-			at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
-			if row.ServiceID == "" || !had[at] {
-				had[at] = true
-				out = append(out, row)
+		before := len(out)
+		for _, w := range ways {
+			had := map[target]bool{}
+			for _, row := range r.Join(w, ground, may) {
+				// A front can listen on several ports for one name and target.
+				at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
+				if row.ServiceID == "" || !had[at] {
+					had[at] = true
+					out = append(out, row)
+				}
+			}
+			if len(out)-before > maxWays {
+				out = append(out[:before], r.Join(ways[0].tooMany(), ground, may)...)
+				break
 			}
 		}
+		if len(out) > maxRows {
+			out = out[:before]
+			return false
+		}
+		return true
 	})
 	slices.SortStableFunc(out, func(a, b Row) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Content, b.Content), cmp.Compare(a.URLPath, b.URLPath))
 	})
-	return out
+	return out, whole
 }
 
 // Ending lists the names that end at each service of the machines in where.
 func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) map[string][]string {
 	out := map[string][]string{}
-	r.All(func(w Way) {
-		if w.End != "" || !where(w.NodeID) {
-			return
-		}
-		for _, row := range r.Join(w, ground, where) {
-			if row.End == EndService && !slices.Contains(out[row.ServiceID], row.Name) {
-				out[row.ServiceID] = append(out[row.ServiceID], row.Name)
+	r.All(func(ways []Way) bool {
+		for _, w := range ways {
+			if w.End != "" || !where(w.NodeID) {
+				continue
+			}
+			for _, row := range r.Join(w, ground, where) {
+				if row.End == EndService && !slices.Contains(out[row.ServiceID], row.Name) {
+					out[row.ServiceID] = append(out[row.ServiceID], row.Name)
+				}
 			}
 		}
+		return true
 	})
 	for id := range out {
 		slices.Sort(out[id])
@@ -165,7 +181,12 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 			out = append(out, p)
 		}
 	}
-	r.All(add)
+	r.All(func(ways []Way) bool {
+		for _, w := range ways {
+			add(w)
+		}
+		return true
+	})
 	for _, p := range paths {
 		if p.Name == "" {
 			out = append(out, p)

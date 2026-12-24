@@ -110,7 +110,7 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 	}
 	res := s.names.Resolver()
 	may := func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }
-	rows := []names.Row{}
+	rows, whole := []names.Row{}, true
 	if res.Status().ReadAt != nil {
 		var ids []string
 		for _, n := range s.store.Nodes() {
@@ -122,9 +122,13 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			return
 		}
 		res.Connect(ground.Cloudflared, ground.Names())
-		rows = res.Rows(ground, may)
+		rows, whole = res.Rows(ground, may)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"as_of": s.now().UTC(), "import": res.Status(), "names": rows})
+	answer := map[string]any{"as_of": s.now().UTC(), "import": res.Status(), "names": rows}
+	if !whole {
+		answer["cut"] = true
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // handleNamesRead answers POST /api/names/read. The import runs on its own; the

@@ -363,7 +363,7 @@ func (im *Importer) tell(line string) {
 }
 
 func (h *Held) summary(now time.Time) string {
-	line := fmt.Sprintf("%d zones, %d names", len(h.Zones), len(h.byName))
+	line := fmt.Sprintf("%d zones, %d names", len(h.Zones), len(h.names))
 	for _, p := range h.parts(now) {
 		if p.Status != PartOK {
 			line += fmt.Sprintf("; %s %s (%d %s)", p.Part, p.Status, p.Code, p.Message)

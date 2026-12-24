@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 )
 
 const (
@@ -23,7 +22,7 @@ const (
 	callTimeout = 10 * time.Second
 	maxCalls    = 200     // of one run
 	maxBody     = 8 << 20 // of one answer
-	maxMessage  = 200     // bytes of an error text that are kept
+	maxText     = 200     // bytes of a text for people
 )
 
 // client reads the Cloudflare API for one run and is dropped with the token at
@@ -161,26 +160,20 @@ func noAnswer(ctx context.Context, err error) string {
 	return "no answer: " + err.Error()
 }
 
-// clean puts a text on one line of at most maxMessage bytes. The token cannot be in
-// it, unless Cloudflare repeats what it was sent.
+// clean is label for an error text. The token cannot be in one, unless Cloudflare
+// repeats what it was sent.
 func (c *client) clean(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if unprintable(r) && !unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, text)
+	text = strings.Join(strings.Fields(text), " ") // what stands on two lines stays apart
 	if c.token != "" {
 		text = strings.ReplaceAll(text, c.token, "[token]")
 	}
-	text = strings.TrimSpace(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, text))
-	if len(text) <= maxMessage {
-		return text
-	}
-	cut := maxMessage - len("...")
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-	return text[:cut] + "..."
+	return label(text)
 }
 
 // retryAfter reads the seconds Cloudflare sends with a 429.

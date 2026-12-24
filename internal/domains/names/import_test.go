@@ -612,7 +612,7 @@ func TestNoErrorRepeatsTheToken(t *testing.T) {
 	f := newFixture(t, "example.org")
 	f.seed()
 	for _, fault := range []cffake.Fault{
-		{Status: 403, Code: 9109, Message: "Invalid token " + marker + "\nsecond line " + strings.Repeat("é", 300)},
+		{Status: 403, Code: 9109, Message: "Invalid token " + marker[:4] + "\u200b" + marker[4:] + "\nsecond line " + strings.Repeat("é", 300)},
 		{Status: 500, Body: "Bearer " + marker},
 		{Status: 200, Body: `{"success":true,"result":"` + marker + `"}`},
 	} {
@@ -698,6 +698,52 @@ func TestAnApplicationWithoutItsPoliciesFailsThePart(t *testing.T) {
 		f.run()
 		if p := f.part("access"); p.Status != c.status || c.status == PartFailed && p.Message != "the answer lacks the policies of an application" {
 			t.Errorf("%s: %+v", c.apps, p)
+		}
+	}
+}
+
+func TestTextsOfCloudflareLoseTheirUnprintableCharacters(t *testing.T) {
+	const odd = "\x1b[31m\u202e\u2028\u2029\u200b\u0085"
+	f := newFleet(t, "example.org")
+	f.proxied("A", "www"+odd+".example.org", "203.0.113.10")
+	f.record("A", "www.example.org", "203.0.113.20")
+	f.record("CNAME", "to.example.org", "pages"+odd+".example.com")
+	f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+	f.fake.Configure(func(c *cffake.Setup) {
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Push" + odd, "type": "self_hosted", "domain": "*.example.org", "policies": []map[string]any{{"decision": "allow" + odd}},
+			"destinations": []map[string]any{{"type": "public", "uri": "*.example.org"}, {"type": "public", "uri": "app.example.org/a" + odd}}})
+	})
+	f.tunnel(func(t *cffake.Tunnel) { t.Name = "ho" + odd + "me" }, cffake.Rule{Hostname: "app.example.org", Path: "^/a" + odd, Service: "http://10.9.9.9:80"},
+		cffake.Rule{Hostname: "app.example.org", Service: "http://nas" + odd + ".lan:80"})
+	f.fake.Fault("/accounts/acc1/cfd_tunnel/*/connections", cffake.Fault{Status: 403, Code: 1, Message: "Not" + odd + " allowed"})
+	f.run()
+
+	rows, _ := json.Marshal(f.resolver().Rows(nil, func(string) bool { return true }))
+	status, _ := json.Marshal(f.shown())
+	held, _ := json.Marshal(f.view())
+	for what, text := range map[string]string{"names": string(rows), "status": string(status), "cache": string(held), "log": strings.ReplaceAll(f.log.String(), "\n", "")} {
+		var plain any
+		if what != "log" {
+			if err := json.Unmarshal([]byte(text), &plain); err != nil {
+				t.Fatal(err)
+			}
+			text = fmt.Sprintf("%v", plain)
+		}
+		if at := strings.IndexFunc(text, unprintable); at >= 0 {
+			t.Errorf("%s has %q", what, text[max(0, at-20):at+4])
+		}
+	}
+	if p := f.part("tunnel_connectors"); p.Message != "Not[31m allowed" || p.Tunnel.Label != "ho[31mme" {
+		t.Errorf("connectors = %+v %+v", p, p.Tunnel)
+	}
+	// The name with them is not taken for the one without.
+	f.leads("www.example.org", "arrives b | machine:edge-02")
+}
+
+func TestAnIDOfCloudflareIsAWord(t *testing.T) {
+	for id, want := range map[string]bool{tunnelA: true, "023e105f4ecef8ad9ca31a8372d0c353": true, "": false, "a/../b": false, "a b": false, "\u202ea": false, strings.Repeat("a", 65): false} {
+		if isID(id) != want {
+			t.Errorf("%q = %t", id, !want)
 		}
 	}
 }

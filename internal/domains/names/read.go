@@ -100,12 +100,12 @@ func readZones(ctx context.Context, c *client) ([]Zone, bool, *callError) {
 	}
 	out, seen := make([]Zone, 0, len(rows)), map[string]bool{}
 	for _, r := range rows {
-		if r.ID == "" || r.Name == "" || r.Status == "" || r.Account.ID == "" {
+		if !isID(r.ID) || r.Name == "" || r.Status == "" || !isID(r.Account.ID) {
 			return nil, false, lacking("a field of a zone")
 		}
 		if !seen[r.ID] {
 			seen[r.ID] = true
-			out = append(out, Zone{ID: r.ID, Name: normal(r.Name), Account: r.Account.ID, Served: r.Status == "active" && r.Type != "partial", Paused: r.Paused})
+			out = append(out, Zone{ID: r.ID, Name: hostOf(r.Name), Account: r.Account.ID, Served: r.Status == "active" && r.Type != "partial", Paused: r.Paused})
 		}
 	}
 	slices.SortFunc(out, func(a, b Zone) int { return cmp.Compare(a.Name, b.Name) })
@@ -136,14 +136,14 @@ func readRecords(ctx context.Context, c *client, z *Zone, limit int) ([]Record, 
 			continue
 		}
 		seen[r.ID] = true
-		rec := Record{Name: normal(r.Name), Type: strings.ToUpper(r.Type)}
+		rec := Record{Name: hostOf(r.Name), Type: strings.ToUpper(label(r.Type))}
 		if rec.leads() {
 			if r.Content == "" || r.Proxied == nil {
 				return nil, false, lacking("a field of a record")
 			}
-			rec.Content, rec.Proxied = r.Content, *r.Proxied
+			rec.Content, rec.Proxied = exactly(r.Content), *r.Proxied
 			if rec.Type == "CNAME" {
-				rec.Content = normal(r.Content)
+				rec.Content = hostOf(r.Content)
 			}
 		}
 		out = append(out, rec)
@@ -214,12 +214,12 @@ func readTunnels(ctx context.Context, c *client, base string) ([]Tunnel, bool, *
 	out, seen := make([]Tunnel, 0, len(rows)), map[string]bool{}
 	for _, r := range rows {
 		up, known := map[string]bool{"healthy": true, "degraded": true, "down": false, "inactive": false}[r.Status]
-		if r.ID == "" || !known || r.Source != "local" && r.Source != "cloudflare" {
+		if !isID(r.ID) || !known || r.Source != "local" && r.Source != "cloudflare" {
 			return nil, false, lacking("a field of a tunnel")
 		}
 		if !seen[r.ID] {
 			seen[r.ID] = true
-			out = append(out, Tunnel{ID: strings.ToLower(r.ID), Name: r.Name, Up: up, Local: r.Source == "local"})
+			out = append(out, Tunnel{ID: strings.ToLower(r.ID), Name: label(r.Name), Up: up, Local: r.Source == "local"})
 		}
 	}
 	slices.SortFunc(out, func(a, b Tunnel) int { return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID)) })
@@ -288,11 +288,11 @@ func readRules(ctx context.Context, c *client, base string) ([]Rule, *callError)
 		if r.Service == "" {
 			return nil, lacking("the service of a rule")
 		}
-		rule := Rule{Host: normal(r.Hostname), Path: r.Path, Service: withoutUser(r.Service), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
+		rule := Rule{Host: hostOf(r.Hostname), Path: label(r.Path), Service: withoutUser(exactly(r.Service)), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
 		if host, _, err := net.SplitHostPort(rule.SendHost); err == nil {
 			rule.SendHost = host
 		}
-		rule.SendHost = normal(rule.SendHost)
+		rule.SendHost = hostOf(rule.SendHost)
 		if r.Origin.Bastion || answer.Config.Origin.Bastion {
 			rule.Service = "bastion" // the client says where it wants to go
 		}
@@ -385,7 +385,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 			// One of them can let everybody through.
 			return nil, false, lacking("the policies of an application")
 		}
-		app := App{Name: r.Name, Unclear: !slices.Contains(guardingApps, r.Type)}
+		app := App{Name: label(r.Name), Unclear: !slices.Contains(guardingApps, r.Type)}
 		for _, d := range r.Destinations {
 			switch {
 			case d.Type == "public" || d.Type == "" && d.URI != "":
@@ -396,7 +396,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 				host, _, _ := strings.Cut(appHost(d.URI), "/")
 				for _, o := range d.Overrides {
 					if o.Behavior == "public" {
-						app.Public = append(app.Public, host+o.Path)
+						app.Public = append(app.Public, host+label(o.Path))
 					}
 				}
 			case strings.Contains(d.Type, "worker"):
@@ -417,8 +417,8 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 			if p.Decision == "" {
 				return nil, false, lacking("the decision of a policy")
 			}
-			if !slices.Contains(app.Decisions, p.Decision) {
-				app.Decisions = append(app.Decisions, p.Decision)
+			if word := label(p.Decision); !slices.Contains(app.Decisions, word) {
+				app.Decisions = append(app.Decisions, word)
 			}
 		}
 		out = append(out, app)
@@ -434,7 +434,7 @@ func appHost(uri string) string {
 	}
 	host, path, _ := strings.Cut(uri, "/")
 	if path == "" || path == "*" {
-		return normal(host)
+		return hostOf(host)
 	}
-	return normal(host) + "/" + path
+	return hostOf(host) + "/" + label(path)
 }

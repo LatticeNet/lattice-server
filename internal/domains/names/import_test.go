@@ -59,7 +59,15 @@ func newFixture(t *testing.T, zones ...string) *fixture {
 // open starts over with what is on the disk.
 func (f *fixture) open() {
 	f.Importer = NewImporter(Options{TokenFile: f.file, DataDir: f.dir, Cipher: f.cipher, API: f.fake.URL},
-		func() []Machine { return f.machines }, f.clock, func(format string, args ...any) {
+		func() []Machine {
+			out := slices.Clone(f.machines)
+			for i := range out {
+				if out[i].Seen.IsZero() {
+					out[i].Seen = f.clock()
+				}
+			}
+			return out
+		}, f.clock, func(format string, args ...any) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			fmt.Fprintf(&f.log, format+"\n", args...)

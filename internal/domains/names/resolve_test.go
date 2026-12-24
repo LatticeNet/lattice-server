@@ -187,47 +187,109 @@ func TestZonesThatCloudflareDoesNotAnswerFor(t *testing.T) {
 }
 
 func TestAnAddressThatBelongedToUs(t *testing.T) {
+	const name, outside = "old.example.org", "outside address_unknown | outside:203.0.113.20"
 	f := newFleet(t, "example.org")
-	f.record("A", "old.example.org", "203.0.113.20")
+	f.record("A", name, "203.0.113.20")
 	f.run()
-	f.leads("old.example.org", "arrives b | machine:edge-02")
+	f.leads(name, "arrives b | machine:edge-02")
 	last := f.clock()
+	was := func(want *Was) {
+		t.Helper()
+		ways, _ := f.resolver().Name(name)
+		if got := ways[0].Was; fmt.Sprint(got) != fmt.Sprint(want) && *got != *want {
+			t.Errorf("was = %+v, want %+v", got, want)
+		}
+	}
+	reporting := func(interfaces ...string) Machine {
+		m := machine("b", "edge-02", "203.0.113.21")
+		m.Reported = true
+		m.AddInterfaces(interfaces, false, true)
+		return m
+	}
 
-	// The machine reports another address.
-	f.machines[1] = machine("b", "edge-02", "203.0.113.21")
+	// Its interfaces have another public address.
+	f.machines[1] = reporting("203.0.113.21/24", "10.0.0.5/8")
 	f.later(time.Hour)
 	f.run()
-	f.leads("old.example.org", "nowhere address_released |")
-	ways, _ := f.resolver().Name("old.example.org")
-	if was := ways[0].Was; was == nil || was.NodeID != "b" || was.Label != "edge-02" || !was.Until.Equal(last) {
-		t.Errorf("was = %+v", was)
-	}
+	f.leads(name, "nowhere address_released |")
+	was(&Was{NodeID: "b", Label: "edge-02", Until: last})
 	f.open() // the date outlives a restart
 	f.Step(t.Context())
-	f.leads("old.example.org", "nowhere address_released |")
+	f.leads(name, "nowhere address_released |")
 
-	// It says nothing about its address: it can still be this one.
-	f.machines[1] = machine("b", "edge-02")
-	f.leads("old.example.org", "not_known node_silent |")
+	// Behind NAT the server sees only where its requests come from, which changes
+	// when they go through a tunnel while the old address still leads to it.
+	f.machines[1] = reporting("10.0.0.5/8", "2001:db8::20/64")
+	f.leads(name, "not_known not_visible |")
+	f.machines[1] = machine("b", "edge-02", "203.0.113.21") // no report of its interfaces
+	f.leads(name, "not_known node_silent |")
+	was(nil)
+	f.machines[1].AddInterfaces([]string{"203.0.113.20/24", "10.7.7.7/8"}, false, false) // an old one
+	f.leads(name, "not_known node_silent |")
 	f.machines[1] = Machine{ID: "b", Label: "edge-02", Withheld: true}
-	f.leads("old.example.org", "not_known withheld |")
-	f.machines = f.machines[:1] // deleted
-	f.leads("old.example.org", "nowhere address_released |")
-	// Another machine that withholds its addresses can have it now.
-	f.machines = append(f.machines, Machine{ID: "e", Label: "edge-05", Withheld: true})
-	f.leads("old.example.org", "not_known withheld |")
+	f.leads(name, "not_known withheld |")
+
+	// Removed from Lattice, it can run and answer all the same.
 	f.machines = f.machines[:1]
+	f.leads(name, outside)
+	was(&Was{NodeID: "b", Label: "edge-02", Until: last})
+	// Another machine that withholds its addresses can have it now.
+	f.machines = []Machine{f.machines[0], {ID: "e", Label: "edge-05", Withheld: true}}
+	f.leads(name, outside)
+	if ways, _ := f.resolver().Name(name); !slices.Equal(ways[0].Doubt, []string{DoubtWithheld}) {
+		t.Errorf("doubt = %q", ways[0].Doubt)
+	}
+	f.machines[1] = reporting("203.0.113.21/24")
+	f.machines = append(f.machines, Machine{ID: "e", Label: "edge-05", Withheld: true})
+	f.leads(name, "not_known withheld |")
+	f.machines = f.machines[:2]
+	f.leads(name, "nowhere address_released |")
 
 	// Neither an old nor a failed nor a cut list of records proves it.
 	f.later(46 * time.Minute)
-	f.leads("old.example.org", "not_known part_old |")
+	f.leads(name, "not_known part_old |")
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{Status: 500, Body: "x"})
 	f.run()
-	f.leads("old.example.org", "not_known part_failed |")
+	f.leads(name, "not_known part_failed |")
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{})
 	f.fake.Configure(func(c *cffake.Setup) { c.SetMissing(1) })
 	f.run()
-	f.leads("old.example.org", "not_known part_cut |")
+	f.leads(name, "not_known part_cut |")
+}
+
+func TestTheDateOfAnAddressIsWhenItsMachineWasSeen(t *testing.T) {
+	f := newFleet(t, "example.org")
+	seen := f.clock().Add(-3 * time.Hour)
+	f.machines[1].Seen = seen
+	f.run()
+	f.later(time.Hour)
+	f.run()
+	if got := f.view().Addresses["203.0.113.20"].Until; !got.Equal(seen) {
+		t.Errorf("until = %s, want %s", got, seen)
+	}
+	if got := f.view().Addresses["203.0.113.10"].Until; !got.Equal(f.clock()) {
+		t.Errorf("until = %s for a machine that is online", got)
+	}
+	// Another machine that has it now and was seen later.
+	f.machines[0] = machine("a", "edge-01", "203.0.113.20")
+	f.run()
+	if got := f.view().Addresses["203.0.113.20"]; got.NodeID != "a" || !got.Until.Equal(f.clock()) {
+		t.Errorf("holder = %+v", got)
+	}
+}
+
+func TestAnAddressInAnOldReportIsNotCalledSomebodyElses(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.record("A", "second.example.org", "198.51.100.8")
+	f.record("A", "lan.example.org", "10.5.5.5")
+	f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+	f.machines[1].AddInterfaces([]string{"198.51.100.8/24", "10.5.5.5/8"}, false, false)
+	f.tunnel(nil, cffake.Rule{Service: "http://198.51.100.8:80"})
+	f.leads("second.example.org", "not_known node_silent |")
+	f.leads("lan.example.org", "not_known node_silent |")
+	f.leads("app.example.org", "not_known node_silent a | tunnel:home > machine:edge-01")
+	f.machines[1].AddInterfaces([]string{"198.51.100.8/24"}, false, true)
+	f.leads("second.example.org", "arrives b | machine:edge-02")
 }
 
 func TestAnUnknownAddressWhileAMachineWithholdsItsOwn(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/LatticeNet/lattice-sdk/model"
 	"github.com/LatticeNet/lattice-server/internal/agentlevel"
 	"github.com/LatticeNet/lattice-server/internal/ddns"
+	"github.com/LatticeNet/lattice-server/internal/domains/attention"
 	"github.com/LatticeNet/lattice-server/internal/domains/names"
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -52,20 +53,23 @@ func (s *Server) namesMachines() []names.Machine {
 			hosts[profile.NodeID] = append(hosts[profile.NodeID], profile.CNAMETarget)
 		}
 	}
-	nodes := s.store.Nodes()
+	nodes, now := s.store.Nodes(), s.now()
 	out := make([]names.Machine, 0, len(nodes))
 	for _, n := range nodes {
-		m := names.Machine{ID: n.ID, Label: n.EffectiveDisplayName(), Hosts: hosts[n.ID], Withheld: agentlevel.Withholds(n, model.AgentWithheldAddresses)}
+		m := names.Machine{ID: n.ID, Label: n.EffectiveDisplayName(), Hosts: hosts[n.ID], Seen: n.LastSeen, Withheld: agentlevel.Withholds(n, model.AgentWithheldAddresses)}
 		m.AddAddress(n.WireGuardIP, true)
 		if !m.Withheld {
 			for _, raw := range []string{n.PublicIP, n.PublicIPv6, n.InternalIP, n.InternalIPv6} {
 				m.AddAddress(raw, false)
 			}
-			report, _ := s.store.GuardRealitySnapshot(n.ID)
+			report, reported := s.store.GuardRealitySnapshot(n.ID)
+			m.Reported = reported && len(report.Reality.Interfaces) > 0 && now.Sub(report.ReceivedAt) <= attention.ControlReportTTL &&
+				!agentlevel.Withholds(n, model.AgentWithheldGuardReality)
+			if report.ReceivedAt.After(m.Seen) {
+				m.Seen = report.ReceivedAt
+			}
 			for _, i := range report.Reality.Interfaces {
-				for _, raw := range i.Addresses {
-					m.AddAddress(raw, strings.HasPrefix(i.Name, "tailscale") || strings.HasPrefix(i.Name, "wg"))
-				}
+				m.AddInterfaces(i.Addresses, strings.HasPrefix(i.Name, "tailscale") || strings.HasPrefix(i.Name, "wg"), m.Reported)
 			}
 		}
 		if n.Reachability != nil {

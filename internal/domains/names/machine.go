@@ -1,6 +1,9 @@
 package names
 
-import "net/netip"
+import (
+	"net/netip"
+	"time"
+)
 
 // Machine is what the fleet knows about the addresses of one machine.
 type Machine struct {
@@ -11,6 +14,32 @@ type Machine struct {
 	Hosts     []string     // names of the provider that lead to it
 	// Withheld: it does not say which addresses it has.
 	Withheld bool
+	// Seen is when it last reported anything; zero for one that never did.
+	Seen time.Time
+	// Reported: there is a current report of its interfaces. Outward are the public
+	// addresses in it. One behind NAT has none, and its Public says only where its
+	// requests seem to come from.
+	Reported bool
+	Outward  []netip.Addr
+	// Past are the addresses in a report that is too old to count.
+	Past []netip.Addr
+}
+
+// AddInterfaces files the addresses of a report about its interfaces.
+func (m *Machine) AddInterfaces(addresses []string, mesh, current bool) {
+	for _, raw := range addresses {
+		addr, ok := parseAddr(raw)
+		switch {
+		case !ok:
+		case !current:
+			m.Past = append(m.Past, addr)
+		default:
+			m.AddAddress(raw, mesh)
+			if !mesh && !private(addr) {
+				m.Outward = append(m.Outward, addr)
+			}
+		}
+	}
 }
 
 // AddAddress files an address under what it can prove.

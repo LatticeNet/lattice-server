@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -534,5 +535,30 @@ func TestTheCloudflareTokenIsNowhereElse(t *testing.T) {
 	})
 	if err != nil || !files["state.json"] || !files[names.CacheName] {
 		t.Errorf("files = %v %v", files, err)
+	}
+}
+
+// The interfaces of a machine count for as long as a report of its firewall does.
+func TestAnInterfaceReportHasAnAge(t *testing.T) {
+	f := newNamesFixture(t)
+	f.guards["node-a"].Interfaces = []model.GuardInterface{{Name: "eth0", Addresses: []string{"203.0.113.10/24", "198.51.100.200/24"}}, {Name: "wg0", Addresses: []string{"10.66.0.10/24"}}}
+	f.minute()
+	of := func() names.Machine {
+		t.Helper()
+		for _, m := range f.srv.namesMachines() {
+			if m.ID == "node-a" {
+				return m
+			}
+		}
+		t.Fatal("no node-a")
+		return names.Machine{}
+	}
+	if m := of(); !m.Reported || len(m.Outward) != 2 || len(m.Past) != 0 || !slices.Contains(m.Public, netip.MustParseAddr("198.51.100.200")) || m.Seen.IsZero() {
+		t.Errorf("with a current report = %+v", m)
+	}
+	delete(f.guards, "node-a")
+	f.minutes(6)
+	if m := of(); m.Reported || len(m.Outward) != 0 || len(m.Past) != 3 || slices.Contains(m.Public, netip.MustParseAddr("198.51.100.200")) || !slices.Contains(m.Public, netip.MustParseAddr("203.0.113.10")) {
+		t.Errorf("with an old report = %+v", m)
 	}
 }

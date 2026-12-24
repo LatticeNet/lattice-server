@@ -134,11 +134,13 @@ type Resolver struct {
 	told []string
 	// withheld: some machine does not say which addresses it has.
 	withheld bool
+	// past are the addresses in reports that are too old to count.
+	past map[netip.Addr]bool
 }
 
 // Resolver reads the import and the machines once.
 func (im *Importer) Resolver() *Resolver {
-	r := &Resolver{held: im.view(), now: im.now(), byID: map[string]*Machine{}, byAddr: map[netip.Addr][]string{}, byHost: map[string][]string{},
+	r := &Resolver{held: im.view(), now: im.now(), byID: map[string]*Machine{}, byAddr: map[netip.Addr][]string{}, byHost: map[string][]string{}, past: map[netip.Addr]bool{},
 		connects: func(string) bool { return false }}
 	r.status = im.status(r.held, r.now)
 	if r.status.Status == ImportOff {
@@ -156,6 +158,9 @@ func (im *Importer) Resolver() *Resolver {
 		m := &machines[i]
 		r.byID[m.ID] = m
 		r.withheld = r.withheld || m.Withheld
+		for _, addr := range m.Past {
+			r.past[addr] = true
+		}
 		for _, addr := range slices.Concat(m.Public, m.Mesh) {
 			r.byAddr[addr] = add(r.byAddr[addr], m.ID)
 		}
@@ -467,30 +472,43 @@ func (r *Resolver) land(w Way, content string, at time.Time) Way {
 		return r.arrive(w, ids[0], 0, at)
 	case len(ids) > 1:
 		w.end(EndNotKnown, ReasonAddressShared)
+	case r.past[addr]:
+		w.end(EndNotKnown, services.ReasonNodeSilent) // the machine can still have it
 	case private(addr):
 		w.end(EndNotKnown, ReasonAddressPrivate)
 	default:
-		last, had := r.held.Addresses[addr.String()]
-		former, listed := r.byID[last.NodeID]
-		switch {
-		case !had:
-			w.outside(addr.String(), at)
-			w.end(EndOutside, ReasonAddressUnknown)
-			if r.withheld {
-				w.Doubt = append(w.Doubt, DoubtWithheld)
-			}
-		case r.withheld:
-			w.end(EndNotKnown, services.ReasonWithheld) // it can have gone to that machine
-		case listed && !slices.ContainsFunc(former.Public, func(now netip.Addr) bool { return now.Is4() == addr.Is4() }):
-			w.end(EndNotKnown, services.ReasonNodeSilent) // it can still have it
-		default:
-			w.end(EndNowhere, ReasonAddressReleased)
-			if w.End == EndNowhere {
-				w.Was = &Was{NodeID: last.NodeID, Label: last.Label, Until: last.Until}
-			}
-		}
+		r.leave(&w, addr, at)
 	}
 	return w
+}
+
+// leave ends a way at a public address that no machine has now.
+func (r *Resolver) leave(w *Way, addr netip.Addr, at time.Time) {
+	last, had := r.held.Addresses[addr.String()]
+	former, listed := r.byID[last.NodeID]
+	was := &Was{NodeID: last.NodeID, Label: last.Label, Until: last.Until}
+	switch {
+	case !listed:
+		w.outside(addr.String(), at)
+		w.end(EndOutside, ReasonAddressUnknown)
+		if r.withheld {
+			w.Doubt = append(w.Doubt, DoubtWithheld)
+		}
+		if had {
+			w.Was = was // it was removed from Lattice, and may run and answer all the same
+		}
+	case r.withheld:
+		w.end(EndNotKnown, services.ReasonWithheld) // it can have gone to that machine
+	case !former.Reported:
+		w.end(EndNotKnown, services.ReasonNodeSilent)
+	case !slices.ContainsFunc(former.Outward, func(now netip.Addr) bool { return now.Is4() == addr.Is4() }):
+		// Behind NAT an address leads to it that its interfaces do not have.
+		w.end(EndNotKnown, services.ReasonNotVisible)
+	default:
+		if w.end(EndNowhere, ReasonAddressReleased); w.End == EndNowhere {
+			w.Was = was
+		}
+	}
 }
 
 // tunnel follows a record to a tunnel of the account that has the zone.
@@ -624,6 +642,8 @@ func (r *Resolver) rule(w Way, t *Tunnel, rule Rule) Way {
 		return w
 	case len(ids) > 1:
 		return stop(EndNotKnown, ReasonAddressShared)
+	case r.past[addr]:
+		return stop(EndNotKnown, services.ReasonNodeSilent)
 	case private(addr):
 		return stop(EndNotKnown, ReasonAddressPrivate)
 	}

@@ -260,7 +260,7 @@ func (im *Importer) expire(now time.Time) {
 	}
 }
 
-// addressesNow notes to whom each public address belongs, and keeps the last
+// addressesNow notes to whom each public address belongs and until when, and keeps the last
 // machine of those that belong to nobody any more.
 func addressesNow(before map[string]Holder, machines []Machine, now time.Time) map[string]Holder {
 	out := maps.Clone(before)
@@ -268,8 +268,18 @@ func addressesNow(before map[string]Holder, machines []Machine, now time.Time) m
 		out = map[string]Holder{}
 	}
 	for _, m := range machines {
+		// The address of a machine that is offline is the one it had when it was seen.
+		until := m.Seen
+		if until.IsZero() {
+			continue
+		}
+		if until.After(now) {
+			until = now
+		}
 		for _, addr := range m.Public {
-			out[addr.String()] = Holder{NodeID: m.ID, Label: m.Label, Until: now}
+			if last, had := out[addr.String()]; !had || !until.Before(last.Until) {
+				out[addr.String()] = Holder{NodeID: m.ID, Label: m.Label, Until: until}
+			}
 		}
 	}
 	if len(out) > maxAddresses {

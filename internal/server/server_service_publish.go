@@ -176,9 +176,9 @@ func (s *Server) handleServicePublish(w http.ResponseWriter, r *http.Request, p 
 	refuse := func(code, why string) { writeError(w, http.StatusConflict, apiError(code, why)) }
 	last, exists := s.store.ServiceLedger().Published[req.Hostname]
 	switch {
-	case exists && last.Live != nil && (last.NodeID != nodeID || last.Service != key):
+	case exists && (last.Live != nil || last.RecordID != "" || last.Pending != nil && !s.proposalClosed(last.Pending.ApprovalID)) && (last.NodeID != nodeID || last.Service != key):
 		// It does not say where: the caller may not read that node.
-		refuse(apiErrorHostnameTaken, "Lattice already publishes another service on this hostname")
+		refuse(apiErrorHostnameTaken, "this hostname cannot be published here")
 		return
 	case exists && last.Pending != nil && !s.proposalClosed(last.Pending.ApprovalID):
 		refuse(apiErrorProposalOpen, "another plan for this hostname is not decided yet")
@@ -253,7 +253,7 @@ func (s *Server) handleServicePublish(w http.ResponseWriter, r *http.Request, p 
 		if ok != exists || pendingID(name) != pendingID(last) || (name.Live == nil) != (last.Live == nil) {
 			return errLedgerMoved
 		}
-		if name.Live == nil {
+		if name.Live == nil && name.RecordID == "" {
 			name.NodeID, name.Service = nodeID, key
 		}
 		name.Hostname, name.Pending = req.Hostname, &spec
@@ -345,6 +345,16 @@ func (s *Server) requirePublishable(ctx context.Context, a model.Approval) error
 func (s *Server) handleServicePublishTaskResult(r *http.Request, a model.Approval, task model.Task, result model.TaskResult, done bool) error {
 	p, name, err := s.publicationOf(a)
 	if err != nil {
+		for _, n := range s.store.ServiceLedger().Published {
+			if n.Pending != nil && n.Pending.ApprovalID == a.ID && n.NodeID == a.NodeID {
+				p = services.Publication{Hostname: n.Hostname, NodeID: n.NodeID, Spec: *n.Pending}
+				if done {
+					return s.closeFront(r, a, task, result, p, "the tunnel profile of this plan is gone")
+				}
+				_ = s.changePublished(p, func(np *store.PublishedName, _ *store.ServiceLedger) { np.Pending = nil })
+				return s.closeServiceApproval(r, a, task, result, "")
+			}
+		}
 		return fmt.Errorf("approval %s publishes no name: %w", a.ID, err)
 	}
 	if !done {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/LatticeNet/lattice-sdk/model"
@@ -164,12 +165,14 @@ func NormalizeTrial(r model.ServiceTrialProposalRequest) (model.ServiceTrialProp
 	switch {
 	case len(r.UnitContent) > maxUnitContent:
 		return r, problem("unit_content", "must be at most %d KiB", maxUnitContent>>10)
-	case !utf8.ValidString(r.UnitContent) || strings.ContainsFunc(r.UnitContent, func(c rune) bool { return c < ' ' && c != '\n' && c != '\t' || c == 0x7f }):
+	case !utf8.ValidString(r.UnitContent) || strings.ContainsFunc(r.UnitContent, func(c rune) bool { return (c != '\n' && c != '\t') && (unicode.IsControl(c) || unicode.Is(unicode.Cf, c)) }):
 		return r, problem("unit_content", "must be plain text")
 	case strings.HasSuffix(r.UnitContent, `\`):
 		return r, problem("unit_content", "must not end in the middle of a line")
 	case r.UnitContent != "" && !strings.HasPrefix(firstDirective(r.UnitContent), "["):
 		return r, problem("unit_content", "must begin with a section such as [Service]")
+	case mentionsProtectedUnit(r.UnitContent):
+		return r, ErrTrialUnit
 	}
 	for field, value := range map[string]string{"exec_start": r.ExecStart, "working_directory": r.WorkingDirectory} {
 		if len(value) > maxUnitLine || hasControl(value) || strings.HasSuffix(value, `\`) {
@@ -231,7 +234,18 @@ func firstDirective(content string) string {
 }
 
 func hasControl(s string) bool {
-	return !utf8.ValidString(s) || strings.ContainsFunc(s, func(c rune) bool { return c < ' ' || c == 0x7f })
+	return !utf8.ValidString(s) || strings.ContainsFunc(s, func(c rune) bool {
+		return unicode.IsControl(c) || unicode.Is(unicode.Cf, c)
+	})
+}
+
+func mentionsProtectedUnit(content string) bool {
+	for _, p := range protectedUnits {
+		if strings.Contains(content, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDirective(content, name string) bool { return slices.Contains(directives(content), name) }
@@ -261,7 +275,7 @@ func checkArtifact(r model.ServiceTrialProposalRequest) error {
 		return problem("artifact_url", "must not carry credentials: the plan shows it")
 	case !sha256RE.MatchString(r.ArtifactSHA256):
 		return problem("artifact_sha256", "must be the SHA256 of the artifact, 64 hexadecimal digits")
-	case !installPathRE.MatchString(r.InstallPath), path.Clean(r.InstallPath) != r.InstallPath:
+	case !installPathRE.MatchString(r.InstallPath), path.Clean(r.InstallPath) != r.InstallPath, strings.Contains(r.InstallPath, "/systemd/"):
 		return problem("install_path", "must be a file below /usr/local, /opt, /srv or /var/lib")
 	}
 	return nil

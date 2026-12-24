@@ -8728,7 +8728,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, p princip
 	if !s.requireDecisionSession(w, p, approval) || !s.requireApprovalDecisionScopes(w, p, approval) {
 		return
 	}
-	if (req.QueueApply || approvalTakesEffectAtOnce(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
+	if (req.QueueApply || approvalTakesEffectAtOnce(approval) || approvalNeedsSession(approval)) && !s.requireOrderStepUp(w, p, req.StepUpGrant, model.AuditEvent{NodeID: approval.NodeID, Action: "network." + approval.Plugin + ".approve",
 		Scope: approvalDecisionAuditScope(approval), Metadata: map[string]string{"approval_id": approval.ID}}) {
 		return
 	}

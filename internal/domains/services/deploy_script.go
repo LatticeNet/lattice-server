@@ -198,6 +198,14 @@ mkdir "$D" 2>/dev/null || fail "this trial was started before"
 `
 	undo := `if [ -e "$D/armed" ]; then
 revert apply_failed || say "the revert did not run"
+if [ -e "$FILE" ]; then
+  rm -f "$FILE" "/run/systemd/system/` + trialRevertUnit(t.ID) + `"
+  [ -z "$DROPIN_DIR" ] || rmdir "$DROPIN_DIR" 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl reset-failed "$U" 2>/dev/null || true
+  if [ "$(cat "$D/prior_active" 2>/dev/null)" = 1 ]; then systemctl restart "$U" || true; else systemctl stop "$U" 2>/dev/null || true; fi
+  [ ! -e "$D/installed" ] || rm -f "$INSTALL"
+fi
 else
 [ ! -e "$D/installed" ] || rm -f "$INSTALL"
 rm -rf "$D"
@@ -236,10 +244,12 @@ systemd-run --quiet --unit="lattice-trial-timer-$T" --on-active=%ds --timer-prop
 systemctl stop "$U" 2>/dev/null || true
 [ -z "$DROPIN_DIR" ] || mkdir -p "$DROPIN_DIR"
 `, r.TrialSec) + WriteFile(`"$FILE.new"`, trialUnit(t)) + `chmod 0644 "$FILE.new"
+[ ! -e "$D/decided.lock" ] || fail "the trial of $U ended while $U was stopping"
 mv -f "$FILE.new" "$FILE"
 systemctl daemon-reload
 printf '%s %s ' "$(prop FragmentPath)" "$(prop DropInPaths)" | grep -Fq "$FILE " || fail "systemd does not read $FILE"
 [ "$(prop Restart)" = no ] || fail "another file makes systemd start $U again, so its end would go unnoticed"
+[ ! -e "$D/decided.lock" ] || fail "the trial of $U ended"
 systemctl start "$U" || fail "$U does not start: $(prop Result)"
 N=0
 while :; do

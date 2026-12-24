@@ -179,12 +179,13 @@ type Held struct {
 	parents  map[string]bool     // names that only have records below them
 	byZone   map[string]*Zone
 	accounts map[string]*Account
+	guards   map[string]*guards // by account
 }
 
 // index prepares the lookups that every question needs.
 func (h *Held) index() *Held {
 	h.byName, h.parents = map[string][]Record{}, map[string]bool{}
-	h.byZone, h.accounts = map[string]*Zone{}, map[string]*Account{}
+	h.byZone, h.accounts, h.guards = map[string]*Zone{}, map[string]*Account{}, map[string]*guards{}
 	for i := range h.Zones {
 		h.byZone[h.Zones[i].Name] = &h.Zones[i]
 	}
@@ -202,6 +203,7 @@ func (h *Held) index() *Held {
 	}
 	for i := range h.Accounts {
 		h.accounts[h.Accounts[i].ID] = &h.Accounts[i]
+		h.guards[h.Accounts[i].ID] = guardsOf(h.Accounts[i].Apps)
 	}
 	return h
 }

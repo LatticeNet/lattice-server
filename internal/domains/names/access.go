@@ -23,21 +23,70 @@ const (
 	ReasonWildcardName = "wildcard_name"
 )
 
-// access finds the applications before a name. proxied is about its own record, and
-// anyProxied about every record on the way.
-func (r *Resolver) access(z *Zone, name string, proxied, anyProxied bool) services.Access {
+// guard is a host or a path of one that an application stands before.
+type guard struct {
+	app         *App
+	host, whole string
+}
+
+// guards finds the applications before a name without looking at each.
+type guards struct {
+	exact            map[string][]guard
+	wild             []guard // with a "*" in the host
+	workers, unclear bool
+}
+
+func guardsOf(apps []App) *guards {
+	g := &guards{exact: map[string][]guard{}}
+	for i := range apps {
+		app := &apps[i]
+		g.workers, g.unclear = g.workers || app.Workers, g.unclear || app.Unclear
+		for _, whole := range app.Hosts {
+			host, _, _ := strings.Cut(whole, "/")
+			if one := (guard{app, host, whole}); strings.Contains(host, "*") {
+				g.wild = append(g.wild, one)
+			} else {
+				g.exact[host] = append(g.exact[host], one)
+			}
+		}
+	}
+	return g
+}
+
+// before lists what stands before a name. below says that an application covers a
+// part of what a wildcard name stands for.
+func (g *guards) before(name string) (found []guard, below bool) {
+	found = slices.Clone(g.exact[name])
+	for _, one := range g.wild {
+		if coversLabels(one.host, name) {
+			found = append(found, one)
+		}
+	}
+	if under, wild := strings.CutPrefix(name, "*"); wild {
+		inside := func(host string) bool { return host != name && strings.HasSuffix(host, under) }
+		for host := range g.exact {
+			below = below || inside(host)
+		}
+		below = below || slices.ContainsFunc(g.wild, func(one guard) bool { return inside(one.host) })
+	}
+	return found, below
+}
+
+// Access finds the applications before the name of a way.
+func (r *Resolver) Access(w Way) services.Access {
 	unknown := func(reason string) services.Access {
 		return services.Access{State: EndNotKnown, Reason: reason}
 	}
+	proxied := w.Proxied && !w.zone.Paused
 	switch {
-	case !z.Served:
+	case !w.zone.Served:
 		return unknown(ReasonZoneNotServed)
-	case !proxied && anyProxied:
+	case !proxied && slices.Contains(w.Doubt, DoubtProxied):
 		return unknown(ReasonChainProxied)
 	case !proxied:
 		return services.Access{State: AccessNoEffect}
 	}
-	account := r.held.accounts[z.Account]
+	account := r.held.accounts[w.zone.Account]
 	if account == nil {
 		return unknown(ReasonNever)
 	}
@@ -45,50 +94,38 @@ func (r *Resolver) access(z *Zone, name string, proxied, anyProxied bool) servic
 	if gap := account.AppsRead.gap(r.now); gap != "" {
 		return unknown(gap)
 	}
-	var best *App
-	bestHost := ""
+	all := r.held.guards[account.ID]
+	found, below := all.before(w.Name)
+	var best *guard
 	var paths []string
-	workers, unclear, below := false, false, false
-	for i := range account.Apps {
-		app := &account.Apps[i]
-		workers, unclear = workers || app.Workers, unclear || app.Unclear
-		for _, whole := range app.Hosts {
-			host, path, _ := strings.Cut(whole, "/")
-			if under, wild := strings.CutPrefix(name, "*"); wild && host != name && strings.HasSuffix(host, under) {
-				below = true
-			}
-			if !coversLabels(host, name) {
-				continue
-			}
-			if app.Unclear {
-				return unknown(ReasonAppUnclear)
-			}
-			if path != "" {
-				paths = append(paths, whole)
-				continue
-			}
-			if best == nil || moreSpecific(host, bestHost) {
-				best, bestHost = app, host
-			}
+	for i := range found {
+		one := &found[i]
+		switch {
+		case one.app.Unclear:
+			return unknown(ReasonAppUnclear)
+		case one.whole != one.host:
+			paths = append(paths, one.whole)
+		case best == nil || moreSpecific(one.host, best.host):
+			best = one
 		}
 	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	switch {
 	case best != nil:
-		for _, public := range best.Public {
-			if host, _, _ := strings.Cut(public, "/"); host == bestHost {
+		for _, public := range best.app.Public {
+			if host, _, _ := strings.Cut(public, "/"); host == best.host {
 				paths = append(paths, public)
 			}
 		}
-		out := services.Access{State: AccessApp, App: best.Name, Host: bestHost, Decisions: best.Decisions, Paths: paths}
-		if slices.Contains(best.Decisions, "bypass") {
+		out := services.Access{State: AccessApp, App: best.app.Name, Host: best.host, Decisions: best.app.Decisions, Paths: paths}
+		if slices.Contains(out.Decisions, "bypass") {
 			out.State = AccessBypass
 		}
 		return out
-	case unclear:
+	case all.unclear:
 		return unknown(ReasonAppUnclear)
-	case workers:
+	case all.workers:
 		return unknown(ReasonWorkerApp)
 	case below:
 		return unknown(ReasonWildcardName)

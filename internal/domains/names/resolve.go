@@ -73,7 +73,7 @@ type Way struct {
 	End, Reason               string
 	NodeID                    string
 	Was                       *Was
-	Access                    services.Access
+	zone                      *Zone
 
 	// Host is the name the request has when it arrives at the machine, and Local
 	// where a tunnel hands it over there.
@@ -315,27 +315,21 @@ func (r *Resolver) lookup(name string) (z *Zone, records []Record, wildcard, rea
 
 // follow goes from one record as far as the fleet's own addresses.
 func (r *Resolver) follow(z *Zone, rec Record, name, wildcard string) []Way {
-	proxied := rec.Proxied && !z.Paused
-	w := Way{Name: name, Type: rec.Type, Zone: z.Name, Content: rec.Content, Proxied: rec.Proxied, Host: name,
+	w := Way{Name: name, Type: rec.Type, Zone: z.Name, Content: rec.Content, Proxied: rec.Proxied, Host: name, zone: z,
 		Hops: []services.Hop{{Kind: services.HopName, Label: name, Record: rec.Type, Proxied: &rec.Proxied, Wildcard: wildcard}}}
-	if proxied {
+	if rec.Proxied && !z.Paused {
 		w.Doubt = []string{DoubtProxied}
 	}
 	w.uses(z.Read, r.now)
-	var out []Way
 	if !z.Served {
 		w.end(EndNotKnown, ReasonZoneNotServed)
-		out = []Way{w}
-	} else if own, _, _, reason := r.lookup(name); own != z || reason == ReasonDelegated {
+		return []Way{w}
+	}
+	if own, _, _, reason := r.lookup(name); own != z || reason == ReasonDelegated {
 		w.end(EndNotKnown, ReasonDelegated) // a zone or nameserver further down answers
-		out = []Way{w}
-	} else {
-		out = r.step(w, z, rec, []string{name})
+		return []Way{w}
 	}
-	for i := range out {
-		out[i].Access = r.access(z, name, proxied, slices.Contains(out[i].Doubt, DoubtProxied))
-	}
-	return out
+	return r.step(w, z, rec, []string{name})
 }
 
 func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) []Way {

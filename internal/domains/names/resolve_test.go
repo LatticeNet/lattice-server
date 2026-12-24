@@ -169,11 +169,11 @@ func TestZonesThatCloudflareDoesNotAnswerFor(t *testing.T) {
 	seen := map[string]Way{}
 	f.resolver().All(func(w Way) { seen[w.Name] = w })
 	for _, name := range []string{"a.pending.example", "a.partial.example"} {
-		if w := seen[name]; w.End != EndNotKnown || w.Reason != ReasonZoneNotServed || w.Access.Reason != ReasonZoneNotServed {
+		if w := seen[name]; w.End != EndNotKnown || w.Reason != ReasonZoneNotServed || f.resolver().Access(w).Reason != ReasonZoneNotServed {
 			t.Errorf("%s = %+v", name, w)
 		}
 	}
-	if w := seen["a.paused.example"]; w.NodeID != "a" || len(w.Doubt) != 0 || w.Access.State != AccessNoEffect {
+	if w := seen["a.paused.example"]; w.NodeID != "a" || len(w.Doubt) != 0 || f.resolver().Access(w).State != AccessNoEffect {
 		t.Errorf("a paused zone = %+v", w)
 	}
 }
@@ -475,7 +475,7 @@ func TestAccessBeforeAName(t *testing.T) {
 		f.fake.Configure(func(s *cffake.Setup) { s.SetApps("acc1", c.apps...) })
 		f.run()
 		ways, _ := f.resolver().Name(name)
-		if got, _ := json.Marshal(ways[0].Access); string(got) != c.want {
+		if got, _ := json.Marshal(f.resolver().Access(ways[0])); string(got) != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.what, got, c.want)
 		}
 	}
@@ -486,7 +486,7 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	check := func(f *fixture, name string, want services.Access) {
 		t.Helper()
 		ways, _ := f.resolver().Name(name)
-		if got := ways[0].Access; got.State != want.State || got.Reason != want.Reason {
+		if got := f.resolver().Access(ways[0]); got.State != want.State || got.Reason != want.Reason {
 			t.Errorf("access = %+v, want %+v", got, want)
 		}
 	}

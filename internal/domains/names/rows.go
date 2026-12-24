@@ -27,9 +27,9 @@ type Row struct {
 
 // Join follows a way on the machine where it arrives. may reports whether the
 // caller may read a machine; the others stay hidden.
-func Join(w Way, ground *services.Ground, may func(nodeID string) bool) []Row {
+func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) bool) []Row {
 	row := Row{Name: w.Name, Type: w.Type, Zone: w.Zone, Content: w.Content, Proxied: w.Proxied, URLPath: w.URLPath,
-		End: w.End, Reason: w.Reason, NodeID: w.NodeID, Was: w.Was, Doubt: w.Doubt, Access: w.Access, Path: hide(w.Hops, may)}
+		End: w.End, Reason: w.Reason, NodeID: w.NodeID, Was: w.Was, Doubt: w.Doubt, Access: r.Access(w), Path: hide(w.Hops, may)}
 	if row.Was != nil && !may(row.Was.NodeID) {
 		row.Was = nil
 	}
@@ -51,14 +51,14 @@ func Join(w Way, ground *services.Ground, may func(nodeID string) bool) []Row {
 	}
 	out := make([]Row, 0, len(onward))
 	for _, on := range onward {
-		r := row
-		r.ServiceID = on.ServiceID
-		r.Path = slices.Concat(row.Path, on.Hops)
-		r.Doubt = slices.Concat(row.Doubt, on.Doubt)
+		one := row
+		one.ServiceID = on.ServiceID
+		one.Path = slices.Concat(row.Path, on.Hops)
+		one.Doubt = slices.Concat(row.Doubt, on.Doubt)
 		way := w
 		way.end(on.End, on.Reason)
-		r.End, r.Reason = way.End, way.Reason
-		out = append(out, r)
+		one.End, one.Reason = way.End, way.Reason
+		out = append(out, one)
 	}
 	return out
 }
@@ -91,7 +91,7 @@ func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) [
 			port    int
 		}
 		had := map[target]bool{}
-		for _, row := range Join(w, ground, may) {
+		for _, row := range r.Join(w, ground, may) {
 			// A front can listen on several ports for one name and target.
 			at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
 			if row.ServiceID == "" || !had[at] {
@@ -113,7 +113,7 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 		if w.End != "" || !where(w.NodeID) {
 			return
 		}
-		for _, row := range Join(w, ground, where) {
+		for _, row := range r.Join(w, ground, where) {
 			if row.End == EndService && !slices.Contains(out[row.ServiceID], row.Name) {
 				out[row.ServiceID] = append(out[row.ServiceID], row.Name)
 			}
@@ -150,7 +150,7 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 		if w.NodeID != nodeID || w.End != "" {
 			return
 		}
-		for _, row := range Join(w, ground, may) {
+		for _, row := range r.Join(w, ground, may) {
 			at := slices.IndexFunc(row.Path, func(h services.Hop) bool { return h.Kind == services.HopService && h.ID == service })
 			if at < 0 {
 				continue

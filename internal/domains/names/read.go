@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // origin is how a tunnel talks to the service of a rule.
@@ -318,7 +319,11 @@ func readRules(ctx context.Context, c *client, base string) ([]Rule, bool, *call
 		if fail := cmp.Or(tooLong(maxHost, r.Hostname, r.Origin.Host, answer.Config.Origin.Host), tooLong(maxField, r.Path, r.Service)); fail != nil {
 			return nil, false, fail
 		}
-		rule := Rule{Host: hostOf(r.Hostname), Path: label(r.Path), Service: withoutUser(exactly(r.Service)), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
+		path := label(r.Path)
+		if path == "" && r.Path != "" {
+			path = string(unicode.ReplacementChar) // a rule without a path takes everything
+		}
+		rule := Rule{Host: hostOf(r.Hostname), Path: path, Service: withoutUser(exactly(r.Service)), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
 		if host, _, err := net.SplitHostPort(rule.SendHost); err == nil {
 			rule.SendHost = host
 		}

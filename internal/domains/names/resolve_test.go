@@ -385,6 +385,19 @@ func TestWhereATunnelLeads(t *testing.T) {
 }
 
 // Nothing that a tunnel lacks is told as missing while a part of it is not known.
+func TestARuleWithAPathThatCannotBeShownIsNotForEverything(t *testing.T) {
+	for _, path := range []string{"\u200b", " ", "\u202e\u2028"} {
+		f := newFleet(t, "example.org")
+		f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+		f.tunnel(nil, cffake.Rule{Path: path, Service: "http_status:404"}, cffake.Rule{Hostname: "app.example.org", Path: path, Service: "http_status:403"},
+			cffake.Rule{Hostname: "app.example.org", Service: "http://localhost:80"})
+		f.leads("app.example.org", "nowhere tunnel_answers | tunnel:home", "nowhere tunnel_answers | tunnel:home", "arrives a | tunnel:home > machine:edge-01")
+		if ways, _ := f.resolver().Name("app.example.org"); ways[0].URLPath != "\ufffd" || ways[2].URLPath != "" {
+			t.Errorf("%q is shown as %q", path, ways[0].URLPath)
+		}
+	}
+}
+
 func TestATunnelIsNotCalledMissingWithoutProof(t *testing.T) {
 	const name = "app.example.org"
 	down := func(t *cffake.Tunnel) { t.Status = "down" }

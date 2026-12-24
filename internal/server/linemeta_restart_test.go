@@ -383,3 +383,143 @@ func TestLineMetaFilesNothingEqualToTheApprovedPlan(t *testing.T) {
 		t.Fatalf("a plan equal to the approved one was filed: %+v", got)
 	}
 }
+
+const lineMetaCapOfOne = `[{"name":"linemeta","writer":"` + systemActorID + `","plugin":"` + singBoxLineMetaPlugin + `","queue":true,"daily_cap":1}]`
+
+// addLine gives a node one more line, which is a change worth a plan.
+func (f *lineMetaFleet) addLine(nodeID, tag, port string) {
+	inv := f.inv[nodeID]
+	inv.Nodes = append(slices.Clone(inv.Nodes), model.SingBoxNode{Name: tag, Protocol: "trojan", Network: "tcp", Address: inv.Nodes[0].Address, Port: port, OutboundRef: "direct"})
+	f.inv[nodeID] = inv
+}
+
+func (f *lineMetaFleet) audits(action string) int {
+	n := 0
+	for _, ev := range f.st.AuditEvents() {
+		if ev.Action == action {
+			n++
+		}
+	}
+	return n
+}
+
+func TestLineMetaPlanLeftAtTheCapIsApprovedAfterMidnight(t *testing.T) {
+	f, _ := settledLineMetaFleet(t, lineMetaCapOfOne)
+	for _, nodeID := range []string{"relay-1", "exit-b", "exit-c"} {
+		f.addLine(nodeID, "extra.json", "9443")
+	}
+	f.post("relay-1", "exit-b", "exit-c")
+	f.only("relay-1", model.ApprovalApproved)
+	waitingB, waitingC := f.only("exit-b", model.ApprovalPending), f.only("exit-c", model.ApprovalPending)
+
+	// The rest of the day the plans wait, and each post does not ask again.
+	skips := f.audits("approval.auto_skip")
+	for range 4 {
+		f.post("exit-b", "exit-c")
+	}
+	if got := f.audits("approval.auto_skip"); got != skips || skips != 2 {
+		t.Fatalf("auto_skip events = %d after more posts, %d before, want 2 and 2", got, skips)
+	}
+
+	// The new day has room for one of the two, although both are from yesterday.
+	f.advance(24 * time.Hour)
+	f.post("exit-b", "exit-c", "exit-b", "exit-c")
+	if got := f.stored(waitingB.ID); got.Status != model.ApprovalApproved || got.Plan != waitingB.Plan {
+		t.Fatalf("the first waiting plan is %s on the next day, want approved as filed", got.Status)
+	}
+	if got := f.stored(waitingC.ID); got.Status != model.ApprovalPending {
+		t.Fatalf("the second waiting plan is %s: a decision about yesterday's plan must count for today", got.Status)
+	}
+
+	f.advance(24 * time.Hour)
+	f.post("exit-c")
+	if got := f.stored(waitingC.ID); got.Status != model.ApprovalApproved {
+		t.Fatalf("the second waiting plan is %s on the third day, want approved", got.Status)
+	}
+	if tasks := len(f.st.Tasks()); tasks != 3 {
+		t.Fatalf("%d apply tasks, want one per approved plan", tasks)
+	}
+}
+
+func TestLineMetaPlanReplacedInPlaceIsOfferedToTheRule(t *testing.T) {
+	f, _ := settledLineMetaFleet(t, "")
+	f.addLine("relay-1", "extra.json", "9443")
+	f.post("relay-1")
+	waiting := f.only("relay-1", model.ApprovalPending)
+
+	f.srv.approvalAutoRules, _ = parseApprovalAutoRules(lineMetaCapOfOne)
+	f.addLine("relay-1", "more.json", "9444")
+	f.post("relay-1")
+	got := f.stored(waiting.ID)
+	if got.Status != model.ApprovalApproved || !strings.Contains(got.Plan, `"tag": "more.json"`) {
+		t.Fatalf("the replaced plan is %s, want approved with the new line: %s", got.Status, got.Plan)
+	}
+	if got.Action != lineMetaApplyActionPrefix+lineMetaSHA([]byte(got.Plan)) {
+		t.Fatalf("the action does not bind the replaced plan: %s", got.Action)
+	}
+}
+
+func TestLineMetaRetiresAPendingPlanWithNothingToChange(t *testing.T) {
+	t.Run("same content as the applied plan", func(t *testing.T) {
+		f, applied := settledLineMetaFleet(t, lineMetaCapOfOne)
+		stale := f.setStatus(f.planNamed("exit-c"), model.ApprovalPending)
+		f.restart()
+		f.post("relay-1")
+		got := f.stored(stale.ID)
+		if got.Status != model.ApprovalRejected || got.Reason != lineMetaRetiredReason {
+			t.Fatalf("the pending plan is %s (%q), want rejected with the reason", got.Status, got.Reason)
+		}
+		if got := f.stored(applied.ID); got.Status != model.ApprovalApplied || len(f.st.Tasks()) != 0 {
+			t.Fatalf("retiring touched the applied plan (%s) or queued a task", got.Status)
+		}
+	})
+	t.Run("the change was taken back", func(t *testing.T) {
+		f, _ := settledLineMetaFleet(t, "")
+		unchanged := f.inv["relay-1"]
+		f.addLine("relay-1", "extra.json", "9443")
+		f.post("relay-1")
+		pending := f.only("relay-1", model.ApprovalPending)
+		f.inv["relay-1"] = unchanged
+		f.post("relay-1")
+		if got := f.stored(pending.ID); got.Status != model.ApprovalRejected || got.Reason != lineMetaRetiredReason {
+			t.Fatalf("the pending plan is %s (%q), want rejected with the reason", got.Status, got.Reason)
+		}
+	})
+	t.Run("a sync a person asked for stays", func(t *testing.T) {
+		f, _ := settledLineMetaFleet(t, lineMetaCapOfOne)
+		if _, err := f.srv.queueLineMetaSync(lineUserTestPrincipal(), "relay-1"); err != nil {
+			t.Fatal(err)
+		}
+		asked := f.only("relay-1", model.ApprovalPending)
+		f.restart()
+		f.post("exit-c", "relay-1", "exit-b", "relay-1")
+		if got := f.stored(asked.ID); got.Status != model.ApprovalPending || got.ActorID != asked.ActorID || got.Plan != asked.Plan {
+			t.Fatalf("discovery changed a sync a person asked for: %+v", got)
+		}
+	})
+}
+
+func TestLineMetaFailedPlanWaitsForAPersonUntilItIsOutdated(t *testing.T) {
+	f, _ := settledLineMetaFleet(t, lineMetaCapOfOne)
+	unchanged := f.inv["relay-1"]
+	f.addLine("relay-1", "extra.json", "9443")
+	f.post("relay-1")
+	approved := f.only("relay-1", model.ApprovalApproved)
+	task := f.st.Tasks()[0]
+	r, _ := http.NewRequest(http.MethodPost, "/api/agent/task-result", nil)
+	if err := f.srv.handleLineMetaTaskResult(r, approved, task, model.TaskResult{TaskID: task.ID, ExitCode: 1}); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(24 * time.Hour)
+	f.post("relay-1")
+	got := f.stored(approved.ID)
+	if got.Status != model.ApprovalPending || !strings.HasPrefix(got.Reason, "execution failed") {
+		t.Fatalf("the failed plan is %s (%q), want pending with the failure", got.Status, got.Reason)
+	}
+
+	f.inv["relay-1"] = unchanged
+	f.post("relay-1")
+	if got := f.stored(approved.ID); got.Status != model.ApprovalRejected {
+		t.Fatalf("the failed plan is %s after the change was taken back, want rejected", got.Status)
+	}
+}

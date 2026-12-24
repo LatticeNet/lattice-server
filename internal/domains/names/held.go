@@ -154,7 +154,8 @@ type App struct {
 	Decisions []string `json:"decisions,omitempty"`
 	// Workers: it covers Workers, whose names it does not say.
 	Workers bool `json:"workers,omitempty"`
-	// Unclear is an application of a type this server does not know.
+	// Unclear is an application, or a destination of one, of a type this server does
+	// not know.
 	Unclear bool `json:"unclear,omitempty"`
 }
 

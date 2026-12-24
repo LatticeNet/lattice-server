@@ -120,7 +120,7 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		res.Connect(ground.Cloudflared)
+		res.Connect(ground.Cloudflared, ground.Names())
 		rows = res.Rows(ground, may)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"as_of": s.now().UTC(), "import": res.Status(), "names": rows})
@@ -156,14 +156,14 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground) error {
 	missing := slices.DeleteFunc(res.Connectors(), ground.Has)
 	if len(missing) == 0 {
-		res.Connect(ground.Cloudflared)
+		res.Connect(ground.Cloudflared, ground.Names())
 		return nil
 	}
 	more, err := services.GroundOf(r.Context(), s.serviceHost(), missing, s.earlierUses())
 	if err != nil {
 		return err
 	}
-	res.Connect(func(nodeID string) bool { return ground.Cloudflared(nodeID) || more.Cloudflared(nodeID) })
+	res.Connect(func(nodeID string) bool { return ground.Cloudflared(nodeID) || more.Cloudflared(nodeID) }, ground.Names())
 	return nil
 }
 
@@ -177,14 +177,16 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 		return nil
 	}
 	res := s.names.Resolver()
+	if res.Status().ReadAt != nil {
+		if err := s.connect(r, res, item.Ground); err != nil {
+			return err
+		}
+	}
 	if gap := res.Complete(); gap != "" {
 		section = services.NotKnown(gap)
 	}
 	if res.Status().ReadAt == nil {
 		return nil
-	}
-	if err := s.connect(r, res, item.Ground); err != nil {
-		return err
 	}
 	item.ReachedBy.SetPaths(res.OnPage(node.ID, item.Service.ID, item.ReachedBy.Paths, item.Ground,
 		func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }, principalHasNodeRestriction(p)))

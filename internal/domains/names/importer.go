@@ -211,7 +211,9 @@ func (im *Importer) run(ctx context.Context, token string) {
 	next.Addresses = addressesNow(next.Addresses, im.machines(), now)
 	im.held.Store(next.index())
 	im.mu.Lock()
-	im.nextAt = started.Add(runEvery)
+	if !im.askedAt.After(started) {
+		im.nextAt = started.Add(runEvery)
+	}
 	im.mu.Unlock()
 	im.save(next)
 	im.tell(next.summary(now))

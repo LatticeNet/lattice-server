@@ -36,6 +36,7 @@ type Ground struct {
 type groundNode struct {
 	services []*Service
 	paths    []Path // without the name and the machine
+	cut      bool   // there are more paths
 	uses     []presented
 }
 
@@ -78,7 +79,7 @@ func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Grou
 		}
 	}
 	for _, at := range g.nodes {
-		at.paths = g.n.wholePaths(at.services)
+		at.paths, at.cut = g.n.wholePaths(at.services)
 	}
 	g.addUses(CertificatesOf(r.snap), r.snap.Edges, earlier)
 	return g
@@ -86,7 +87,7 @@ func (r *roster) ground(nodes []model.Node, earlier map[string]EarlierUse) *Grou
 
 // wholePaths lists the ways through the fronts of a machine, without those that
 // are the beginning of a longer one.
-func (n *neighbours) wholePaths(on []*Service) (out []Path) {
+func (n *neighbours) wholePaths(on []*Service) (out []Path, cut bool) {
 	key := func(p Path, hops int) string {
 		k := p.Name
 		for _, h := range p.Hops[:hops] {
@@ -96,10 +97,11 @@ func (n *neighbours) wholePaths(on []*Service) (out []Path) {
 	}
 	begun := map[string]bool{}
 	for _, s := range on {
-		if len(n.into[s.ID]) == 0 && len(n.outOf[s.ID]) == 0 {
+		if len(n.into[s.ID]) == 0 {
 			continue
 		}
-		paths, _ := n.pathsTo(s)
+		paths, more := n.pathsTo(s)
+		cut = cut || more
 		for _, p := range paths {
 			p.Hops = slices.DeleteFunc(p.Hops, func(h Hop) bool { return h.Kind != HopService })
 			for hops := 1; hops < len(p.Hops); hops++ {
@@ -108,7 +110,19 @@ func (n *neighbours) wholePaths(on []*Service) (out []Path) {
 			out = append(out, p)
 		}
 	}
-	return slices.DeleteFunc(out, func(p Path) bool { return begun[key(p, len(p.Hops))] })
+	return slices.DeleteFunc(out, func(p Path) bool { return begun[key(p, len(p.Hops))] }), cut
+}
+
+// Names lists the names that the fronts of the machines answer for.
+func (g *Ground) Names() (out []string) {
+	for _, at := range g.nodes {
+		for _, p := range at.paths {
+			if p.Name != "" {
+				out = append(out, p.Name)
+			}
+		}
+	}
+	return out
 }
 
 func (g *Ground) addUses(certs Certificates, edges []graph.EdgeRecord, earlier map[string]EarlierUse) {
@@ -182,7 +196,11 @@ func (g *Ground) Named(nodeID, host string) []Onward {
 	if by != nil {
 		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID}}
 	}
-	if gap := g.gap(nodeID); gap != "" {
+	gap := g.gap(nodeID)
+	if at.cut {
+		gap = cmp.Or(gap, ReasonListCut)
+	}
+	if gap != "" {
 		return []Onward{{End: StateNotKnown, Reason: gap}}
 	}
 	return []Onward{{End: HopMachine, Reason: ReasonNoRule}}
@@ -239,7 +257,7 @@ func (l Listener) takes(addr netip.Addr) bool {
 	}
 	host = host.Unmap()
 	if !addr.IsValid() {
-		return host.IsLoopback() || host.IsUnspecified()
+		return host.IsUnspecified() || host == netip.IPv6Loopback() || host == netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	}
 	// A listener on :: takes IPv4 as well unless the program says otherwise.
 	return host == addr || host.IsUnspecified() && (host.Is6() || addr.Is4()) || addr.IsUnspecified() && host.IsLoopback()

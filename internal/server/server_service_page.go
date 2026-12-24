@@ -655,6 +655,10 @@ func serviceCheckMatch(node model.Node, item *services.Item, mon model.Monitor) 
 		return "", false
 	}
 	for _, path := range item.ReachedBy.Paths {
+		// A wildcard record says nothing about a host that may have its own.
+		if wildcard := strings.HasPrefix(path.Name, "*.") && path.Hops[0].Record != ""; wildcard && !sameHost(path.Name, host) {
+			continue
+		}
 		if proto == model.NetProtoTCP && services.Covers(path.Name, host) {
 			return "name", false
 		}

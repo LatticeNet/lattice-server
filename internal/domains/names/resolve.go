@@ -43,9 +43,13 @@ const (
 	ReasonUnixSocket       = "unix_socket"
 	ReasonLoop             = "loop"
 	ReasonForbidden        = "forbidden"
+	// ReasonUnfollowed: some name could not be followed to its end.
+	ReasonUnfollowed = "unfollowed"
 
 	DoubtProxied          = "proxied"
 	DoubtTunnelNotProxied = "tunnel_not_proxied"
+	// DoubtWithheld: a machine of the fleet does not say which addresses it has.
+	DoubtWithheld = "address_withheld"
 
 	tunnelSuffix = ".cfargotunnel.com"
 	maxSteps     = 8 // CNAMEs of one name
@@ -112,6 +116,10 @@ type Resolver struct {
 	byHost map[string][]string
 	// connects reports whether a machine runs cloudflared outside a container.
 	connects func(nodeID string) bool
+	// told are names that something else than a record knows.
+	told []string
+	// withheld: some machine does not say which addresses it has.
+	withheld bool
 }
 
 // Resolver reads the import and the machines once.
@@ -133,6 +141,7 @@ func (im *Importer) Resolver() *Resolver {
 	for i := range machines {
 		m := &machines[i]
 		r.byID[m.ID] = m
+		r.withheld = r.withheld || m.Withheld
 		for _, addr := range slices.Concat(m.Public, m.Mesh) {
 			r.byAddr[addr] = add(r.byAddr[addr], m.ID)
 		}
@@ -165,23 +174,52 @@ func (r *Resolver) Connectors() (out []string) {
 }
 
 // Connect says which machines run cloudflared, so that a rule of a tunnel about
-// "localhost" can be followed there.
-func (r *Resolver) Connect(connects func(nodeID string) bool) { r.connects = connects }
+// "localhost" can be followed there, and which names the fronts of the machines
+// answer for.
+func (r *Resolver) Connect(connects func(nodeID string) bool, told []string) {
+	r.connects, r.told = connects, told
+	for _, a := range r.held.Accounts {
+		for _, t := range a.Tunnels {
+			for _, rule := range t.Rules {
+				r.told = append(r.told, rule.Host)
+			}
+		}
+	}
+	for i := range r.told {
+		r.told[i] = normal(r.told[i])
+	}
+	slices.Sort(r.told)
+	r.told = slices.Compact(r.told)
+}
 
-// Complete is why a name that is not listed may exist all the same, or "".
+// Complete is why a name can lead to a machine without being listed there, or "".
 func (r *Resolver) Complete() string {
-	switch {
-	case r.status.Status == ImportOff || r.status.Status == ImportRefused && r.held.ZonesRead.ReadAt.IsZero():
+	if r.status.Status == ImportOff || r.status.Status == ImportRefused && r.held.ZonesRead.ReadAt.IsZero() {
 		return ImportOff
 	}
 	gap := r.held.ZonesRead.gap(r.now)
 	for _, z := range r.held.Zones {
 		gap = cmp.Or(gap, z.Read.gap(r.now))
 	}
+	if gap != "" {
+		return gap
+	}
+	r.All(func(w Way) {
+		if w.End != EndNotKnown || w.Reason == ReasonLoop {
+			return
+		}
+		switch w.Reason {
+		case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
+			gap = w.Reason
+		default:
+			gap = cmp.Or(gap, ReasonUnfollowed)
+		}
+	})
 	return gap
 }
 
-// All calls visit for each way of every imported name.
+// All calls visit for each way of every imported name, and of every name that only
+// a rule tells of and a wildcard record answers for.
 func (r *Resolver) All(visit func(Way)) {
 	for i := range r.held.Zones {
 		z := &r.held.Zones[i]
@@ -193,11 +231,17 @@ func (r *Resolver) All(visit func(Way)) {
 			}
 		}
 	}
-}
-
-// Listed reports a name with a record of its own that All visits.
-func (r *Resolver) Listed(name string) bool {
-	return slices.ContainsFunc(r.held.byName[normal(name)], Record.leads)
+	for _, name := range r.told {
+		z, records, wildcard, _ := r.lookup(name)
+		if wildcard == "" {
+			continue
+		}
+		for _, rec := range records {
+			for _, w := range r.follow(z, rec, name, wildcard) {
+				visit(w)
+			}
+		}
+	}
 }
 
 // Name follows a name that something else than its record told of. Without a way it
@@ -378,8 +422,11 @@ func (r *Resolver) land(w Way, content string, at time.Time) Way {
 		case !had:
 			w.outside(addr.String(), at)
 			w.end(EndOutside, ReasonAddressUnknown)
-		case listed && former.Withheld:
-			w.end(EndNotKnown, services.ReasonWithheld)
+			if r.withheld {
+				w.Doubt = append(w.Doubt, DoubtWithheld)
+			}
+		case r.withheld:
+			w.end(EndNotKnown, services.ReasonWithheld) // it can have gone to that machine
 		case listed && !slices.ContainsFunc(former.Public, func(now netip.Addr) bool { return now.Is4() == addr.Is4() }):
 			w.end(EndNotKnown, services.ReasonNodeSilent) // it can still have it
 		default:

@@ -48,10 +48,10 @@ func (r *Resolver) access(z *Zone, name string, proxied, anyProxied bool) servic
 	var best *App
 	bestHost := ""
 	var paths []string
-	workers, below := false, false
+	workers, unclear, below := false, false, false
 	for i := range account.Apps {
 		app := &account.Apps[i]
-		workers = workers || app.Workers
+		workers, unclear = workers || app.Workers, unclear || app.Unclear
 		for _, whole := range app.Hosts {
 			host, path, _ := strings.Cut(whole, "/")
 			if under, wild := strings.CutPrefix(name, "*"); wild && host != name && strings.HasSuffix(host, under) {
@@ -86,6 +86,8 @@ func (r *Resolver) access(z *Zone, name string, proxied, anyProxied bool) servic
 			out.State = AccessBypass
 		}
 		return out
+	case unclear:
+		return unknown(ReasonAppUnclear)
 	case workers:
 		return unknown(ReasonWorkerApp)
 	case below:

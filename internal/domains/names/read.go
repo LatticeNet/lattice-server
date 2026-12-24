@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -262,7 +263,8 @@ func readTunnel(ctx context.Context, c *client, base string, t *Tunnel, clock fu
 
 func readRules(ctx context.Context, c *client, base string) ([]Rule, *callError) {
 	type origin struct {
-		Host string `json:"httpHostHeader"`
+		Host    string `json:"httpHostHeader"`
+		Bastion bool   `json:"bastionMode"`
 	}
 	var answer struct {
 		Config *struct {
@@ -286,7 +288,15 @@ func readRules(ctx context.Context, c *client, base string) ([]Rule, *callError)
 		if r.Service == "" {
 			return nil, lacking("the service of a rule")
 		}
-		out = append(out, Rule{Host: normal(r.Hostname), Path: r.Path, Service: withoutUser(r.Service), SendHost: normal(cmp.Or(r.Origin.Host, answer.Config.Origin.Host))})
+		rule := Rule{Host: normal(r.Hostname), Path: r.Path, Service: withoutUser(r.Service), SendHost: cmp.Or(r.Origin.Host, answer.Config.Origin.Host)}
+		if host, _, err := net.SplitHostPort(rule.SendHost); err == nil {
+			rule.SendHost = host
+		}
+		rule.SendHost = normal(rule.SendHost)
+		if r.Origin.Bastion || answer.Config.Origin.Bastion {
+			rule.Service = "bastion" // the client says where it wants to go
+		}
+		out = append(out, rule)
 	}
 	return out, nil
 }
@@ -380,6 +390,8 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 				}
 			case strings.Contains(d.Type, "worker"):
 				app.Workers = true
+			case d.Type != "private" && d.Type != "via_mcp_server_portal":
+				app.Unclear = true
 			}
 		}
 		if len(r.Destinations) == 0 {

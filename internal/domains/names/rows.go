@@ -30,6 +30,9 @@ type Row struct {
 func Join(w Way, ground *services.Ground, may func(nodeID string) bool) []Row {
 	row := Row{Name: w.Name, Type: w.Type, Zone: w.Zone, Content: w.Content, Proxied: w.Proxied, URLPath: w.URLPath,
 		End: w.End, Reason: w.Reason, NodeID: w.NodeID, Was: w.Was, Doubt: w.Doubt, Access: w.Access, Path: hide(w.Hops, may)}
+	if row.Was != nil && !may(row.Was.NodeID) {
+		row.Was = nil
+	}
 	switch {
 	case w.NodeID == "" || w.End != "" && may(w.NodeID):
 		return []Row{row}
@@ -82,7 +85,21 @@ func hide(hops []services.Hop, may func(nodeID string) bool) []services.Hop {
 // Rows lists every way of every imported name.
 func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) []Row {
 	out := []Row{}
-	r.All(func(w Way) { out = append(out, Join(w, ground, may)...) })
+	r.All(func(w Way) {
+		type target struct {
+			service string
+			port    int
+		}
+		had := map[target]bool{}
+		for _, row := range Join(w, ground, may) {
+			// A front can listen on several ports for one name and target.
+			at := target{row.ServiceID, row.Path[len(row.Path)-1].Port}
+			if row.ServiceID == "" || !had[at] {
+				had[at] = true
+				out = append(out, row)
+			}
+		}
+	})
 	slices.SortStableFunc(out, func(a, b Row) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Content, b.Content), cmp.Compare(a.URLPath, b.URLPath))
 	})
@@ -154,10 +171,10 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 			out = append(out, p)
 			continue
 		}
-		reason := r.whyNot(p.Name, nodeID, add)
 		if have[key(p)] {
 			continue
 		}
+		reason := r.whyNot(p.Name)
 		if confined && reason != services.ReasonDNSNotRead {
 			reason = "confined"
 		}
@@ -175,18 +192,13 @@ func (r *Resolver) OnPage(nodeID string, service string, paths []services.Path, 
 	return out
 }
 
-// whyNot follows a name of nginx. The ways of one without a record of its own go to
-// add; the reason counts when none of them takes the path of the rule.
-func (r *Resolver) whyNot(name, nodeID string, add func(Way)) string {
+// whyNot says why a name of nginx is not known to lead to its rule.
+func (r *Resolver) whyNot(name string) string {
 	ways, reason := r.Name(name)
 	if len(ways) == 0 {
 		return reason
 	}
-	listed := r.Listed(name)
 	for _, w := range ways {
-		if !listed {
-			add(w)
-		}
 		if w.End == EndNotKnown || w.End == EndNowhere {
 			reason = cmp.Or(reason, w.Reason)
 		}

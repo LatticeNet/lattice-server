@@ -192,13 +192,15 @@ func retryAfter(raw string) time.Duration {
 	return min(time.Duration(seconds)*time.Second, time.Hour)
 }
 
-// list reads the pages of a list until it is whole or longer than limit, and then
-// reports it cut. total is what Cloudflare says the list has, 0 when it does not.
+// list reads the pages of a list until it is whole. It reports a list as cut that is
+// longer than limit, or that changed between two pages: what one page loses can move
+// an item out of the next. total is what Cloudflare says the list has, 0 when it does not.
 func list[T any](ctx context.Context, c *client, path string, query url.Values, size, limit int) (items []T, total int, cut bool, fail *callError) {
 	if query == nil {
 		query = url.Values{}
 	}
 	query.Set("per_page", strconv.Itoa(size))
+	moved := false
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
 		var more []T
@@ -206,13 +208,14 @@ func list[T any](ctx context.Context, c *client, path string, query url.Values, 
 		if fail != nil {
 			return nil, 0, false, fail
 		}
+		moved = moved || page > 1 && info.TotalCount != total
 		items, total = append(items, more...), info.TotalCount
 		switch {
 		case len(items) > limit:
 			return items[:limit], total, true, nil
 		// A short page is no end: a server may give fewer than were asked for.
 		case len(more) == 0, total > 0 && len(items) >= total:
-			return items, total, false, nil
+			return items, total, moved, nil
 		}
 	}
 }

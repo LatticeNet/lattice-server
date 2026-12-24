@@ -31,6 +31,9 @@ const (
 	// lookEvery is how often the token file is looked at. It has to be gone from
 	// the server within a minute after it is gone from the disk.
 	lookEvery = 20 * time.Second
+	// emptyFor is how long the token file can be empty before the cache is deleted.
+	// Writing a new token into the file empties it for a moment.
+	emptyFor = time.Minute
 	// blockedFor is how long Cloudflare blocks every call of a user after a 429.
 	blockedFor = 5 * time.Minute
 	stopWithin = time.Second
@@ -73,7 +76,9 @@ type Importer struct {
 	now      func() time.Time
 	logf     func(string, ...any)
 	path     string // of the cache, or ""
-	loaded   bool   // used by the one goroutine that calls Step
+	// Used by the one goroutine that calls Step.
+	loaded     bool
+	emptySince time.Time // when the token file was first seen empty
 
 	held atomic.Pointer[Held]
 
@@ -150,10 +155,21 @@ func (im *Importer) Step(ctx context.Context) {
 	im.state, im.code = state, code
 	im.mu.Unlock()
 	if state == ImportOff {
-		im.forget()
+		if code == codeEmpty && im.emptySince.IsZero() {
+			im.emptySince = im.now()
+		}
+		if im.emptySince.IsZero() || im.now().Sub(im.emptySince) >= emptyFor {
+			im.forget()
+		} else {
+			// The next token can be another one, so it reads at once.
+			im.mu.Lock()
+			im.nextAt = time.Time{}
+			im.mu.Unlock()
+		}
 		im.tell("off (" + code + ")")
 		return
 	}
+	im.emptySince = time.Time{}
 	if !im.loaded {
 		im.loaded = true
 		im.load()
@@ -297,7 +313,7 @@ func (im *Importer) forget() {
 	im.mu.Lock()
 	im.nextAt = time.Time{}
 	im.mu.Unlock()
-	im.loaded = true
+	im.loaded = true // there is nothing to load any more
 	if im.path == "" {
 		return
 	}

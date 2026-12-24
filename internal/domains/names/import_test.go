@@ -822,3 +822,71 @@ func TestTheRulesOfATunnelHaveALimit(t *testing.T) {
 		t.Errorf("applications = %+v", p)
 	}
 }
+
+func TestATokenFileThatIsEmptyForAMoment(t *testing.T) {
+	f := newFleet(t, "example.org")
+	f.record("A", "www.example.org", "203.0.113.10")
+	f.run()
+	cache := f.cache()
+	off := func(code string) {
+		t.Helper()
+		if s := f.shown(); !reflect.DeepEqual(s, Status{Status: ImportOff, Code: code}) {
+			t.Errorf("status = %+v", s)
+		}
+		if rows, _ := f.Resolver().Rows(nil, func(string) bool { return true }, true); len(rows) != 0 {
+			t.Errorf("names = %+v", rows)
+		}
+	}
+
+	// Off at once, and the cache stays for a minute.
+	f.writeToken("", 0o400)
+	f.Step(t.Context())
+	off("token_file_empty")
+	f.later(40 * time.Second)
+	f.Step(t.Context())
+	off("token_file_empty")
+	if f.cache() != cache {
+		t.Error("the cache was deleted at once")
+	}
+	// A new token is used at once.
+	f.fake.ForgetCalls()
+	f.writeToken(marker, 0o400)
+	f.Step(t.Context())
+	if s := f.shown(); s.Status != ImportOK || len(f.fake.Calls()) == 0 || len(f.view().Addresses) == 0 {
+		t.Errorf("with a token again: %+v, %d calls", s, len(f.fake.Calls()))
+	}
+
+	// Empty again: the minute counts from here.
+	for _, end := range []func(){func() { f.writeToken("", 0o400) }, func() { _ = os.Remove(f.file) }} {
+		f.writeToken("\n", 0o400)
+		f.Step(t.Context())
+		f.later(30 * time.Second)
+		end()
+		f.Step(t.Context())
+		if f.cache() == "" {
+			t.Error("the cache was deleted after 30 seconds")
+		}
+		f.later(30 * time.Second)
+		f.Step(t.Context())
+		if f.cache() != "" || len(f.view().Zones) != 0 {
+			t.Error("the cache is there after a minute")
+		}
+		f.writeToken(marker, 0o400)
+		f.run()
+	}
+
+	// The same after a start with an empty file.
+	f.writeToken("", 0o400)
+	f.open()
+	f.Step(t.Context())
+	off("token_file_empty")
+	if f.cache() == "" {
+		t.Error("a start deleted the cache at once")
+	}
+	f.writeToken(marker, 0o400)
+	f.fake.Fault("/zones", cffake.Fault{Status: 500, Body: "x"})
+	f.Step(t.Context())
+	if len(f.view().Zones) != 1 {
+		t.Error("the cache was not read")
+	}
+}

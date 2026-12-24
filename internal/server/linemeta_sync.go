@@ -50,6 +50,28 @@ func lineMetaSemanticSHA(payload []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// lineMetaContentSHA is lineMetaSemanticSHA without the downstream_node labels.
+// The discovery path compares plans by it, so a plan that would change only a
+// label is not worth filing.
+func lineMetaContentSHA(payload []byte) string {
+	var doc map[string]any
+	if json.Unmarshal(payload, &doc) != nil {
+		return lineMetaSemanticSHA(payload)
+	}
+	inbounds, _ := doc["inbounds"].([]any)
+	for _, entry := range inbounds {
+		inbound, _ := entry.(map[string]any)
+		if chain, ok := inbound["chain"].(map[string]any); ok {
+			delete(chain, "downstream_node")
+		}
+	}
+	normalized, err := json.Marshal(doc)
+	if err != nil {
+		return lineMetaSemanticSHA(payload)
+	}
+	return lineMetaSemanticSHA(normalized)
+}
+
 // vpnCoreLinesSyncMetadata queues one sidecar apply for review. It is
 // idempotent in both directions: an identical pending approval (same node, same
 // metadata bytes) is returned instead of duplicated, and a render that matches
@@ -81,12 +103,10 @@ func (s *Server) queueLineMetaSync(p principal, nodeID string) ([]byte, error) {
 // write guarantees at most one pending metadata approval per node even when a
 // manual sync races discovery.
 func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, error) {
-	payload, err := s.renderLineMetadataJSON(nodeID)
+	doc, err := s.renderLineMetadataDoc(nodeID)
 	if err != nil {
 		return nil, err
 	}
-	action := lineMetaApplyActionPrefix + lineMetaSHA(payload)
-	semanticSHA := lineMetaSemanticSHA(payload)
 	var pending *model.Approval
 	// The newest plan this node actually has on disk. It is what decides whether
 	// a fresh render is worth an operator's attention at all.
@@ -117,12 +137,27 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 			return nil, fmt.Errorf("reject superseded linemeta approval %s: %w", ap.ID, err)
 		}
 	}
+	// A manual sync renders the fleet as it is known now and compares every
+	// field. Discovery runs while the nodes report one after the other, so its
+	// plan must not depend on which of them already have.
+	automatic := p.ActorID == systemActorID
+	contentSHA := lineMetaSemanticSHA
+	if automatic {
+		contentSHA = lineMetaContentSHA
+		s.nameLineMetaExits(&doc, applied)
+	}
+	payload, err := doc.encode()
+	if err != nil {
+		return nil, err
+	}
+	action := lineMetaApplyActionPrefix + lineMetaSHA(payload)
+	freshSHA := contentSHA(payload)
 	// A plan that would erase something the box already has is never worth
-	// filing, whatever produced it. The render resolves downstream_node from a
-	// fleet-wide walk of every node's lines, so a render that runs before the
-	// other nodes have posted their inventory names no downstream at all, and
-	// the resulting plan is strictly worse than the one already applied.
-	// Approving it would write the loss to the box.
+	// filing, whatever produced it. An inventory posted while the node could
+	// not read its own sidecar has no downstream_line_uuid, and a manual sync
+	// that runs before the exits have posted names no downstream_node; either
+	// plan is strictly worse than the one already applied. Approving it would
+	// write the loss to the box.
 	//
 	// The guard is deliberately here rather than at the render. "Is the fleet
 	// view complete" cannot be decided: no node can be proven to have finished
@@ -140,7 +175,7 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 		}
 	}
 	if pending != nil {
-		queued := lineMetaSemanticSHA([]byte(pending.Plan)) != semanticSHA
+		queued := contentSHA([]byte(pending.Plan)) != freshSHA
 		if !queued {
 			// Keep the already-reviewed bytes when only updated_at changed.
 			payload = []byte(pending.Plan)
@@ -177,7 +212,7 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	// a sync may be repairing a box whose sidecar drifted from what the control
 	// plane believes it applied, and answering "nothing to do" would take that
 	// repair away.
-	if p.ActorID == systemActorID && applied != nil && lineMetaSemanticSHA([]byte(applied.Plan)) == semanticSHA {
+	if automatic && applied != nil && contentSHA([]byte(applied.Plan)) == freshSHA {
 		return json.Marshal(struct {
 			Approval model.Approval `json:"approval"`
 			Queued   bool           `json:"queued"`

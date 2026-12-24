@@ -1,0 +1,280 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LatticeNet/lattice-sdk/model"
+	"github.com/LatticeNet/lattice-server/internal/store"
+)
+
+// lineMetaFleet is a hub (relay-1) whose one line has two exits, exit-b first
+// and exit-c second, posting inventories through the agent endpoint. The hub
+// declares no downstream_line_uuid, so its exits are only known by host:port.
+type lineMetaFleet struct {
+	t       *testing.T
+	srv     *Server
+	st      *store.Store
+	handler http.Handler
+	now     time.Time
+	tokens  map[string]string
+	inv     map[string]model.SingBoxInventory
+}
+
+func newLineMetaFleet(t *testing.T, rulesJSON string) *lineMetaFleet {
+	t.Helper()
+	resetAgentAuthCacheForTest()
+	t.Cleanup(resetAgentAuthCacheForTest)
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := newClockedServer(t, Options{
+		Store: st, AdminPassword: testAdminPass, DisableRenewalScheduler: true,
+		ApprovalAutoRules: rulesJSON, Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &lineMetaFleet{
+		t: t, srv: srv, st: st, handler: srv.Handler(),
+		now:    time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour),
+		tokens: map[string]string{},
+		inv: map[string]model.SingBoxInventory{
+			"relay-1": {Status: "ok", Nodes: []model.SingBoxNode{
+				{
+					Name: "hub.json", Protocol: "vless", Network: "tcp", Address: "203.0.113.1", Port: "443", OutboundRef: "select",
+					Metadata: map[string]string{singBoxDownstreamTargetsKey: `[{"tag":"to-b","server":"198.51.100.2","server_port":8443},{"tag":"to-c","server":"198.51.100.3","server_port":8443}]`},
+					// The primary route is the first exit of the list.
+					OutboundServer: "198.51.100.2", OutboundPort: "8443",
+				},
+			}},
+			"exit-b": {Status: "ok", Nodes: []model.SingBoxNode{{Name: "in-b.json", Protocol: "vless", Network: "tcp", Address: "198.51.100.2", Port: "8443"}}},
+			"exit-c": {Status: "ok", Nodes: []model.SingBoxNode{{Name: "in-c.json", Protocol: "vless", Network: "tcp", Address: "198.51.100.3", Port: "8443"}}},
+		},
+	}
+	serverClock(t, srv).set(f.now)
+	cookies, csrf := loginSession(t, f.handler)
+	for _, nodeID := range []string{"relay-1", "exit-b", "exit-c"} {
+		f.tokens[nodeID] = enrollNodeForAuthCacheTest(t, f.handler, cookies, csrf, nodeID)
+	}
+	return f
+}
+
+// post sends the inventories of the named nodes, one after the other, ten
+// seconds apart.
+func (f *lineMetaFleet) post(nodeIDs ...string) {
+	f.t.Helper()
+	for _, nodeID := range nodeIDs {
+		f.advance(10 * time.Second)
+		body, err := json.Marshal(map[string]any{"node_id": nodeID, "inventory": f.inv[nodeID]})
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if rec := doAgentRaw(f.t, f.handler, http.MethodPost, "/api/agent/singbox-inventory", string(body), f.tokens[nodeID]); rec.Code != http.StatusOK {
+			f.t.Fatalf("inventory of %s: %d %s", nodeID, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func (f *lineMetaFleet) advance(d time.Duration) {
+	f.t.Helper()
+	f.now = f.now.Add(d)
+	serverClock(f.t, f.srv).set(f.now)
+}
+
+// restart drops what a new process does not have: every inventory, the
+// discovery fingerprints and the refusal log.
+func (f *lineMetaFleet) restart() {
+	f.t.Helper()
+	f.advance(time.Hour)
+	f.srv.singboxInvMu.Lock()
+	f.srv.singboxInv = nil
+	f.srv.singboxInvMu.Unlock()
+	f.srv.linemetaSyncMu.Lock()
+	f.srv.linemetaSyncFP = nil
+	f.srv.linemetaRefusals = nil
+	f.srv.linemetaSyncMu.Unlock()
+	f.srv.invalidateLineReadModel()
+}
+
+// approvals returns the line metadata approvals of a node, oldest first.
+func (f *lineMetaFleet) approvals(nodeID string) []model.Approval {
+	var out []model.Approval
+	for _, ap := range f.st.Approvals() {
+		if ap.Plugin == singBoxLineMetaPlugin && ap.NodeID == nodeID {
+			out = append(out, ap)
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// only returns the single approval of a node in the given status.
+func (f *lineMetaFleet) only(nodeID, status string) model.Approval {
+	f.t.Helper()
+	var found []model.Approval
+	for _, ap := range f.approvals(nodeID) {
+		if ap.Status == status {
+			found = append(found, ap)
+		}
+	}
+	if len(found) != 1 {
+		f.t.Fatalf("%s has %d %s line metadata approvals, want 1: %+v", nodeID, len(found), status, f.approvals(nodeID))
+	}
+	return found[0]
+}
+
+func (f *lineMetaFleet) stored(id string) model.Approval {
+	f.t.Helper()
+	ap, ok := f.st.Approval(id)
+	if !ok {
+		f.t.Fatalf("approval %s is gone", id)
+	}
+	return ap
+}
+
+func (f *lineMetaFleet) setStatus(ap model.Approval, status string) model.Approval {
+	f.t.Helper()
+	ap.Status = status
+	if err := f.st.UpsertApproval(ap); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.stored(ap.ID)
+}
+
+// render is the document the node would get from a manual sync now.
+func (f *lineMetaFleet) render(nodeID string) string {
+	f.t.Helper()
+	payload, err := f.srv.renderLineMetadataJSON(nodeID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(payload)
+}
+
+// planNamed is a render of the hub that names the given exit.
+func (f *lineMetaFleet) planNamed(exit string) model.Approval {
+	f.t.Helper()
+	plan := f.render("relay-1")
+	if !strings.Contains(plan, `"downstream_node": "exit-b"`) {
+		f.t.Fatalf("fixture: the full view should name the first exit: %s", plan)
+	}
+	plan = strings.Replace(plan, `"downstream_node": "exit-b"`, `"downstream_node": "`+exit+`"`, 1)
+	return model.Approval{
+		ID: "approval_" + exit, NodeID: "relay-1", Plugin: singBoxLineMetaPlugin, ActorID: systemActorID,
+		Action: lineMetaApplyActionPrefix + lineMetaSHA([]byte(plan)), Plan: plan,
+		Status: model.ApprovalPending, CreatedAt: f.now,
+	}
+}
+
+// settled is a fleet that has reported in full, with a plan naming exit-b
+// applied on every node.
+func settledLineMetaFleet(t *testing.T, rulesJSON string) (*lineMetaFleet, model.Approval) {
+	t.Helper()
+	f := newLineMetaFleet(t, "")
+	f.post("exit-b", "exit-c", "relay-1")
+	for _, nodeID := range []string{"exit-b", "exit-c"} {
+		f.setStatus(f.only(nodeID, model.ApprovalPending), model.ApprovalApplied)
+	}
+	filed := f.only("relay-1", model.ApprovalPending)
+	named := f.planNamed("exit-b")
+	filed.Plan, filed.Action = named.Plan, named.Action
+	applied := f.setStatus(filed, model.ApprovalApplied)
+	rules, err := parseApprovalAutoRules(rulesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.approvalAutoRules = rules
+	return f, applied
+}
+
+func TestLineMetaRestartFilesNothingWhateverExitReportsFirst(t *testing.T) {
+	for _, order := range [][]string{
+		{"relay-1", "exit-c", "relay-1", "exit-b", "relay-1"},
+		{"relay-1", "exit-b", "relay-1", "exit-c", "relay-1"},
+		{"exit-c", "relay-1", "exit-b", "relay-1"},
+		{"relay-1", "relay-1", "exit-c", "relay-1"},
+	} {
+		t.Run(strings.Join(order, ","), func(t *testing.T) {
+			f, applied := settledLineMetaFleet(t, "")
+			for range 3 {
+				f.restart()
+				f.post(order...)
+			}
+			got := f.approvals("relay-1")
+			if len(got) != 1 || got[0].ID != applied.ID {
+				t.Fatalf("the hub has %d approvals after three restarts, want only the applied one: %+v", len(got), got)
+			}
+		})
+	}
+}
+
+func TestLineMetaRestartFilesARealChangeAtOnce(t *testing.T) {
+	f, _ := settledLineMetaFleet(t, "")
+	f.restart()
+	hub := f.inv["relay-1"]
+	hub.Nodes = append(hub.Nodes, model.SingBoxNode{Name: "extra.json", Protocol: "trojan", Network: "tcp", Address: "203.0.113.1", Port: "9443", OutboundRef: "direct"})
+	f.inv["relay-1"] = hub
+	f.post("exit-c", "relay-1")
+
+	filed := f.only("relay-1", model.ApprovalPending)
+	if !strings.Contains(filed.Plan, `"tag": "extra.json"`) {
+		t.Fatalf("the plan does not carry the new line: %s", filed.Plan)
+	}
+	// Only exit-c has reported. The unchanged line keeps the applied name.
+	if !strings.Contains(filed.Plan, `"downstream_node": "exit-b"`) || strings.Contains(filed.Plan, "exit-c") {
+		t.Fatalf("the plan of a real change names an exit by the order of reports: %s", filed.Plan)
+	}
+
+	before := filed.Plan
+	f.post("exit-b", "relay-1")
+	if got := f.only("relay-1", model.ApprovalPending); got.ID != filed.ID || got.Plan != before {
+		t.Fatalf("the plan moved when the last exit reported: %s", got.Plan)
+	}
+}
+
+// A line without an applied name gets one from the declared downstream line,
+// whose owner is stored, and otherwise none. Neither depends on who reported.
+func TestLineMetaDiscoveryNamesANewLineTheSameInAnyOrder(t *testing.T) {
+	plans := func(declare bool, order ...string) string {
+		t.Helper()
+		f := newLineMetaFleet(t, "")
+		f.post("exit-b", "exit-c")
+		if declare {
+			hub := f.inv["relay-1"]
+			hub.Nodes = slices.Clone(hub.Nodes)
+			hub.Nodes[0].DownstreamLineUUID = findLine(t, f.srv.buildLineGroups(), "exit-c", "in-c.json").LineUUID
+			f.inv["relay-1"] = hub
+		}
+		f.restart()
+		f.post(order...)
+		return f.only("relay-1", model.ApprovalPending).Plan
+	}
+	for _, order := range [][]string{{"relay-1"}, {"exit-b", "relay-1"}, {"exit-c", "relay-1", "exit-b", "relay-1"}} {
+		if plan := plans(true, order...); !strings.Contains(plan, `"downstream_node": "exit-c"`) {
+			t.Errorf("%v: the plan does not name the node of the declared line: %s", order, plan)
+		}
+		if plan := plans(false, order...); strings.Contains(plan, `"downstream_node"`) {
+			t.Errorf("%v: the plan names an exit nobody declared: %s", order, plan)
+		}
+	}
+}
+
+func TestLineMetaManualSyncNamesTheExitKnownNow(t *testing.T) {
+	f, _ := settledLineMetaFleet(t, "")
+	f.restart()
+	f.post("exit-c", "relay-1")
+	if _, err := f.srv.queueLineMetaSync(lineUserTestPrincipal(), "relay-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.only("relay-1", model.ApprovalPending); !strings.Contains(got.Plan, `"downstream_node": "exit-c"`) {
+		t.Fatalf("a manual sync should render the view of this moment: %s", got.Plan)
+	}
+}

@@ -278,3 +278,38 @@ func TestLineMetaManualSyncNamesTheExitKnownNow(t *testing.T) {
 		t.Fatalf("a manual sync should render the view of this moment: %s", got.Plan)
 	}
 }
+
+// Two nodes that answer on one host:port resolve to one line, the same one on
+// every build of the read model, in both passes that fill the endpoint index.
+func TestLineMetaSharedEndpointRendersOneResult(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		share func(node *model.SingBoxNode)
+	}{
+		{"own address", func(node *model.SingBoxNode) { node.Address, node.Port = "198.51.100.9", "8443" }},
+		{"forwarded port", func(node *model.SingBoxNode) { node.Address, node.PublicPort = "198.51.100.9", "9000" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLineMetaFleet(t, "")
+			for i, nodeID := range []string{"exit-b", "exit-c"} {
+				node := &f.inv[nodeID].Nodes[0]
+				node.Port = []string{"7001", "7002"}[i] // own listen ports, unless shared
+				tc.share(node)
+			}
+			hub := &f.inv["relay-1"].Nodes[0]
+			hub.Metadata = nil
+			hub.OutboundServer, hub.OutboundPort = "198.51.100.9", firstNonEmpty(f.inv["exit-b"].Nodes[0].PublicPort, "8443")
+			f.post("exit-c", "relay-1", "exit-b")
+
+			first := f.render("relay-1")
+			if !strings.Contains(first, `"downstream_node"`) {
+				t.Fatalf("fixture: the shared endpoint should resolve: %s", first)
+			}
+			for i := range 200 {
+				if got := f.render("relay-1"); got != first {
+					t.Fatalf("render %d differs from the first:\n%s\n%s", i+2, first, got)
+				}
+			}
+		})
+	}
+}

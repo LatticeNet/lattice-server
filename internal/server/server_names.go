@@ -135,7 +135,10 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		res.Connect(ground.Cloudflared, ground.Names())
+		res.Connect(ground.Cloudflared, func(nodeID, tunnelID string) bool {
+			known, _ := ground.TunnelFile(nodeID, tunnelID)
+			return known
+		}, ground.Names())
 		rows, whole = res.Rows(ground, may, rbac.Allows(p.Principal, "node:read", ""))
 	}
 	answer := map[string]any{"as_of": s.now().UTC(), "import": importStatus(p, res), "names": rows}
@@ -187,6 +190,14 @@ func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.
 			return ground.Cloudflared(nodeID)
 		}
 		return more.Cloudflared(nodeID) || towards != "" && !slices.Contains(missing, nodeID)
+	}, func(nodeID, tunnelID string) bool {
+		if ground.Has(nodeID) {
+			known, _ := ground.TunnelFile(nodeID, tunnelID)
+			return known
+		}
+		// A rule that leaves the other machine can lead to this one.
+		known, leaves := more.TunnelFile(nodeID, tunnelID)
+		return known && (towards == "" || !leaves)
 	}, ground.Names())
 	return nil
 }

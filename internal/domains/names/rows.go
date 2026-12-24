@@ -47,11 +47,20 @@ func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) 
 		return []Row{row}
 	}
 	var onward []services.Onward
-	if w.Local != nil {
+	switch {
+	case w.File != "":
+		onward = ground.Tunnelled(w.NodeID, w.File, w.Host)
+	case w.Local != nil:
 		onward = ground.At(w.NodeID, w.Local.Addr, w.Local.Port, w.Host, services.Hop{How: services.HowCloudflare, At: &w.Local.At})
-	} else {
+	default:
 		onward = ground.Named(w.NodeID, w.Host, w.Addr)
 	}
+	return r.goOn(w, row, onward, ground, may, maxMachines)
+}
+
+// goOn adds to a row what happens on the machine it arrived at, and follows a front
+// that leads to another machine of the fleet. left is how many more it follows.
+func (r *Resolver) goOn(w Way, row Row, onward []services.Onward, ground *services.Ground, may func(nodeID string) bool, left int) []Row {
 	out := make([]Row, 0, len(onward))
 	for _, on := range onward {
 		one := row
@@ -61,9 +70,74 @@ func (r *Resolver) Join(w Way, ground *services.Ground, may func(nodeID string) 
 		way := w
 		way.end(on.End, on.Reason)
 		one.End, one.Reason = way.End, way.Reason
+		if on.End != EndOutside {
+			out = append(out, one)
+			continue
+		}
+		to := on.Hops[len(on.Hops)-1]
+		id, reason := r.behind(to.Label, one.NodeID)
+		if id == "" && reason == "" {
+			out = append(out, one)
+			continue
+		}
+		one.End, one.Reason, one.Path = EndNotKnown, reason, one.Path[:len(one.Path)-1]
+		if id == "" {
+			one.loose = true // it can be on this machine
+			out = append(out, one)
+			continue
+		}
+		if id != one.NodeID {
+			one.NodeID = id
+			one.Path = hide(append(one.Path, services.Hop{Kind: services.HopMachine, ID: id, Label: r.byID[id].Label, Port: to.Port, How: to.How, At: to.At}), may)
+		}
+		switch {
+		case !may(id):
+			one.NodeID, one.Reason = "", ReasonForbidden
+		case !ground.Has(id):
+			one.Reason = services.ReasonNodeSilent
+		case left == 0:
+			one.Reason = ReasonLoop
+		default:
+			addr, _ := parseAddr(to.Label)
+			next := ground.At(id, addr, to.Port, w.Host, services.Hop{How: to.How, At: to.At})
+			if m := r.byID[id]; next[0].Reason == services.ReasonNobodyListens && !slices.Contains(slices.Concat(m.Mesh, m.Own, m.Outward), addr) {
+				// NAT in front of the machine can lead to another address and port.
+				next = []services.Onward{{End: EndNotKnown, Reason: services.ReasonNotVisible, Loose: true}}
+			}
+			out = append(out, r.goOn(w, one, next, ground, may, left-1)...)
+			continue
+		}
 		out = append(out, one)
 	}
 	return out
+}
+
+// behind finds the machine of the fleet that the rule of a front on a machine leads
+// to, or says why that is not known. Without both the target is outside.
+func (r *Resolver) behind(host, from string) (id, reason string) {
+	addr, isAddr := parseAddr(host)
+	if !isAddr {
+		// Which address the machine takes for a name of the fleet, or for one of its own
+		// network, nobody here can tell.
+		if host = normal(host); !strings.Contains(host, ".") || len(r.byHost[host]) > 0 || r.held.zoneOf(host) != nil {
+			return "", ReasonNamePrivate
+		}
+		return "", ""
+	}
+	ids := r.byAddr[addr]
+	switch m := r.byID[from]; {
+	case m != nil && slices.Contains(slices.Concat(m.Public, m.Mesh, m.Own), addr):
+		return from, ""
+	case len(ids) == 1:
+		return ids[0], ""
+	case len(ids) > 1:
+		return "", ReasonAddressShared
+	case r.past[addr]:
+		return "", services.ReasonNodeSilent
+	case private(addr):
+		return "", ReasonAddressPrivate
+	}
+	return "", ""
 }
 
 // hide takes the machines out that the caller may not read, and the tunnel that
@@ -233,6 +307,9 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 				if add(row) {
 					listed = true
 					continue
+				}
+				if row.NodeID != page.NodeID {
+					continue // a front of this machine sent it to another one
 				}
 				if row.End != EndService {
 					stuck[row.Name] = row.Reason

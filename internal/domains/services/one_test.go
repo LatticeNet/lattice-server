@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,11 @@ type oneHost struct {
 	edges  []graph.EdgeRecord
 	health map[string]string // of a unit, "active" when empty
 	ports  map[string]string // of a unit, JSON strings; 7001 on loopback when empty
+	// What only a newer agent sends: more labels of a unit, its service.forwards, and
+	// the certificates it presented.
+	labels   map[string]map[string]string
+	forwards map[string]string
+	certs    []graph.EdgeRecord
 }
 
 var oneNow = time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
@@ -32,12 +38,17 @@ func (h oneHost) ServiceLedger() store.ServiceLedger  { return store.ServiceLedg
 
 func (h oneHost) NodeSnapshot(context.Context, []string, ...string) (graph.NodeSnapshot, error) {
 	expires := oneNow.Add(5 * time.Minute)
-	snap := graph.NodeSnapshot{Edges: h.edges, Sources: []graph.SourceRecord{{Count: graph.Count{Seq: 2, Row: 2}, NodeID: "n", Collector: SourceUnits,
+	snap := graph.NodeSnapshot{Edges: slices.Concat(h.edges, h.certs), Sources: []graph.SourceRecord{{Count: graph.Count{Seq: 2, Row: 2}, NodeID: "n", Collector: SourceUnits,
 		Status: graph.StatusFresh, ObservedAt: oneNow, CapturedAt: oneNow, ExpiresAt: expires}}}
 	for _, name := range h.units {
 		id := "service:n/systemd/" + name
+		labels := map[string]string{"supervisor": "systemd", "unit": name, "origin": "local"}
+		maps.Copy(labels, h.labels[name])
+		if rules := h.forwards[name]; rules != "" {
+			snap.Facts = append(snap.Facts, graph.FactRecord{Entity: id, Key: factForwards, Origin: graph.OriginObserved, Status: graph.StatusFresh, Value: json.RawMessage(`{"rules":[` + rules + `]}`), ObservedAt: oneNow, ExpiresAt: &expires})
+		}
 		snap.Entities = append(snap.Entities, graph.EntityRecord{ID: id, Kind: EntityKind, Name: name, Source: "agent:n/units",
-			Labels: map[string]string{"supervisor": "systemd", "unit": name, "origin": "local"}, ObservedAt: oneNow})
+			Labels: labels, ObservedAt: oneNow})
 		state := h.health[name]
 		if state == "" {
 			state = "active"
@@ -45,6 +56,14 @@ func (h oneHost) NodeSnapshot(context.Context, []string, ...string) (graph.NodeS
 		for key, value := range map[string]string{factState: fmt.Sprintf(`{"active":%q,"sub":"x"}`, state), factSpec: `{"enabled":"enabled"}`, factListen: `{"ports":[` + cmp.Or(h.ports[name], `"tcp/127.0.0.1:7001"`) + `]}`} {
 			snap.Facts = append(snap.Facts, graph.FactRecord{Entity: id, Key: key, Origin: graph.OriginObserved, Status: graph.StatusFresh, Value: json.RawMessage(value), ObservedAt: oneNow, ExpiresAt: &expires})
 		}
+	}
+	if len(h.certs) > 0 {
+		snap.Sources = append(snap.Sources, graph.SourceRecord{Count: graph.Count{Seq: 2, Row: 2}, NodeID: "n", Collector: SourceCerts, Status: graph.StatusFresh, ObservedAt: oneNow, CapturedAt: oneNow, ExpiresAt: expires})
+	}
+	for _, c := range h.certs {
+		snap.Entities = append(snap.Entities, graph.EntityRecord{ID: c.To, Kind: CertEntityKind, Name: "x", Source: "agent:n/certs", ObservedAt: oneNow})
+		snap.Facts = append(snap.Facts, graph.FactRecord{Entity: c.To, Key: factCert, Origin: graph.OriginObserved, Status: graph.StatusFresh, ObservedAt: oneNow, ExpiresAt: &expires,
+			Value: json.RawMessage(`{"dns_names":["*.example.org"],"not_after":"2027-02-24T00:00:00Z"}`)})
 	}
 	return snap, nil
 }

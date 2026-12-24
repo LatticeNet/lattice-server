@@ -1,0 +1,245 @@
+package services
+
+import (
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/LatticeNet/lattice-server/internal/graph"
+)
+
+// wholeHost is a machine with nginx on 80 and 443 and two services behind it, as an
+// agent reports it that read all rules, or one that did not.
+func wholeHost(whole bool, edges []graph.EdgeRecord, forwards string) oneHost {
+	h := oneHost{units: []string{"nginx.service", "app.service", "other.service"}, edges: edges, forwards: map[string]string{"nginx.service": forwards},
+		ports: map[string]string{"nginx.service": `"tcp/0.0.0.0:80","tcp/0.0.0.0:443"`, "other.service": `"tcp/127.0.0.1:7002"`}}
+	if whole {
+		h.labels = map[string]map[string]string{"nginx.service": {"fronts": "whole"}}
+	}
+	return h
+}
+
+func away(listen, name, to, proto string) string {
+	return fmt.Sprintf(`{"listen":%q,"server_name":%q,"target":%q,"proto":%q}`, listen, name, to, proto)
+}
+
+// loosely marks the ends that no rule settles.
+func loosely(list []Onward) string {
+	out := ends(list)
+	if slices.ContainsFunc(list, func(o Onward) bool { return o.Loose }) {
+		out += " ?"
+	}
+	return out
+}
+
+func TestAllRulesOfAFrontSettleWhereANameGoes(t *testing.T) {
+	proxies := func(to, name, listen string, port int) graph.EdgeRecord {
+		return rule("nginx.service", relProxiesTo, to, name, listen, port)
+	}
+	edges := []graph.EdgeRecord{
+		proxies("app.service", "a.example.org", "443", 7001), proxies("app.service", "a.example.org", "[::]:443", 7001), proxies("app.service", "b.example.org", "443", 7001),
+		proxies("other.service", "*.example.org", "443", 7002), proxies("app.service", "*.deep.example.org", "443", 7001), proxies("app.service", "www.example.*", "443", 7001),
+	}
+	first := slices.Delete(slices.Clone(edges), 1, 2) // an older agent sends the first port alone
+	// A block that only redirects, and one with files of its own.
+	const self = "service:n/systemd/nginx.service"
+	forwards := strings.Join([]string{away("80", "a.example.org", "", "http"), away("443", "files.example.org", "", "http"), away("80", "", "", "http")}, ",")
+	for _, c := range []struct{ host, whole, before string }{
+		{"a.example.org", "app.service", "app.service"},
+		{"b.example.org", "app.service", "app.service"},
+		{"c.example.org", "other.service", "not_known rule_by_wildcard ?"},
+		{"x.deep.example.org", "app.service", "not_known rule_by_wildcard ?"},
+		{"www.example.org", "other.service", "not_known rule_by_wildcard ?"}, // a wildcard at the beginning goes first
+		{"www.example.net", "app.service", "not_known rule_by_wildcard ?"},
+		{"*.example.org", "other.service", "not_known rule_by_wildcard ?"}, // the rules below it have rows of their own
+		{"files.example.org", "nginx.service", "not_known rule_by_wildcard ?"},
+		{"a.example.net", "machine no_rule", "machine no_rule ?"},
+		{"example.org", "machine no_rule", "machine no_rule ?"},
+	} {
+		if got := loosely(wholeHost(true, edges, forwards).ground(t).Named("n", c.host, recordA)); got != c.whole {
+			t.Errorf("%s with all rules: %q, want %q", c.host, got, c.whole)
+		}
+		if got := loosely(wholeHost(false, first, "").ground(t).Named("n", c.host, recordA)); got != c.before {
+			t.Errorf("%s from an older agent: %q, want %q", c.host, got, c.before)
+		}
+		// The same through a tunnel to the port of nginx.
+		want := strings.Replace(c.whole, "machine no_rule", "nginx.service", 1)
+		if got := loosely(wholeHost(true, edges, forwards).ground(t).At("n", netip.Addr{}, 443, c.host, Hop{})); got != want {
+			t.Errorf("%s through a tunnel: %q, want %q", c.host, got, want)
+		}
+	}
+	g := wholeHost(true, edges, forwards).ground(t)
+	if on := g.Named("n", "files.example.org", recordA); on[0].ServiceID != self || on[0].Hops[0].Listen != "443" {
+		t.Errorf("files = %+v", on)
+	}
+	if !slices.Contains(g.Names(), "files.example.org") {
+		t.Errorf("names = %q", g.Names())
+	}
+	// Two address families are one rule.
+	paths := wholeHost(true, edges, forwards).one(t, "app.service").ReachedBy.Paths
+	if got := written(paths)[1]; len(paths) != 4 || got != "a.example.org > edge-1? > nginx@443 > app.service:7001" {
+		t.Errorf("paths = %q", written(paths))
+	}
+}
+
+func TestARuleThatNobodyCanEvaluateStaysOpen(t *testing.T) {
+	for _, c := range []struct{ name, target, want string }{
+		{"~^a", "127.0.0.1:7001", "not_known rule_unnamed ?"},
+		{"", "127.0.0.1:7001", "not_known rule_unnamed ?"}, // the agent does not say which one is the default
+		{"~^a", "", "machine no_rule"},                     // it leads nowhere else
+	} {
+		if got := loosely(wholeHost(true, nil, away("443", c.name, c.target, "http")).ground(t).Named("n", "a.example.org", recordA)); got != c.want {
+			t.Errorf("%q to %q: %q, want %q", c.name, c.target, got, c.want)
+		}
+	}
+	// A front that is not read whole can take the name as well.
+	h := wholeHost(true, []graph.EdgeRecord{rule("nginx.service", relProxiesTo, "app.service", "a.example.org", "443", 7001)}, "")
+	h.units = append(h.units, "caddy.service")
+	if got := loosely(h.ground(t).Named("n", "b.example.org", recordA)); got != "machine no_rule ?" {
+		t.Errorf("beside a Caddy that was not read: %q", got)
+	}
+	if got := h.one(t, "app.service").ReachedBy.NotVisible; !slices.Contains(got, "other_fronts") {
+		t.Errorf("not visible = %q", got)
+	}
+	h.labels["caddy.service"] = map[string]string{"fronts": "whole"}
+	if got := loosely(h.ground(t).Named("n", "b.example.org", recordA)); got != "machine no_rule" {
+		t.Errorf("beside a Caddy that was read: %q", got)
+	}
+	if got := h.one(t, "app.service").ReachedBy.NotVisible; slices.Contains(got, "other_fronts") {
+		t.Errorf("not visible = %q", got)
+	}
+}
+
+func TestAWildcardOfCaddyIsOneLabel(t *testing.T) {
+	h := oneHost{units: []string{"caddy.service", "app.service"}, ports: map[string]string{"caddy.service": `"tcp/*:443"`},
+		labels: map[string]map[string]string{"caddy.service": {"fronts": "whole"}},
+		edges:  []graph.EdgeRecord{rule("caddy.service", relProxiesTo, "app.service", "*.example.org", "443", 7001)}}
+	g := h.ground(t)
+	if one, two := loosely(g.Named("n", "a.example.org", recordA)), loosely(g.Named("n", "a.b.example.org", recordA)); one != "app.service" || two != "machine no_rule" {
+		t.Errorf("one label %q, two %q", one, two)
+	}
+	h.edges = append(h.edges, rule("caddy.service", relProxiesTo, "app.service", "", "443", 7001)) // for every host
+	if got := loosely(h.ground(t).Named("n", "a.b.example.org", recordA)); got != "app.service" {
+		t.Errorf("a site without a host: %q", got)
+	}
+}
+
+func TestTargetsWithoutAnEdge(t *testing.T) {
+	const name = "a.example.org"
+	for _, c := range []struct{ target, want string }{
+		{"127.0.0.1:7009", "nowhere nobody_listens"},
+		{"localhost:7009", "nowhere nobody_listens"},
+		{"[::1]:7009", "nowhere nobody_listens"},
+		{"127.0.0.1:7002", "other.service"}, // it listens now
+		{"198.51.100.7:8080", "outside host_elsewhere"},
+		{"backend.example.com:8080", "outside host_elsewhere"},
+		{"unix", "not_known unix_socket ?"},
+		{"unknown", "not_known field_missing ?"},
+		{"127.0.0.1:443", "not_known loop ?"}, // itself
+	} {
+		h := wholeHost(true, nil, away("443", name, c.target, "http"))
+		g := h.ground(t)
+		for what, on := range map[string][]Onward{"from outside": g.Named("n", name, recordA), "through a tunnel": g.At("n", netip.Addr{}, 443, name, Hop{})} {
+			if got := loosely(on); got != c.want || on[0].Hops[0].Label != "nginx" {
+				t.Errorf("%s %s: %q %+v, want %q", c.target, what, got, on, c.want)
+			}
+		}
+		h.labels = nil // the rule proves itself
+		if got := loosely(h.ground(t).Named("n", name, recordA)); got != c.want {
+			t.Errorf("%s without the label: %q, want %q", c.target, got, c.want)
+		}
+	}
+
+	// A list with a gap does not prove that nobody listens.
+	h := wholeHost(true, nil, away("443", name, "127.0.0.1:7009", "http"))
+	h.units = append(h.units, "docker.service") // whose containers are not listed
+	if got := h.ground(t).Named("n", name, recordA); got[0].End != StateNotKnown || got[0].Reason != ReasonSourceSilent {
+		t.Errorf("with a gap = %+v", got)
+	}
+
+	// Two ports with one rule are one end, and a block with two targets has two.
+	rules := []string{away("80", name, "127.0.0.1:7009", "http"), away("443", name, "127.0.0.1:7009", "http"), away("443", name, "198.51.100.7:8080", "http"), away("443", "", "127.0.0.1:53", "udp")}
+	h = wholeHost(true, []graph.EdgeRecord{rule("nginx.service", relProxiesTo, "app.service", name, "443", 7001)}, strings.Join(rules, ","))
+	if got := loosely(h.ground(t).Named("n", name, recordA)); got != "nowhere nobody_listens, outside host_elsewhere, app.service" {
+		t.Errorf("three targets = %q", got)
+	}
+	items := h.one(t, "nginx.service").Reaches.Items
+	if len(items) != 2 || items[0].Kind != HopOutside || items[0].Label != "198.51.100.7" || items[0].Port != 8080 || items[0].How != HowConfigured || items[0].At == nil || items[1].Label != "app.service" {
+		t.Errorf("reaches %+v", items)
+	}
+}
+
+func TestAFrontBehindAFrontWithoutAnEdge(t *testing.T) {
+	h := oneHost{units: []string{"outer.service", "nginx.service", "app.service"}, ports: map[string]string{"outer.service": `"tcp/0.0.0.0:443"`, "nginx.service": `"tcp/127.0.0.1:8080"`},
+		labels:   map[string]map[string]string{"outer.service": {"fronts": "whole"}, "nginx.service": {"fronts": "whole"}},
+		edges:    []graph.EdgeRecord{rule("outer.service", relProxiesTo, "nginx.service", "*.example.org", "443", 8080)},
+		forwards: map[string]string{"nginx.service": away("127.0.0.1:8080", "a.example.org", "198.51.100.7:80", "http") + "," + away("127.0.0.1:8080", "b.example.org", "", "http")}}
+	g := h.ground(t)
+	for host, want := range map[string]string{"a.example.org": "outside host_elsewhere", "b.example.org": "nginx.service", "c.example.org": "nginx.service"} {
+		on := g.Named("n", host, recordA)
+		if got := loosely(on); got != want || len(on[0].Hops) < 2 {
+			t.Errorf("%s: %q %+v, want %q", host, got, on, want)
+		}
+	}
+}
+
+func TestATunnelWithAFileOnTheMachine(t *testing.T) {
+	const id = "6f1c0000-0000-4000-8000-000000000001"
+	h := oneHost{units: []string{"cloudflared.service", "nginx.service", "app.service", "web.service"},
+		ports:  map[string]string{"cloudflared.service": `"tcp/127.0.0.1:20241"`, "nginx.service": `"tcp/127.0.0.1:8080"`, "web.service": `"tcp/127.0.0.1:7002"`},
+		labels: map[string]map[string]string{"cloudflared.service": {"fronts": "whole"}, "nginx.service": {"fronts": "whole"}},
+		edges: []graph.EdgeRecord{
+			rule("cloudflared.service", relProxiesTo, "app.service", "a.example.org", "", 7001),
+			rule("cloudflared.service", relProxiesTo, "nginx.service", "*.example.org", "", 8080),
+			rule("nginx.service", relProxiesTo, "web.service", "b.example.org", "8080", 7002),
+		},
+		forwards: map[string]string{"cloudflared.service": away("", "dead.example.org", "localhost:7009", "http") + "," + away("", "ssh.example.org", "10.66.0.20:22", "tcp") + "," +
+			away("", "off.example.org", "", "") + "," + away("", "", "", "")}}
+	g := h.ground(t)
+	if known, leaves := g.TunnelFile("n", id); !known || !leaves {
+		t.Fatalf("file = %t %t", known, leaves)
+	}
+	for host, want := range map[string]string{
+		"a.example.org": "app.service", "b.example.org": "web.service", "c.example.org": "nginx.service",
+		"dead.example.org": "nowhere nobody_listens", "ssh.example.org": "outside host_elsewhere", "off.example.org": "nowhere tunnel_answers", "a.example.net": "nowhere tunnel_no_rule",
+	} {
+		on := g.Tunnelled("n", id, host)
+		if got := loosely(on); got != want || on[0].Hops[0].ID != "service:n/systemd/cloudflared.service" {
+			t.Errorf("%s: %q %+v, want %q", host, got, on, want)
+		}
+	}
+	// A request that arrives at an address does not pass the tunnel.
+	if got := loosely(g.Named("n", "a.example.org", recordA)); got != "machine no_rule" {
+		t.Errorf("from outside: %q", got)
+	}
+
+	known := func(change func(*oneHost)) bool {
+		h := h
+		h.units = slices.Clone(h.units)
+		h.labels = map[string]map[string]string{"cloudflared.service": {"fronts": "whole"}}
+		change(&h)
+		known, _ := h.ground(t).TunnelFile("n", id)
+		return known
+	}
+	for what, c := range map[string]struct {
+		change func(*oneHost)
+		want   bool
+	}{
+		"an older agent":   {func(h *oneHost) { h.labels = nil }, false},
+		"its own tunnel":   {func(h *oneHost) { h.labels["cloudflared.service"]["tunnel"] = strings.ToUpper(id) }, true},
+		"another tunnel":   {func(h *oneHost) { h.labels["cloudflared.service"]["tunnel"] = "x" }, false},
+		"two connectors":   {func(h *oneHost) { h.units = append(h.units, "cloudflared-b.service") }, false},
+		"it does not run":  {func(h *oneHost) { h.health = map[string]string{"cloudflared.service": "inactive"} }, false},
+		"no second, no id": {func(*oneHost) {}, true},
+		"two, and it is it": {func(h *oneHost) {
+			h.units = append(h.units, "cloudflared-b.service")
+			h.labels["cloudflared.service"]["tunnel"] = id
+		}, true},
+	} {
+		if got := known(c.change); got != c.want {
+			t.Errorf("%s: known = %t", what, got)
+		}
+	}
+}

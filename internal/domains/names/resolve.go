@@ -16,7 +16,7 @@ import (
 const (
 	EndService  = services.HopService
 	EndMachine  = services.HopMachine
-	EndOutside  = "outside"
+	EndOutside  = services.HopOutside
 	EndNowhere  = "nowhere" // proven, from complete and current evidence
 	EndNotKnown = services.StateNotKnown
 )
@@ -24,11 +24,11 @@ const (
 // Why a name does not end at a service. The console translates them.
 const (
 	ReasonAddressUnknown   = "address_unknown"
-	ReasonHostElsewhere    = "host_elsewhere"
+	ReasonHostElsewhere    = services.ReasonHostElsewhere
 	ReasonTunnelMissing    = "tunnel_missing"
 	ReasonTunnelDown       = "tunnel_down"
-	ReasonTunnelNoRule     = "tunnel_no_rule"
-	ReasonTunnelAnswers    = "tunnel_answers"
+	ReasonTunnelNoRule     = services.ReasonTunnelNoRule
+	ReasonTunnelAnswers    = services.ReasonTunnelAnswers
 	ReasonAddressReleased  = "address_released"
 	ReasonNoRecord         = "no_record"
 	ReasonTunnelFile       = "tunnel_file"
@@ -40,8 +40,8 @@ const (
 	ReasonNameParent       = "name_parent"
 	ReasonDelegated        = "delegated"
 	ReasonZoneNotServed    = "zone_not_served"
-	ReasonUnixSocket       = "unix_socket"
-	ReasonLoop             = "loop"
+	ReasonUnixSocket       = services.ReasonUnixSocket
+	ReasonLoop             = services.ReasonLoop
 	ReasonForbidden        = "forbidden"
 	ReasonTooManyWays      = "too_many_ways"
 	// ReasonUnfollowed: some name could not be followed to its end.
@@ -56,6 +56,7 @@ const (
 	maxSteps     = 8     // CNAMEs of one name
 	maxWays      = 50    // of one name
 	maxRows      = 20000 // of one answer
+	maxMachines  = 4     // that fronts lead on to
 )
 
 // Was is the last machine an address belonged to.
@@ -80,10 +81,12 @@ type Way struct {
 
 	// Host is the name the request has when it arrives at the machine, Addr the address
 	// in the last record or, when the way ends at it, in the rule of a tunnel, and
-	// Local where a tunnel hands the request over at the machine.
+	// Local where a tunnel hands the request over at the machine. File is the tunnel
+	// when a file on the machine says where that is.
 	Host  string
 	Addr  netip.Addr
 	Local *Local
+	File  string
 	// gap is why an absence on this way would prove nothing.
 	gap string
 }
@@ -111,7 +114,7 @@ func (w Way) tooMany() Way {
 	if w.Proxied && !w.zone.Paused {
 		w.Doubt = []string{DoubtProxied}
 	}
-	w.NodeID, w.URLPath, w.Local, w.Was = "", "", nil, nil
+	w.NodeID, w.URLPath, w.Local, w.File, w.Was = "", "", nil, "", nil
 	w.End, w.Reason = EndNotKnown, ReasonTooManyWays
 	return w
 }
@@ -132,6 +135,9 @@ type Resolver struct {
 	byHost map[string][]string
 	// connects reports whether a machine runs cloudflared outside a container.
 	connects func(nodeID string) bool
+	// filed reports whether the rules of a tunnel are known that a file on the machine
+	// configures.
+	filed func(nodeID, tunnelID string) bool
 	// told are names that something else than a record knows.
 	told []string
 	// withheld: some machine does not say which addresses it has.
@@ -143,7 +149,7 @@ type Resolver struct {
 // Resolver reads the import and the machines once.
 func (im *Importer) Resolver() *Resolver {
 	r := &Resolver{held: im.view(), now: im.now(), byID: map[string]*Machine{}, byAddr: map[netip.Addr][]string{}, byHost: map[string][]string{}, past: map[netip.Addr]bool{},
-		connects: func(string) bool { return false }}
+		connects: func(string) bool { return false }, filed: func(string, string) bool { return false }}
 	r.status = im.status(r.held, r.now)
 	if r.status.Status == ImportOff {
 		r.held = (&Held{}).index()
@@ -179,7 +185,7 @@ func (r *Resolver) Status() Status { return r.status }
 
 // Connectors lists the machines that connectors of tunnels seem to run on. With a
 // machine it leaves out the tunnels that cannot lead there: neither their connector
-// nor a rule has an address of it.
+// nor a rule has an address of it, and the rules are known here.
 func (r *Resolver) Connectors(towards string) (out []string) {
 	leads := func(host string) bool {
 		addr, _ := parseAddr(host)
@@ -187,7 +193,7 @@ func (r *Resolver) Connectors(towards string) (out []string) {
 	}
 	for _, a := range r.held.Accounts {
 		for _, t := range a.Tunnels {
-			if towards != "" && !slices.ContainsFunc(t.Origins, leads) && !slices.ContainsFunc(t.Rules, func(rule Rule) bool {
+			if towards != "" && !t.Local && !slices.ContainsFunc(t.Origins, leads) && !slices.ContainsFunc(t.Rules, func(rule Rule) bool {
 				target, err := url.Parse(rule.Service)
 				return err == nil && leads(target.Hostname())
 			}) {
@@ -207,10 +213,10 @@ func (r *Resolver) Connectors(towards string) (out []string) {
 }
 
 // Connect says which machines run cloudflared, so that a rule of a tunnel about
-// "localhost" can be followed there, and which names the fronts of the machines
-// answer for.
-func (r *Resolver) Connect(connects func(nodeID string) bool, told []string) {
-	r.connects, r.told = connects, told
+// "localhost" can be followed there, on which of them the file of a tunnel was read,
+// and which names the fronts of the machines answer for.
+func (r *Resolver) Connect(connects func(nodeID string) bool, filed func(nodeID, tunnelID string) bool, told []string) {
+	r.connects, r.filed, r.told = connects, filed, told
 	for _, a := range r.held.Accounts {
 		for _, t := range a.Tunnels {
 			for _, rule := range t.Rules {
@@ -521,7 +527,14 @@ func (r *Resolver) tunnel(w Way, z *Zone, id string) ([]Way, bool) {
 	case !t.Up:
 		return stop(EndNowhere, ReasonTunnelDown)
 	case t.Local:
-		return stop(EndNotKnown, ReasonTunnelFile)
+		id, reason := r.connector(t)
+		if reason != "" || !r.filed(id, t.ID) {
+			return stop(EndNotKnown, ReasonTunnelFile)
+		}
+		w.uses(t.OriginRead, r.now)
+		w = r.arrive(w, id, 0, t.OriginRead.ReadAt)
+		w.File = t.ID
+		return []Way{w}, true
 	case t.RulesRead.ReadAt.IsZero():
 		return stop(EndNotKnown, cmp.Or(t.RulesRead.gap(r.now), ReasonNever))
 	}
@@ -554,6 +567,29 @@ func (r Rule) covers(name string) bool {
 
 var schemePorts = map[string]int{"http": 80, "ws": 80, "https": 443, "wss": 443, "ssh": 22, "rdp": 3389, "smb": 445}
 
+// connector is the machine that runs the connector of a tunnel, or why that is not
+// known.
+func (r *Resolver) connector(t *Tunnel) (id, reason string) {
+	if t.OriginRead.ReadAt.IsZero() {
+		return "", cmp.Or(t.OriginRead.gap(r.now), ReasonNever)
+	}
+	for i, origin := range t.Origins {
+		addr, _ := parseAddr(origin)
+		ids := r.byAddr[addr]
+		switch {
+		case len(ids) > 1:
+			return "", ReasonAddressShared
+		case len(ids) == 0, i > 0 && ids[0] != id:
+			return "", ReasonConnectorUnknown
+		}
+		id = ids[0]
+	}
+	if id == "" || !r.connects(id) {
+		return "", ReasonConnectorUnknown
+	}
+	return id, ""
+}
+
 // rule follows a rule to where the connector hands the request over.
 func (r *Resolver) rule(w Way, t *Tunnel, rule Rule) Way {
 	stop := func(end, reason string) Way {
@@ -585,25 +621,11 @@ func (r *Resolver) rule(w Way, t *Tunnel, rule Rule) Way {
 		return stop(EndNotKnown, services.ReasonFieldMissing)
 	}
 
-	if t.OriginRead.ReadAt.IsZero() {
-		return stop(EndNotKnown, cmp.Or(t.OriginRead.gap(r.now), ReasonNever))
+	connector, reason := r.connector(t)
+	if reason != "" {
+		return stop(EndNotKnown, reason)
 	}
 	w.uses(t.OriginRead, r.now)
-	var connector string
-	for i, origin := range t.Origins {
-		addr, _ := parseAddr(origin)
-		ids := r.byAddr[addr]
-		switch {
-		case len(ids) > 1:
-			return stop(EndNotKnown, ReasonAddressShared)
-		case len(ids) == 0, i > 0 && ids[0] != connector:
-			return stop(EndNotKnown, ReasonConnectorUnknown)
-		}
-		connector = ids[0]
-	}
-	if connector == "" || !r.connects(connector) {
-		return stop(EndNotKnown, ReasonConnectorUnknown)
-	}
 
 	rulesAt, connectorAt := t.RulesRead.ReadAt, t.OriginRead.ReadAt
 	addr, isAddr := parseAddr(target.Hostname())

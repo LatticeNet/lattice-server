@@ -54,9 +54,10 @@ const (
 	relRunsOn    = "runs_on"
 	RelSecuredBy = "secured_by"
 
-	factSpec   = "service.spec"
-	factState  = "service.state"
-	factListen = "service.listen"
+	factSpec     = "service.spec"
+	factState    = "service.state"
+	factListen   = "service.listen"
+	factForwards = "service.forwards"
 )
 
 // Host is what the roster reads from the server.
@@ -141,6 +142,10 @@ type Service struct {
 	recorded string
 	// expects are the public ports the catalogue names.
 	expects []int
+	// whole says that the agent read all rules of this front, and tunnel is the id
+	// of the tunnel in the file of cloudflared.
+	whole  bool
+	tunnel string
 }
 
 type Link struct {
@@ -333,8 +338,12 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 	for _, e := range snap.Edges {
 		// node_id says the first already. The second comes from the certificate
 		// collector, which reports on its own schedule.
-		if e.Rel != relRunsOn && e.Rel != RelSecuredBy {
-			links[e.From] = append(links[e.From], Link{Rel: e.Rel, To: e.To})
+		if e.Rel == relRunsOn || e.Rel == RelSecuredBy {
+			continue
+		}
+		// A front has one edge for each name and port that lead to a service.
+		if l := (Link{Rel: e.Rel, To: e.To}); !slices.Contains(links[e.From], l) {
+			links[e.From] = append(links[e.From], l)
 		}
 	}
 	names := map[string]string{}
@@ -357,6 +366,7 @@ func FromSnapshot(nodes []model.Node, snap graph.NodeSnapshot) []Service {
 			Health:         HealthUnknown, Exposure: ExposureUnknown, Ownership: OwnershipObserved,
 			ObservedAt: e.ObservedAt, ExpiresAt: e.ExpiresAt,
 			Ports: []string{}, Links: []Link{},
+			whole: e.Labels[labelFronts] == frontsWhole, tunnel: strings.ToLower(e.Labels[labelTunnel]),
 		}
 		svc.describe()
 

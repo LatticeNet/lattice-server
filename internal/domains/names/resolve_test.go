@@ -37,7 +37,7 @@ func (f *fixture) proxied(typ, name, content string) {
 
 func (f *fixture) resolver() *Resolver {
 	r := f.Resolver()
-	r.Connect(func(nodeID string) bool { return nodeID == "a" }, nil)
+	r.Connect(func(nodeID string) bool { return nodeID == "a" }, func(string, string) bool { return false }, nil)
 	return r
 }
 
@@ -475,7 +475,7 @@ func TestNamesThatOnlyRulesTellOf(t *testing.T) {
 	f.tunnel(nil, cffake.Rule{Hostname: "app.example.org", Service: "http://localhost:8080"}, cffake.Rule{Hostname: "own.example.org", Service: "http://localhost:1"},
 		cffake.Rule{Hostname: "x.example.com", Service: "http://localhost:1"}, cffake.Rule{Service: "http_status:404"})
 	r := f.Resolver()
-	r.Connect(func(string) bool { return true }, []string{"front.example.org", "~^regex", "_", ""})
+	r.Connect(func(string) bool { return true }, func(string, string) bool { return false }, []string{"front.example.org", "~^regex", "_", ""})
 	got := map[string]string{}
 	r.All(func(ways []Way) bool { got[ways[0].Name] = ways[0].End + ways[0].NodeID; return true })
 	want := map[string]string{"*.example.org": "nowhere", "app.example.org": "a", "front.example.org": "nowhere", "own.example.org": "b"}

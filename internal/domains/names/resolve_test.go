@@ -612,3 +612,26 @@ func TestOneProxiedAddressMakesAllOfANameProxied(t *testing.T) {
 		}
 	}
 }
+
+func TestAccessNeverCoversAWholeWildcard(t *testing.T) {
+	for _, c := range []struct{ host, decision, star, deep, open string }{
+		{"*.example.org", "allow", "not_known wildcard_name", "none ", "app "},
+		{"open.example.org", "bypass", "not_known wildcard_name", "none ", "bypass "},
+		{"*.example.org/admin", "allow", "not_known wildcard_name", "none ", "paths "},
+		{"*.deep.example.org", "allow", "not_known wildcard_name", "none ", "none "},
+		{"open.example.net", "allow", "none ", "none ", "none "},
+	} {
+		f := newFleet(t, "example.org")
+		f.proxied("A", "*.example.org", "203.0.113.10")
+		f.fake.Configure(func(s *cffake.Setup) {
+			s.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": c.host, "policies": []map[string]any{{"decision": c.decision}}})
+		})
+		f.run()
+		for name, want := range map[string]string{"*.example.org": c.star, "a.b.example.org": c.deep, "open.example.org": c.open} {
+			ways, _ := f.resolver().Name(name)
+			if a := f.resolver().Access(ways[0]); a.State+" "+a.Reason != want {
+				t.Errorf("an app for %s before %s = %+v", c.host, name, a)
+			}
+		}
+	}
+}

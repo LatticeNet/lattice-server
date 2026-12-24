@@ -98,6 +98,11 @@ func (r *Resolver) Access(w Way) services.Access {
 	}
 	all := r.held.guards[account.ID]
 	found, below := all.before(w.Name)
+	if strings.HasPrefix(w.Name, "*.") && (below || len(found) > 0) {
+		// In DNS the wildcard covers names of every depth, and an application one level
+		// of them or a single one.
+		return unknown(ReasonWildcardName)
+	}
 	var best *guard
 	var paths []string
 	for i := range found {
@@ -129,8 +134,6 @@ func (r *Resolver) Access(w Way) services.Access {
 		return unknown(ReasonAppUnclear)
 	case all.workers:
 		return unknown(ReasonWorkerApp)
-	case below:
-		return unknown(ReasonWildcardName)
 	case len(paths) > 0:
 		return services.Access{State: AccessPaths, Paths: paths}
 	}

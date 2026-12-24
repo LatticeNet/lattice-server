@@ -3,6 +3,7 @@ package names
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/LatticeNet/lattice-server/internal/domains/services"
 )
@@ -85,8 +86,9 @@ func hide(hops []services.Hop, may func(nodeID string) bool) []services.Hop {
 }
 
 // Rows lists every way of every imported name. It reports false when there are more
-// than one answer has, and leaves whole names out then.
-func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) ([]Row, bool) {
+// than one answer has, and leaves whole names out then. Without tunnels nothing says
+// which tunnel a name leads to.
+func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool, tunnels bool) ([]Row, bool) {
 	out := []Row{}
 	whole := r.All(func(ways []Way) bool {
 		type target struct {
@@ -115,10 +117,25 @@ func (r *Resolver) Rows(ground *services.Ground, may func(nodeID string) bool) (
 		}
 		return true
 	})
+	if !tunnels {
+		for i := range out {
+			out[i].hideTunnel()
+		}
+	}
 	slices.SortStableFunc(out, func(a, b Row) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Content, b.Content), cmp.Compare(a.URLPath, b.URLPath))
 	})
 	return out, whole
+}
+
+func (r *Row) hideTunnel() {
+	if strings.HasSuffix(r.Content, tunnelSuffix) {
+		r.Content = ""
+	}
+	if at := slices.IndexFunc(r.Path, func(h services.Hop) bool { return h.Kind == services.HopTunnel }); at >= 0 {
+		r.Path = slices.Clone(r.Path)
+		r.Path[at].ID, r.Path[at].Label = "", ""
+	}
 }
 
 // Ending lists the names that end at each service of the machines in where.

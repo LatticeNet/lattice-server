@@ -453,6 +453,15 @@ type Status struct {
 	Parts     []PartView `json:"parts,omitempty"`
 }
 
+// WithoutTunnels is the status for a caller that may not know the tunnels.
+func (s Status) WithoutTunnels() Status {
+	s.Parts = slices.Clone(s.Parts)
+	for i := range s.Parts {
+		s.Parts[i].Tunnel = nil
+	}
+	return s
+}
+
 func (im *Importer) status(h *Held, now time.Time) Status {
 	im.mu.Lock()
 	out := Status{Status: im.state, Code: im.code, Running: im.running}

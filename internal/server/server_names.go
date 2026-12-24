@@ -104,6 +104,15 @@ func fleetOnly(w http.ResponseWriter, p principal) bool {
 	return false
 }
 
+// importStatus is the state of the import as the caller may see it: the name of a
+// tunnel often is that of a machine.
+func importStatus(p principal, res *names.Resolver) names.Status {
+	if rbac.Allows(p.Principal, "node:read", "") {
+		return res.Status()
+	}
+	return res.Status().WithoutTunnels()
+}
+
 // handleNames answers GET /api/names.
 func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodGet {
@@ -127,9 +136,9 @@ func (s *Server) handleNames(w http.ResponseWriter, r *http.Request, p principal
 			return
 		}
 		res.Connect(ground.Cloudflared, ground.Names())
-		rows, whole = res.Rows(ground, may)
+		rows, whole = res.Rows(ground, may, rbac.Allows(p.Principal, "node:read", ""))
 	}
-	answer := map[string]any{"as_of": s.now().UTC(), "import": res.Status(), "names": rows}
+	answer := map[string]any{"as_of": s.now().UTC(), "import": importStatus(p, res), "names": rows}
 	if !whole {
 		answer["cut"] = true
 	}
@@ -158,7 +167,7 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 		return
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), Action: "names.read", Scope: "inventory:admin", Decision: "allow"})
-	writeJSON(w, http.StatusAccepted, map[string]any{"import": s.names.Resolver().Status()})
+	writeJSON(w, http.StatusAccepted, map[string]any{"import": importStatus(p, s.names.Resolver())})
 }
 
 // connect lets the resolver follow tunnels: it needs to know which machines run

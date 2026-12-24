@@ -644,3 +644,51 @@ func TestAFrontThatDoesNotListenForTheRecordProvesNoService(t *testing.T) {
 		t.Errorf("Bark is reached by %+v, names %+v", p, page.ReachedBy.Names)
 	}
 }
+
+func TestWithoutNodeReadNothingNamesATunnel(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("CNAME", "shop.example.org", awayTunnel+".cfargotunnel.com", true)
+	f.behindTunnel("nothing.example.org", "http_status:503") // it ends in the tunnel, at no machine
+	f.record("CNAME", "plain.example.org", "pages.example.com", false)
+	f.read()
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	ask := func(method, path string, scopes ...string) (string, namesAnswer) {
+		t.Helper()
+		res := doBearerJSON(t, f.handler, method, path, "", f.token(scopes))
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		var out namesAnswer
+		if err != nil || res.StatusCode/100 != 2 || json.Unmarshal(raw, &out) != nil {
+			t.Fatalf("%s = %d %s", path, res.StatusCode, raw)
+		}
+		return string(raw), out
+	}
+	secrets := []string{homeTunnel, awayTunnel, "hidden tunnel", `"home"`, "cfargotunnel"}
+	full, _ := ask(http.MethodGet, "/api/names", "inventory:read", "node:read")
+	for _, secret := range secrets {
+		if !strings.Contains(full, secret) {
+			t.Errorf("with node:read %q is not there", secret)
+		}
+	}
+	bare, out := ask(http.MethodGet, "/api/names", "inventory:read")
+	read, _ := ask(http.MethodPost, "/api/names/read", "inventory:admin")
+	for _, secret := range secrets {
+		if strings.Contains(bare, secret) || strings.Contains(read, secret) {
+			t.Errorf("without node:read %q is there", secret)
+		}
+	}
+	if len(out.Import.Parts) != 8 || len(out.Names) != 3 {
+		t.Fatalf("answer = %s", bare)
+	}
+	for _, row := range out.Names {
+		want := ""
+		if row.Name == "plain.example.org" {
+			want = "pages.example.com"
+		} else if row.Path[1].Kind != "tunnel" {
+			t.Errorf("path = %+v", row.Path)
+		}
+		if row.Content != want {
+			t.Errorf("%s has the content %q", row.Name, row.Content)
+		}
+	}
+}

@@ -632,7 +632,7 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 	if a := f.resolver().Access(ways[0]); a.State != EndNotKnown || a.Reason != ReasonTooManyWays {
 		t.Errorf("access = %+v", a)
 	}
-	rows, whole := f.resolver().Rows(nil, func(string) bool { return true })
+	rows, whole := f.resolver().Rows(nil, func(string) bool { return true }, true)
 	if !whole || len(rows) != 2*maxWays+4 {
 		t.Errorf("%d rows, whole %t", len(rows), whole)
 	}
@@ -641,7 +641,7 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 		f.record("CNAME", fmt.Sprintf("many%d.example.org", i), "wide.example.org")
 	}
 	f.run()
-	rows, whole = f.resolver().Rows(nil, func(string) bool { return true })
+	rows, whole = f.resolver().Rows(nil, func(string) bool { return true }, true)
 	of := map[string]int{}
 	for _, row := range rows {
 		of[row.Name]++
@@ -671,7 +671,7 @@ func TestOneProxiedAddressMakesAllOfANameProxied(t *testing.T) {
 		c.SetApps("acc1", map[string]any{"id": "1", "name": "Site", "type": "self_hosted", "domain": "www.example.org", "policies": []any{}})
 	})
 	f.run()
-	rows, _ := f.resolver().Rows(nil, func(string) bool { return true })
+	rows, _ := f.resolver().Rows(nil, func(string) bool { return true }, true)
 	if len(rows) != 3 {
 		t.Fatalf("rows = %+v", rows)
 	}

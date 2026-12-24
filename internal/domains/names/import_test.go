@@ -726,7 +726,7 @@ func TestTextsOfCloudflareLoseTheirUnprintableCharacters(t *testing.T) {
 	f.fake.Fault("/accounts/acc1/cfd_tunnel/*/connections", cffake.Fault{Status: 403, Code: 1, Message: "Not" + odd + " allowed"})
 	f.run()
 
-	list, _ := f.resolver().Rows(nil, func(string) bool { return true })
+	list, _ := f.resolver().Rows(nil, func(string) bool { return true }, true)
 	rows, _ := json.Marshal(list)
 	status, _ := json.Marshal(f.shown())
 	held, _ := json.Marshal(f.view())

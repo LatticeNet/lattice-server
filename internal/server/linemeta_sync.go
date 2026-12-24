@@ -107,22 +107,13 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	var pending *model.Approval
-	// The newest plan this node actually has on disk. It is what decides whether
+	approvals := s.store.Approvals()
+	// The plan this node has on disk, or will have. It is what decides whether
 	// a fresh render is worth an operator's attention at all.
-	var applied *model.Approval
-	for _, ap := range s.store.Approvals() {
-		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
-			continue
-		}
-		if ap.Status == model.ApprovalApplied {
-			if applied == nil || ap.UpdatedAt.After(applied.UpdatedAt) {
-				candidate := ap
-				applied = &candidate
-			}
-			continue
-		}
-		if ap.Status != model.ApprovalPending {
+	last := s.lastLineMetaPlan(approvals, nodeID)
+	var pending *model.Approval
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID || ap.Status != model.ApprovalPending {
 			continue
 		}
 		if pending == nil {
@@ -144,7 +135,7 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	contentSHA := lineMetaSemanticSHA
 	if automatic {
 		contentSHA = lineMetaContentSHA
-		s.nameLineMetaExits(&doc, applied)
+		s.nameLineMetaExits(&doc, last)
 	}
 	payload, err := doc.encode()
 	if err != nil {
@@ -162,15 +153,15 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	// The guard is deliberately here rather than at the render. "Is the fleet
 	// view complete" cannot be decided: no node can be proven to have finished
 	// posting. "Is this plan strictly worse than what is on the box" is decided
-	// from the applied approval already loaded above, and it holds against every
+	// from the last plan already loaded above, and it holds against every
 	// cause of loss rather than the one cause we happen to have diagnosed.
 	//
 	// Refusing is safe on both call sites. The discovery path leaves its
 	// fingerprint uncommitted, so the next inventory post retries with a
 	// warmer view, and logs the refusal once per change rather than per retry;
 	// the operator path gets told which field would have gone.
-	if applied != nil {
-		if lost := lineMetaPlanRegression([]byte(applied.Plan), payload); lost != "" {
+	if last != nil {
+		if lost := lineMetaPlanRegression([]byte(last.Plan), payload); lost != "" {
 			return nil, &lineMetaRegressionError{nodeID: nodeID, lost: lost}
 		}
 	}
@@ -212,11 +203,11 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	// a sync may be repairing a box whose sidecar drifted from what the control
 	// plane believes it applied, and answering "nothing to do" would take that
 	// repair away.
-	if automatic && applied != nil && contentSHA([]byte(applied.Plan)) == freshSHA {
+	if automatic && last != nil && contentSHA([]byte(last.Plan)) == freshSHA {
 		return json.Marshal(struct {
 			Approval model.Approval `json:"approval"`
 			Queued   bool           `json:"queued"`
-		}{Approval: *applied, Queued: false})
+		}{Approval: *last, Queued: false})
 	}
 	now := s.now().UTC()
 	approval := model.Approval{
@@ -243,6 +234,45 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 		Approval model.Approval `json:"approval"`
 		Queued   bool           `json:"queued"`
 	}{Approval: approval, Queued: true})
+}
+
+// lastLineMetaPlan returns the plan the node will have once everything already
+// approved has run: the newest approved plan whose task is still to run, else
+// the newest of the others. An approved plan whose task failed or was cancelled
+// never reached the node and does not count.
+func (s *Server) lastLineMetaPlan(approvals []model.Approval, nodeID string) *model.Approval {
+	var last *model.Approval
+	lastToRun := false
+	var taskStatus map[string]string // approval id -> status of its newest task
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
+			continue
+		}
+		toRun := false
+		switch ap.Status {
+		case model.ApprovalApplied:
+		case model.ApprovalApproved:
+			if taskStatus == nil {
+				taskStatus = map[string]string{}
+				for _, task := range s.store.Tasks() { // newest first
+					if _, seen := taskStatus[task.ApprovalID]; !seen {
+						taskStatus[task.ApprovalID] = task.Status
+					}
+				}
+			}
+			status := taskStatus[ap.ID]
+			if status == model.TaskFailed || status == model.TaskCancelled {
+				continue
+			}
+			toRun = status == model.TaskQueued || status == model.TaskLeased
+		default:
+			continue
+		}
+		if last == nil || (toRun && !lastToRun) || (toRun == lastToRun && ap.UpdatedAt.After(last.UpdatedAt)) {
+			last, lastToRun = &ap, toRun
+		}
+	}
+	return last
 }
 
 // lineMetaPlanRegression reports what a fresh plan would take away from the

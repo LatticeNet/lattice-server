@@ -313,3 +313,73 @@ func TestLineMetaSharedEndpointRendersOneResult(t *testing.T) {
 		})
 	}
 }
+
+// queueTask gives an approval an apply task in the given status.
+func (f *lineMetaFleet) queueTask(ap model.Approval, status string) {
+	f.t.Helper()
+	if err := f.st.CreateTask(model.Task{
+		ID: "task_" + ap.ID, ApprovalID: ap.ID, Targets: []string{ap.NodeID}, Status: status, CreatedAt: f.now,
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// hubPlanWithExtraLine is a plan of the hub with one more line than the applied one.
+func (f *lineMetaFleet) hubPlanWithExtraLine() model.Approval {
+	f.t.Helper()
+	ap := f.planNamed("exit-b")
+	var doc lineMetadataDocV2
+	if err := json.Unmarshal([]byte(ap.Plan), &doc); err != nil {
+		f.t.Fatal(err)
+	}
+	doc.Inbounds = append(doc.Inbounds, lineMetadataInboundV2{Tag: "extra.json", LineUUID: "7c1f0c58-51a5-4c62-9d55-0c3f4a7d2e11"})
+	plan, err := doc.encode()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	ap.ID, ap.Plan, ap.Action = "approval_extra", string(plan), lineMetaApplyActionPrefix+lineMetaSHA(plan)
+	return ap
+}
+
+func TestLineMetaComparesWithTheApprovedPlanStillToRun(t *testing.T) {
+	for _, tc := range []struct {
+		task  string
+		files bool // the render equals the applied plan, not the approved one
+	}{
+		{model.TaskQueued, true},
+		{model.TaskLeased, true},
+		{model.TaskFailed, false},
+		{model.TaskCancelled, false},
+	} {
+		t.Run(tc.task, func(t *testing.T) {
+			f, applied := settledLineMetaFleet(t, "")
+			approved := f.setStatus(f.hubPlanWithExtraLine(), model.ApprovalApproved)
+			f.queueTask(approved, tc.task)
+			// Recording an older result late does not make that plan the last one.
+			f.setStatus(applied, model.ApprovalApplied)
+			f.restart()
+			f.post("exit-b", "exit-c", "relay-1")
+
+			pending := 0
+			for _, ap := range f.approvals("relay-1") {
+				if ap.Status == model.ApprovalPending {
+					pending++
+				}
+			}
+			if filed := pending == 1; filed != tc.files {
+				t.Fatalf("filed = %v, want %v: %+v", filed, tc.files, f.approvals("relay-1"))
+			}
+		})
+	}
+}
+
+func TestLineMetaFilesNothingEqualToTheApprovedPlan(t *testing.T) {
+	f, applied := settledLineMetaFleet(t, "")
+	approved := f.setStatus(applied, model.ApprovalApproved)
+	f.queueTask(approved, model.TaskQueued)
+	f.restart()
+	f.post("exit-c", "relay-1", "exit-b", "relay-1")
+	if got := f.approvals("relay-1"); len(got) != 1 {
+		t.Fatalf("a plan equal to the approved one was filed: %+v", got)
+	}
+}

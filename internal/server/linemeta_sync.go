@@ -181,6 +181,9 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 	}
 	if pending != nil {
 		changed := contentSHA([]byte(pending.Plan)) != freshSHA
+		// The guard above saw the fresh render. The waiting bytes can still lack
+		// a label the last plan has.
+		worse := last != nil && lineMetaPlanRegression([]byte(last.Plan), []byte(pending.Plan)) != ""
 		// Re-persist even an identical pending record. A previous Save may have
 		// failed after mutating the in-memory store, and retry must make it durable.
 		stored, ok, err := s.store.MutateApproval(pending.ID, func(ap *model.Approval) bool {
@@ -188,9 +191,11 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 				return false
 			}
 			// Keep the already-reviewed bytes when the content is the same.
-			if changed {
+			if changed || worse {
 				ap.Action, ap.Plan = action, string(payload)
-				ap.ApprovedBy = "" // nobody has decided on these bytes
+			}
+			if changed {
+				ap.ApprovedBy = "" // nobody has decided on this content
 			}
 			// Discovery takes a plan over only to change the node. An identical
 			// one keeps its requester and the reason of a failed run, and an
@@ -239,6 +244,14 @@ func (s *Server) queueLineMetaSyncLocked(p principal, nodeID string) ([]byte, er
 			Approval model.Approval `json:"approval"`
 			Queued   bool           `json:"queued"`
 		}{Approval: *last, Queued: false})
+	}
+	if automatic {
+		if rejected := s.rejectedLineMetaPlan(approvals, nodeID, freshSHA); rejected != nil {
+			return json.Marshal(struct {
+				Approval model.Approval `json:"approval"`
+				Queued   bool           `json:"queued"`
+			}{Approval: *rejected, Queued: false})
+		}
 	}
 	now := s.now().UTC()
 	approval := model.Approval{
@@ -301,6 +314,37 @@ func (s *Server) retireLineMetaPlan(pending model.Approval) (*model.Approval, er
 	return nil, nil
 }
 
+// rejectedLineMetaPlan returns the plan of this content that a person rejected,
+// or nil when there is none or the node has been given a plan of other content
+// since. Discovery files nothing while it holds; a manual sync still does. The
+// store records a rejection only when a principal made it, so a plan the server
+// retired is not one.
+func (s *Server) rejectedLineMetaPlan(approvals []model.Approval, nodeID, contentSHA string) *model.Approval {
+	var rejected *model.Approval
+	var rejectedAt, otherAt time.Time
+	for _, ap := range approvals {
+		if ap.Plugin != singBoxLineMetaPlugin || ap.NodeID != nodeID {
+			continue
+		}
+		if lineMetaContentSHA([]byte(ap.Plan)) != contentSHA {
+			if ap.CreatedAt.After(otherAt) {
+				otherAt = ap.CreatedAt
+			}
+			continue
+		}
+		if ap.Status != model.ApprovalRejected {
+			continue
+		}
+		if record, ok := s.store.ApprovalRejection(ap.ID); ok && record.At.After(rejectedAt) {
+			rejected, rejectedAt = &ap, record.At
+		}
+	}
+	if otherAt.After(rejectedAt) {
+		return nil
+	}
+	return rejected
+}
+
 // lineMetaPlanAwaitsRule reports whether the node has an undecided plan that an
 // auto-approve rule matches and did not approve, because of its daily cap or a
 // refusal of the decision path.
@@ -313,8 +357,8 @@ func (s *Server) lineMetaPlanAwaitsRule(nodeID string) bool {
 
 // lastLineMetaPlan returns the plan the node will have once everything already
 // approved has run: the newest approved plan whose task is still to run, else
-// the newest of the others. An approved plan whose task failed or was cancelled
-// never reached the node and does not count.
+// the newest of the others. An approved plan without a queued, leased or
+// finished task never reached the node and does not count.
 func (s *Server) lastLineMetaPlan(approvals []model.Approval, nodeID string) *model.Approval {
 	var last *model.Approval
 	lastToRun := false
@@ -335,11 +379,13 @@ func (s *Server) lastLineMetaPlan(approvals []model.Approval, nodeID string) *mo
 					}
 				}
 			}
-			status := taskStatus[ap.ID]
-			if status == model.TaskFailed || status == model.TaskCancelled {
+			switch taskStatus[ap.ID] {
+			case model.TaskQueued, model.TaskLeased:
+				toRun = true
+			case model.TaskFinished:
+			default:
 				continue
 			}
-			toRun = status == model.TaskQueued || status == model.TaskLeased
 		default:
 			continue
 		}

@@ -179,7 +179,7 @@ func (im *Importer) Step(ctx context.Context) {
 func (im *Importer) run(ctx context.Context, token string) {
 	present := func() bool {
 		info, err := os.Stat(im.opts.TokenFile)
-		return err == nil && info.Mode().IsRegular()
+		return err == nil && info.Mode().IsRegular() && !deleted(info)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
@@ -389,8 +389,8 @@ func readToken(path string) (token, state, code string) {
 	if err != nil {
 		return "", ImportRefused, codeUnreadable
 	}
-	if info.IsDir() {
-		// What Docker mounts when the file is not on the host.
+	if info.IsDir() || deleted(info) {
+		// Docker mounts a directory when the file is not on the host.
 		return "", ImportOff, codeMissing
 	}
 	if code := notPrivate(info, os.Geteuid()); code != "" {
@@ -408,6 +408,13 @@ func readToken(path string) (token, state, code string) {
 		return "", ImportRefused, codeInvalid
 	}
 	return token, "", ""
+}
+
+// deleted reports a file without a name. A file that is mounted by itself into a
+// container can still be opened there after it was deleted or replaced outside.
+func deleted(info fs.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink == 0
 }
 
 // notPrivate is why a file is not one that only the user uid can read, or "".

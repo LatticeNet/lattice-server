@@ -261,11 +261,11 @@ jobs:
         working-directory: lattice-server
         shell: bash
         run: >-
-          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities|BenchmarkAttentionEvaluation|BenchmarkServiceItem|BenchmarkServiceItemSingBox|BenchmarkServiceIndex)$'
+          go test -run '^$' -bench '^(BenchmarkSubstoreBindPlan1000|BenchmarkSubstoreBindPlanWithCatalogueBuild1000|BenchmarkPlansPropose20Identities|BenchmarkAttentionEvaluation|BenchmarkServiceItem|BenchmarkServiceItemSingBox|BenchmarkServiceItemWithNames|BenchmarkServiceIndex|BenchmarkServiceIndexWithNames|BenchmarkNames)$'
           -count 10 -benchmem -timeout 30m ./internal/server/ | tee "$RUNNER_TEMP/bench.txt"
       - name: judge the bind, attention and service page gates
         working-directory: lattice-plugin-sub-store/tools/perfgate
-        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -target BenchmarkAttentionEvaluation=200ms -target BenchmarkServiceItem=100ms -target BenchmarkServiceItemSingBox=100ms -current "$RUNNER_TEMP/bench.txt"
+        run: go run . -target BenchmarkSubstoreBindPlan1000=50ms -target BenchmarkAttentionEvaluation=200ms -target BenchmarkServiceItem=100ms -target BenchmarkServiceItemSingBox=100ms -target BenchmarkServiceItemWithNames=100ms -current "$RUNNER_TEMP/bench.txt"
       - name: fleet-bound cache miss at 1000 lines
         working-directory: lattice-server
         shell: bash

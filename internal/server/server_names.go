@@ -152,18 +152,23 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 }
 
 // connect lets the resolver follow tunnels: it needs to know which machines run
-// cloudflared, also those that are not in ground.
-func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground) error {
-	missing := slices.DeleteFunc(res.Connectors(), ground.Has)
-	if len(missing) == 0 {
-		res.Connect(ground.Cloudflared, ground.Names())
-		return nil
+// cloudflared, also those that are not in ground. With a machine it looks only at
+// what can lead there, and takes for granted that the other tunnels work.
+func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground, towards string) error {
+	var more *services.Ground
+	missing := slices.DeleteFunc(res.Connectors(towards), ground.Has)
+	if len(missing) > 0 {
+		var err error
+		if more, err = services.GroundOf(r.Context(), s.serviceHost(), missing, s.earlierUses()); err != nil {
+			return err
+		}
 	}
-	more, err := services.GroundOf(r.Context(), s.serviceHost(), missing, s.earlierUses())
-	if err != nil {
-		return err
-	}
-	res.Connect(func(nodeID string) bool { return ground.Cloudflared(nodeID) || more.Cloudflared(nodeID) }, ground.Names())
+	res.Connect(func(nodeID string) bool {
+		if ground.Has(nodeID) {
+			return ground.Cloudflared(nodeID)
+		}
+		return more.Cloudflared(nodeID) || towards != "" && !slices.Contains(missing, nodeID)
+	}, ground.Names())
 	return nil
 }
 
@@ -178,7 +183,7 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 	}
 	res := s.names.Resolver()
 	if res.Status().ReadAt != nil {
-		if err := s.connect(r, res, item.Ground); err != nil {
+		if err := s.connect(r, res, item.Ground, node.ID); err != nil {
 			return err
 		}
 	}
@@ -201,7 +206,7 @@ func (s *Server) indexNames(r *http.Request, p principal) func(*services.Ground)
 		return nil
 	}
 	return func(ground *services.Ground) (map[string][]string, error) {
-		if err := s.connect(r, res, ground); err != nil {
+		if err := s.connect(r, res, ground, ""); err != nil {
 			return nil, err
 		}
 		return res.Ending(ground, func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) }), nil

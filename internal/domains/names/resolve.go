@@ -156,10 +156,22 @@ func (im *Importer) Resolver() *Resolver {
 
 func (r *Resolver) Status() Status { return r.status }
 
-// Connectors lists the machines that connectors of tunnels seem to run on.
-func (r *Resolver) Connectors() (out []string) {
+// Connectors lists the machines that connectors of tunnels seem to run on. With a
+// machine it leaves out the tunnels that cannot lead there: neither their connector
+// nor a rule has an address of it.
+func (r *Resolver) Connectors(towards string) (out []string) {
+	leads := func(host string) bool {
+		addr, _ := parseAddr(host)
+		return slices.Contains(r.byAddr[addr], towards)
+	}
 	for _, a := range r.held.Accounts {
 		for _, t := range a.Tunnels {
+			if towards != "" && !slices.ContainsFunc(t.Origins, leads) && !slices.ContainsFunc(t.Rules, func(rule Rule) bool {
+				target, err := url.Parse(rule.Service)
+				return err == nil && leads(target.Hostname())
+			}) {
+				continue
+			}
 			for _, origin := range t.Origins {
 				addr, _ := parseAddr(origin)
 				for _, id := range r.byAddr[addr] {

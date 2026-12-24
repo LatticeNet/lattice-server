@@ -294,6 +294,22 @@ func TestARefusedFileKeepsWhatWasRead(t *testing.T) {
 	}
 }
 
+// As in a container into which the file is mounted by itself.
+func TestAFileThatWasDeletedOutsideIsMissing(t *testing.T) {
+	f := newFixture(t)
+	open, err := os.Open(f.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	for _, want := range []bool{false, true} {
+		if info, err := open.Stat(); err != nil || deleted(info) != want {
+			t.Errorf("deleted = %t, want %t (%v)", !want, want, err)
+		}
+		_ = os.Remove(f.file)
+	}
+}
+
 func TestTheTokenTakenAwayDeletesEverything(t *testing.T) {
 	if lookEvery+callTimeout > time.Minute {
 		t.Errorf("looking every %s, with calls of %s, is too slow", lookEvery, callTimeout)

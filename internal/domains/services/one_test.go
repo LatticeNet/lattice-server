@@ -1,6 +1,7 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ type oneHost struct {
 	units  []string
 	edges  []graph.EdgeRecord
 	health map[string]string // of a unit, "active" when empty
+	ports  map[string]string // of a unit, JSON strings; 7001 on loopback when empty
 }
 
 var oneNow = time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
@@ -40,7 +42,7 @@ func (h oneHost) NodeSnapshot(context.Context, []string, ...string) (graph.NodeS
 		if state == "" {
 			state = "active"
 		}
-		for key, value := range map[string]string{factState: fmt.Sprintf(`{"active":%q,"sub":"x"}`, state), factSpec: `{"enabled":"enabled"}`, factListen: `{"ports":["tcp/127.0.0.1:7001"]}`} {
+		for key, value := range map[string]string{factState: fmt.Sprintf(`{"active":%q,"sub":"x"}`, state), factSpec: `{"enabled":"enabled"}`, factListen: `{"ports":[` + cmp.Or(h.ports[name], `"tcp/127.0.0.1:7001"`) + `]}`} {
 			snap.Facts = append(snap.Facts, graph.FactRecord{Entity: id, Key: key, Origin: graph.OriginObserved, Status: graph.StatusFresh, Value: json.RawMessage(value), ObservedAt: oneNow, ExpiresAt: &expires})
 		}
 	}

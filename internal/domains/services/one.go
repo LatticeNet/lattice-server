@@ -35,12 +35,14 @@ const (
 	HowSeen       = "seen"
 	HowConfigured = "configured"
 	HowStated     = "stated"
+	HowCloudflare = "cloudflare"
 )
 
 const (
 	HopName    = "name"
 	HopMachine = "machine"
 	HopService = "service"
+	HopTunnel  = "tunnel" // of cloudflared
 	// HopHidden stands for a machine the caller may not read, and says nothing else.
 	HopHidden = "hidden"
 
@@ -59,6 +61,7 @@ const (
 	handshakeWithin = 6 * time.Hour
 
 	maxPaths  = 200
+	morePaths = "more_paths"
 	maxFronts = 4    // of one path
 	maxClimbs = 2000 // rules looked at for the paths of one service
 )
@@ -88,6 +91,26 @@ type Hop struct {
 	How    string     `json:"how,omitempty"`
 	At     *time.Time `json:"at,omitempty"`
 	Reason string     `json:"reason,omitempty"`
+	// WithinS is set for a handshake, which happened at most that long before At.
+	WithinS int `json:"within_s,omitempty"`
+
+	// For a name that was read from Cloudflare. Wildcard is the record that answers
+	// for it when it has none of its own.
+	Record   string  `json:"record,omitempty"`
+	Proxied  *bool   `json:"proxied,omitempty"`
+	Wildcard string  `json:"wildcard,omitempty"`
+	Access   *Access `json:"access,omitempty"`
+}
+
+// Access is what Cloudflare Access does with a name.
+type Access struct {
+	State     string   `json:"state"`
+	Reason    string   `json:"reason,omitempty"`
+	App       string   `json:"app,omitempty"`
+	Host      string   `json:"host,omitempty"`
+	Decisions []string `json:"decisions,omitempty"`
+	// Paths have a rule of their own, or none at all.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // Path is one way to a service, from the outside in.
@@ -97,6 +120,10 @@ type Path struct {
 	Reason string   `json:"reason,omitempty"`
 	Doubt  []string `json:"doubt,omitempty"`
 	Hops   []Hop    `json:"hops"`
+	// rules are the names in the rules of nginx on the way.
+	rules []string
+	// goesOn: rules on the machine lead on from its last service.
+	goesOn bool
 }
 
 // Entry is where the path enters the machine: what its first service listens on.
@@ -120,11 +147,24 @@ type Forward struct {
 
 type ReachedBy struct {
 	Section
+	// Names says whether the names that lead here are all of them.
+	Names      *Section  `json:"names,omitempty"`
 	Paths      []Path    `json:"paths,omitzero"`
 	Machines   []Hop     `json:"machines,omitzero"`
 	Forwards   []Forward `json:"forwards,omitzero"`
 	NotVisible []string  `json:"not_visible,omitempty"`
 	lacking    Section   // the answer when there is nothing
+}
+
+// SetPaths replaces the paths and keeps as many as one answer has.
+func (r *ReachedBy) SetPaths(paths []Path) {
+	if len(paths) > maxPaths {
+		paths = paths[:maxPaths]
+		if !slices.Contains(r.NotVisible, morePaths) {
+			r.NotVisible = append(r.NotVisible, morePaths)
+		}
+	}
+	r.Paths = paths
 }
 
 // Settle fills in the state once everything that is known was added.
@@ -197,6 +237,8 @@ type Item struct {
 	OnMachine *int
 	// Alike counts the services of the machine with the Kind of this one.
 	Alike int
+	// Ground is the machine, to follow names on it.
+	Ground *Ground
 }
 
 // One answers GET /api/services/item from one snapshot of the node. service is an
@@ -213,7 +255,7 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 	if row == nil {
 		return Item{}, false, nil
 	}
-	item := Item{Service: *row, Coverage: CoverageOf(nodes, r.snap)}
+	item := Item{Service: *row, Coverage: CoverageOf(nodes, r.snap), Ground: r.ground(nodes, earlier)}
 	n := newNeighbours(node, r)
 
 	// What is not listed may exist as well when its list is old or cut.
@@ -230,7 +272,7 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 	}
 	var cut bool
 	if item.ReachedBy.Paths, cut = n.pathsTo(row); cut {
-		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, "more_paths")
+		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, morePaths)
 	}
 	item.Reaches.Items = n.reachedFrom(row)
 	item.Certificates = n.certificates(row, item.ReachedBy.Paths, CertificatesOf(r.snap), earlier)
@@ -316,6 +358,7 @@ func (l Listener) Loopback() bool { return l.exposure() == ExposureLocal }
 // link is a forwarding rule that an agent read in the configuration of nginx or
 // realm.
 type link struct {
+	rel          string
 	from, to     string
 	name, listen string
 	port         int // where the target listens
@@ -346,7 +389,7 @@ func newNeighbours(node model.Node, r roster) *neighbours {
 			continue
 		}
 		port, _ := strconv.Atoi(e.Attrs["target_port"])
-		l := link{from: e.From, to: e.To, name: e.Attrs["server_name"], listen: e.Attrs["listen"], port: port, at: e.ObservedAt}
+		l := link{rel: e.Rel, from: e.From, to: e.To, name: e.Attrs["server_name"], listen: e.Attrs["listen"], port: port, at: e.ObservedAt}
 		n.into[e.To] = append(n.into[e.To], l)
 		n.outOf[e.From] = append(n.outOf[e.From], l)
 	}
@@ -386,8 +429,14 @@ func listensOnLoopback(listen string) bool {
 // more.
 func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 	seen, climbs := map[string]bool{}, 0
-	var climb func(name string, at time.Time, tail []Hop)
-	climb = func(name string, at time.Time, tail []Hop) {
+	with := func(l link, rules []string) []string {
+		if l.rel != relProxiesTo {
+			return rules // realm forwards whatever comes
+		}
+		return append(slices.Clone(rules), l.name)
+	}
+	var climb func(name string, at time.Time, tail []Hop, rules []string)
+	climb = func(name string, at time.Time, tail []Hop, rules []string) {
 		if climbs++; len(paths) >= maxPaths || climbs > maxClimbs {
 			cut = true
 			return
@@ -403,7 +452,7 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 		}
 		// Only a front on the machine itself gets through to a loopback address.
 		if !listensOnLoopback(front.Listen) || len(before) == 0 {
-			p := Path{Name: name, End: HopService}
+			p := Path{Name: name, End: HopService, rules: rules}
 			machine := Hop{Kind: HopMachine, ID: n.node.ID, Label: n.node.EffectiveDisplayName()}
 			if name != "" {
 				p.Hops = append(p.Hops, Hop{Kind: HopName, Label: name})
@@ -428,21 +477,21 @@ func (n *neighbours) pathsTo(s *Service) (paths []Path, cut bool) {
 			through.Port = l.port
 			next := n.hop(l.from)
 			next.Listen = l.listen
-			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...))
+			climb(cmp.Or(l.name, name), l.at, append([]Hop{next, through}, tail[1:]...), with(l, rules))
 		}
 	}
 	for _, l := range n.outOf[s.ID] {
 		if l.name != "" {
 			own := n.hop(s.ID)
 			own.Listen = l.listen
-			climb(l.name, l.at, []Hop{own})
+			climb(l.name, l.at, []Hop{own}, with(l, nil))
 		}
 	}
 	for _, l := range n.into[s.ID] {
 		front, target := n.hop(l.from), configured(n.hop(s.ID), l.at)
 		front.Listen, target.Port = l.listen, l.port
 		if l.from != s.ID {
-			climb(l.name, l.at, []Hop{front, target})
+			climb(l.name, l.at, []Hop{front, target}, with(l, nil))
 		}
 	}
 	slices.SortStableFunc(paths, func(a, b Path) int {
@@ -591,14 +640,28 @@ type IndexEntry struct {
 	// SignedName is what an operator called the service, in its declaration or in an
 	// adopted record that waits. It is absent when it says nothing new.
 	SignedName string `json:"signed_name,omitempty"`
+	// Names are the names that end at the service.
+	Names []string `json:"names,omitempty"`
 }
 
 // Index answers GET /api/services/index: every service that List has, plumbing
-// included, on the nodes visible reports true for.
-func Index(ctx context.Context, host Host, visible func(nodeID string) bool) ([]IndexEntry, error) {
-	r, err := read(ctx, host, visibleNodes(host, visible))
+// included, on the nodes visible reports true for. named, unless it is nil, finds
+// the names that end at each service. earlier is as for One.
+func Index(ctx context.Context, host Host, visible func(nodeID string) bool, earlier map[string]EarlierUse, named func(*Ground) (map[string][]string, error)) ([]IndexEntry, error) {
+	nodes := visibleNodes(host, visible)
+	var kinds []string
+	if named != nil {
+		kinds = append(kinds, CertEntityKind)
+	}
+	r, err := read(ctx, host, nodes, kinds...)
 	if err != nil {
 		return nil, err
+	}
+	var names map[string][]string
+	if named != nil {
+		if names, err = named(r.ground(nodes, earlier)); err != nil {
+			return nil, err
+		}
 	}
 	rows := r.all
 	for _, s := range r.absent {
@@ -613,7 +676,7 @@ func Index(ctx context.Context, host Host, visible func(nodeID string) bool) ([]
 	}
 	out := make([]IndexEntry, 0, len(rows))
 	for _, s := range rows {
-		e := IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System, SignedName: recorded[s.ID]}
+		e := IndexEntry{ID: s.ID, NodeID: s.NodeID, NodeName: s.NodeName, Title: s.Title, Name: s.Name, Ports: s.Ports, Health: s.Health, System: s.System, SignedName: recorded[s.ID], Names: names[s.ID]}
 		if s.Declaration != nil {
 			e.SignedName = s.Declaration.Name
 		}

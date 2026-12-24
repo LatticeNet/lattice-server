@@ -484,8 +484,11 @@ func sectionsOf(t *testing.T, raw []byte) map[string]map[string]any {
 		t.Fatal(err)
 	}
 	page["cost"] = page["machine"].(map[string]any)["cost"]
+	reached, _ := page["reached_by"].(map[string]any)
+	page["names"] = reached["names"]
+	delete(reached, "names")
 	out := map[string]map[string]any{}
-	for _, name := range []string{"reached_by", "reaches", "certificates", "firewall", "ssh_gate", "checks", "incidents", "cost"} {
+	for _, name := range []string{"reached_by", "reaches", "certificates", "firewall", "ssh_gate", "checks", "incidents", "cost", "names"} {
 		out[name], _ = page[name].(map[string]any)
 	}
 	return out
@@ -518,7 +521,7 @@ func checkSections(t *testing.T, what string, raw []byte) map[string]string {
 		ok := false
 		switch state {
 		case "ok":
-			ok = shown > 0 && reason == "" && scope == ""
+			ok = (shown > 0 || name == "names") && reason == "" && scope == ""
 		case "none":
 			ok = shown+lists == 0 && scope == ""
 		case "not_known":
@@ -592,7 +595,7 @@ func TestEverySectionSaysWhyItIsEmpty(t *testing.T) {
 	for section, want := range map[string][]string{
 		"reached_by": {"ok", "none", "not_known"}, "reaches": {"ok", "none", "not_known"}, "certificates": {"ok", "none", "not_known"},
 		"firewall": {"ok", "none", "not_known", "refused"}, "ssh_gate": {"ok", "none", "not_known", "refused"}, "checks": {"ok", "not_known", "refused"},
-		"incidents": {"ok", "none", "not_known", "refused"}, "cost": {"ok", "not_known", "refused"},
+		"incidents": {"ok", "none", "not_known", "refused"}, "cost": {"ok", "not_known", "refused"}, "names": {"not_known", "refused"},
 	} {
 		for _, state := range want {
 			if !seen[section][state] {

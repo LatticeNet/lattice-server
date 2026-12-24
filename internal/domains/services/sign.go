@@ -1,6 +1,7 @@
 package services
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -81,7 +82,8 @@ func SplitID(id string) (nodeID, service string, ok bool) {
 
 // Declare signs services as they run now. Each item is signed or refused on its
 // own, and all that are signed are stored in one write. name applies to a single
-// item. A nil name or note keeps what an earlier declaration says.
+// item. A nil name or note keeps what an earlier declaration says, and a service
+// that nobody named there is called what its adopted record calls it.
 func Declare(ctx context.Context, host SignHost, by Signer, items []SignItem, name, note *string) ([]SignResult, error) {
 	results := make([]SignResult, len(items))
 	wanted, seen := map[string]bool{}, map[string]bool{}
@@ -171,15 +173,16 @@ func sign(l *store.ServiceLedger, s *Service, snapshot store.ServiceSnapshot, na
 	if prior.State == store.ServiceRetired {
 		d.Note = "" // it says why the service had to go
 	}
+	if d.Name == s.LocalName {
+		d.Name = "" // nobody chose it
+	}
 	if name != nil {
 		d.Name = *name
 	}
 	if note != nil {
 		d.Note = *note
 	}
-	if d.Name == "" {
-		d.Name = s.LocalName
-	}
+	d.Name = cmp.Or(d.Name, s.recorded, s.LocalName)
 	return l.Put(d)
 }
 

@@ -160,12 +160,8 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 	}
 	var item services.Item
 	if ok {
-		earlier := map[string]services.EarlierUse{}
-		if uses := s.attention.uses.Load(); uses != nil {
-			earlier = *uses
-		}
 		var err error
-		if item, ok, err = services.One(r.Context(), s.serviceHost(), node, service, earlier); err != nil {
+		if item, ok, err = services.One(r.Context(), s.serviceHost(), node, service, s.earlierUses()); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
@@ -175,6 +171,10 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	now := s.now().UTC()
+	if err := s.addServiceNames(r, p, node, &item); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	s.addServiceMachines(p, node, &item)
 	item.ReachedBy.Forwards = serviceForwards(node, &item.Service)
 	item.ReachedBy.Settle()
@@ -202,14 +202,19 @@ func (s *Server) handleServiceIndex(w http.ResponseWriter, r *http.Request, p pr
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
+	cut := false
 	list, err := services.Index(r.Context(), s.serviceHost(), func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
-	})
+	}, s.earlierUses(), s.indexNames(r, p, &cut))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"as_of": s.now().UTC(), "services": list})
+	answer := map[string]any{"as_of": s.now().UTC(), "services": list}
+	if cut {
+		answer["cut"] = true
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // addServiceMachines adds the machines whose sing-box lines lead to the lines of
@@ -655,6 +660,10 @@ func serviceCheckMatch(node model.Node, item *services.Item, mon model.Monitor) 
 		return "", false
 	}
 	for _, path := range item.ReachedBy.Paths {
+		// A wildcard record says nothing about a host that may have its own.
+		if wildcard := strings.HasPrefix(path.Name, "*.") && path.Hops[0].Record != ""; wildcard && !sameHost(path.Name, host) {
+			continue
+		}
 		if proto == model.NetProtoTCP && services.Covers(path.Name, host) {
 			return "name", false
 		}

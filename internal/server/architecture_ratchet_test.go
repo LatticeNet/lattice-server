@@ -75,6 +75,7 @@ func TestServerMonolithRatchet(t *testing.T) {
 func TestDomainImportBoundary(t *testing.T) {
 	allowedImporters := map[string]bool{
 		"server_attention.go":       true,
+		"server_names.go":           true,
 		"server_network_plugins.go": true,
 		"server_service_page.go":    true,
 		"server_services.go":        true,

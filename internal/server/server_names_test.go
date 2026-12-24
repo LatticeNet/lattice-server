@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -276,6 +277,92 @@ func TestAMachineThatCannotAnswerProvesNothing(t *testing.T) {
 	})
 }
 
+// A machine whose lists have a gap says so before it says anything about its front.
+func TestAGapInTheListsOfAMachineComesFirst(t *testing.T) {
+	names := []string{"push.example.org", "other.example.org", "wild.w.example.org"}
+	start := func(t *testing.T) *namesFixture {
+		f := newNamesFixture(t)
+		units := slices.Clone(f.lists["node-a/units"])
+		units[0].links = append(slices.Clone(units[0].links), model.GraphEdge{To: "systemd-user/1000/notes.service", Rel: "proxies_to",
+			Attrs: map[string]string{"server_name": "*.w.example.org", "listen": "443", "target_port": "7100"}})
+		f.units("node-a", units...)
+		for _, name := range names {
+			f.record("A", name, "203.0.113.10", false)
+		}
+		f.read()
+		f.leads(names[0], "service "+pageBark)  // by a rule
+		f.leads(names[1], "service "+pageNginx) // by a certificate
+		f.leads(names[2], "not_known rule_by_wildcard")
+		return f
+	}
+	gap := func(f *namesFixture, reason string, of ...string) {
+		t.Helper()
+		for _, name := range of {
+			f.leads(name, "not_known "+reason)
+		}
+		for _, id := range []string{pageNginx, pageBark} {
+			page, raw := f.page(id)
+			checkSections(t, id, raw)
+			if got := *page.ReachedBy.Names; got != services.NotKnown("unfollowed") {
+				t.Errorf("names of %s = %+v", id, got)
+			}
+			for _, p := range page.ReachedBy.Paths {
+				if p.Name == names[0] && len(of) == len(names) && p.Hops[1].Reason != reason {
+					t.Errorf("%s is reached by %+v", id, p)
+				}
+			}
+		}
+	}
+	t.Run("silent", func(t *testing.T) {
+		f := start(t)
+		f.silence("node-a")
+		f.minutes(12)
+		gap(f, "node_silent", names...)
+	})
+	t.Run("Docker does not answer", func(t *testing.T) {
+		f := start(t)
+		delete(f.lists, "node-a/containers")
+		f.minutes(8)
+		f.leads(names[0], "service "+pageBark) // the rule is still reported
+		gap(f, "source_silent", names[1:]...)
+	})
+	t.Run("the listeners of the front are cut", func(t *testing.T) {
+		f := start(t)
+		units := slices.Clone(f.lists["node-a/units"])
+		units[0].listen = `{"ports":["tcp/127.0.0.1:1000"],"truncated":true}`
+		f.units("node-a", units...)
+		f.minutes(2)
+		gap(f, "listen_cut", names[:2]...)
+	})
+}
+
+func TestBeyondTheLimitOfWaysNoNameIsDenied(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	for i := range 50 {
+		f.record("A", "aa.example.org", fmt.Sprintf("192.0.2.%d", i+1), false)
+	}
+	f.read()
+	var whole map[string]any
+	if f.get("/api/services/index", &whole); whole["cut"] != nil || whole["services"] == nil {
+		t.Errorf("an index with every name has cut = %v", whole["cut"])
+	}
+	for i := range 420 {
+		f.record("CNAME", fmt.Sprintf("c%d.example.org", i), "aa.example.org", false)
+	}
+	f.read()
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	var index struct{ Cut bool }
+	if f.get("/api/services/index", &index); !index.Cut {
+		t.Error("the index does not say that it lacks names")
+	}
+	page, raw := f.page(pageBark)
+	checkSections(t, pageBark, raw)
+	if p := page.ReachedBy.Paths; len(p) != 1 || p[0].Hops[1].Reason != "unfollowed" || *page.ReachedBy.Names != services.NotKnown("unfollowed") {
+		t.Errorf("Bark is reached by %+v, names %+v", p, page.ReachedBy.Names)
+	}
+}
+
 func TestThePageSaysWhyANameOfNginxIsNotFollowed(t *testing.T) {
 	reason := func(f *namesFixture, want string, section services.Section) {
 		t.Helper()
@@ -294,7 +381,10 @@ func TestThePageSaysWhyANameOfNginxIsNotFollowed(t *testing.T) {
 	f.record("A", "push.example.org", "198.51.100.77", false)
 	f.read()
 	reason(f, "dns_elsewhere", ok)
-	if _, raw := f.page(pageBark); strings.Contains(string(raw), "198.51.100.77") {
+	f.record("A", "push.example.org", "192.0.2.10", false) // no machine is known to have it
+	f.read()
+	reason(f, "address_unknown", services.NotKnown("unfollowed"))
+	if _, raw := f.page(pageBark); strings.Contains(string(raw), "198.51.100.77") || strings.Contains(string(raw), "192.0.2.10") {
 		t.Error("the page says where else the name leads")
 	}
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{Status: 403, Code: 10000, Message: "Authentication error"})

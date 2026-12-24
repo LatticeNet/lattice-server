@@ -138,10 +138,11 @@ func (r *Row) hideTunnel() {
 	}
 }
 
-// Ending lists the names that end at each service of the machines in where.
-func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) map[string][]string {
+// Ending lists the names that end at each service of the machines in where. It
+// reports false when there are more ways than it follows, so that names can lack.
+func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) (map[string][]string, bool) {
 	out := map[string][]string{}
-	r.All(func(ways []Way) bool {
+	whole := r.All(func(ways []Way) bool {
 		for _, w := range ways {
 			if w.End != "" || !where(w.NodeID) {
 				continue
@@ -157,7 +158,7 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 	for id := range out {
 		slices.Sort(out[id])
 	}
-	return out
+	return out, whole
 }
 
 // Page is the page of one service, on the machine NodeID.
@@ -207,10 +208,17 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	}
 	behind := page.Ground.Behind(page.Service)
 	stuck := map[string]string{} // why a name goes no further on this machine
+	looked := map[string]bool{}  // the names of its rules, true once their ways were seen
+	for _, p := range page.Paths {
+		looked[normal(p.Name)] = false
+	}
 	all := r.All(func(ways []Way) bool {
+		if _, ruled := looked[ways[0].Name]; ruled {
+			looked[ways[0].Name] = true
+		}
 		listed, open := false, false
 		for _, w := range ways {
-			if w.End == EndNotKnown && w.Reason != ReasonLoop {
+			if w.End == EndNotKnown && w.Reason != ReasonLoop && !r.passesBy(w, page.NodeID) {
 				switch w.Reason {
 				case ReasonNever, ReasonPermission, ReasonPartFailed, ReasonPartCut, ReasonPartOld:
 					gap = w.Reason
@@ -251,6 +259,12 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		reason := stuck[normal(p.Name)]
 		if reason == "" {
 			reason = r.whyNot(p.Name)
+			if !all && !looked[normal(p.Name)] && reason != services.ReasonDNSNotRead {
+				reason = ReasonUnfollowed
+			}
+			if reason == ReasonAddressUnknown {
+				gap = cmp.Or(gap, ReasonUnfollowed) // the address can be one of this machine
+			}
 			if page.Confined && reason != services.ReasonDNSNotRead {
 				reason = "confined"
 			}
@@ -269,14 +283,26 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	return out, gap
 }
 
-// whyNot says why a name of nginx is not known to lead to its rule.
+// passesBy reports that a way ends at a private address which is not one of the
+// machine: a loopback address, or one that a current report of its interfaces lacks.
+func (r *Resolver) passesBy(w Way, nodeID string) bool {
+	if w.Reason != ReasonAddressPrivate {
+		return false
+	}
+	m := r.byID[nodeID]
+	// Link-local addresses are not kept, so nothing shows that one is missing.
+	return w.Addr.IsLoopback() || m != nil && m.Reported && !w.Addr.IsLinkLocalUnicast() && !slices.Contains(m.Own, w.Addr)
+}
+
+// whyNot says why a name of nginx is not known to lead to its rule. It leads
+// elsewhere only when each of its ways ends at another machine or a host outside.
 func (r *Resolver) whyNot(name string) string {
 	ways, reason := r.Name(name)
 	if len(ways) == 0 {
 		return reason
 	}
 	for _, w := range ways {
-		if w.End == EndNotKnown || w.End == EndNowhere {
+		if w.End == EndNotKnown || w.End == EndNowhere || w.Reason == ReasonAddressUnknown {
 			reason = cmp.Or(reason, w.Reason)
 		}
 	}

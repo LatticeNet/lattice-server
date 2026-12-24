@@ -79,7 +79,8 @@ type Way struct {
 	zone                      *Zone
 
 	// Host is the name the request has when it arrives at the machine, Addr the address
-	// in the last record, and Local where a tunnel hands it over there.
+	// in the last record or, when the way ends at it, in the rule of a tunnel, and
+	// Local where a tunnel hands the request over at the machine.
 	Host  string
 	Addr  netip.Addr
 	Local *Local
@@ -446,11 +447,11 @@ func (r *Resolver) arrive(w Way, id string, port int, at time.Time) Way {
 func (r *Resolver) land(w Way, content string, at time.Time) Way {
 	addr, ok := parseAddr(content)
 	ids := r.byAddr[addr]
+	w.Addr = addr
 	switch {
 	case !ok:
 		w.end(EndNotKnown, services.ReasonFieldMissing)
 	case len(ids) == 1:
-		w.Addr = addr
 		return r.arrive(w, ids[0], 0, at)
 	case len(ids) > 1:
 		w.end(EndNotKnown, ReasonAddressShared)
@@ -627,6 +628,7 @@ func (r *Resolver) rule(w Way, t *Tunnel, rule Rule) Way {
 	case r.past[addr]:
 		return stop(EndNotKnown, services.ReasonNodeSilent)
 	case private(addr):
+		w.Addr = addr
 		return stop(EndNotKnown, ReasonAddressPrivate)
 	}
 	w.outside(addr.String(), rulesAt)

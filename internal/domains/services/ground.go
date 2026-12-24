@@ -25,6 +25,9 @@ const (
 	// ReasonRuleByWildcard: a rule of nginx matches the host without naming it. An
 	// agent sends the first name of a block only, so another block can name it.
 	ReasonRuleByWildcard = "rule_by_wildcard"
+	// ReasonRuleUnnamed: no rule of nginx names the host, and one by a regular
+	// expression or without a name can take the request.
+	ReasonRuleUnnamed = "rule_unnamed"
 	// ReasonFrontNotListening: the front with the rule or the certificate listens
 	// nowhere where the request can arrive.
 	ReasonFrontNotListening = "front_not_listening"
@@ -214,21 +217,31 @@ func (g *Ground) choosesByName(serviceID string) bool {
 // is the address in the record, or invalid when there is none.
 func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 	at := g.nodes[nodeID]
-	open := func(reason string) []Onward { return []Onward{{End: StateNotKnown, Reason: reason, Loose: true}} }
+	gap := g.ruleGap(nodeID)
+	// open ends where a front can send the request to any service behind it, unless
+	// the lists of the machine do not show even that.
+	open := func(reason string) []Onward {
+		return []Onward{{End: StateNotKnown, Reason: cmp.Or(gap, reason), Loose: gap == ""}}
+	}
+	arrives := func(p Path) bool {
+		listen := p.Hops[0].Listen
+		port := rulePort(listen)
+		return port != 0 && !listensOnLoopback(listen) && g.n.rows[p.Hops[0].ID].accepts(port, addr)
+	}
 	exact := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Name == "" || !p.proves(host) })
 	if len(exact) > 0 {
-		exact = slices.DeleteFunc(exact, func(p Path) bool {
-			listen := p.Hops[0].Listen
-			port := rulePort(listen)
-			return port == 0 || listensOnLoopback(listen) || !g.n.rows[p.Hops[0].ID].accepts(port, addr)
-		})
+		unclear := g.n.rows[exact[0].Hops[0].ID].unclear()
+		exact = slices.DeleteFunc(exact, func(p Path) bool { return !arrives(p) })
 		if len(exact) == 0 {
-			return open(ReasonFrontNotListening)
+			return open(cmp.Or(unclear, ReasonFrontNotListening))
 		}
 		return furthest(exact)
 	}
 	if slices.ContainsFunc(at.paths, func(p Path) bool { return matches(p.Name, host) }) {
 		return open(ReasonRuleByWildcard)
+	}
+	if slices.ContainsFunc(at.paths, func(p Path) bool { return p.unnamed() && arrives(p) }) {
+		return open(ReasonRuleUnnamed)
 	}
 	var by *presented
 	for i := range at.uses {
@@ -244,18 +257,14 @@ func (g *Ground) Named(nodeID, host string, addr netip.Addr) []Onward {
 			by = use
 		}
 	}
-	if by != nil {
-		if !g.n.rows[by.hop.ID].accepts(by.port, addr) {
-			return open(ReasonFrontNotListening)
+	if by != nil && gap == "" {
+		if front := g.n.rows[by.hop.ID]; !front.accepts(by.port, addr) {
+			return open(cmp.Or(front.unclear(), ReasonFrontNotListening))
 		}
 		return []Onward{{Hops: []Hop{by.hop}, End: HopService, ServiceID: by.hop.ID, Loose: true}}
 	}
-	gap := g.gap(nodeID)
-	if at.cut {
-		gap = cmp.Or(gap, ReasonListCut)
-	}
 	if gap != "" {
-		return []Onward{{End: StateNotKnown, Reason: gap}}
+		return open("")
 	}
 	return []Onward{{End: HopMachine, Reason: ReasonNoRule, Loose: true}}
 }
@@ -320,8 +329,16 @@ func (g *Ground) At(nodeID string, addr netip.Addr, port int, host string, hop H
 	through := slices.DeleteFunc(slices.Clone(at.paths), func(p Path) bool { return p.Hops[0].ID != first.ID || rulePort(p.Hops[0].Listen) != port })
 	out := furthest(slices.DeleteFunc(slices.Clone(through), func(p Path) bool { return !p.proves(host) }))
 	if len(out) == 0 {
-		if slices.ContainsFunc(through, func(p Path) bool { return p.Name == "" || matches(p.Name, host) }) {
-			return []Onward{{End: StateNotKnown, Reason: ReasonRuleByWildcard, Loose: true}}
+		reason := ""
+		switch {
+		case slices.ContainsFunc(through, func(p Path) bool { return matches(p.Name, host) }):
+			reason = ReasonRuleByWildcard
+		case slices.ContainsFunc(through, Path.unnamed):
+			reason = ReasonRuleUnnamed
+		}
+		if reason != "" {
+			gap := g.ruleGap(nodeID)
+			return []Onward{{End: StateNotKnown, Reason: cmp.Or(gap, reason), Loose: gap == ""}}
 		}
 		return []Onward{{Hops: []Hop{first}, End: HopService, ServiceID: first.ID, Loose: g.choosesByName(first.ID)}}
 	}
@@ -342,8 +359,8 @@ func (l Listener) takes(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return host.IsUnspecified() || host == netip.IPv6Loopback() || host == netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	}
-	// A listener on :: takes IPv4 as well unless the program says otherwise.
-	return host == addr || host.IsUnspecified() && (host.Is6() || addr.Is4()) || addr.IsUnspecified() && host.IsLoopback()
+	// "[::]" is a listener for IPv6 alone, as in accepts.
+	return host == addr || host.Is4() == addr.Is4() && (host.IsUnspecified() || addr.IsUnspecified() && host.IsLoopback())
 }
 
 // gap is why the lists of a machine do not prove that something is not on it, or
@@ -355,23 +372,37 @@ func (g *Ground) gap(nodeID string) string {
 	_, reported := g.lists.status[nodeSource{nodeID, SourceContainers}]
 	docker := slices.ContainsFunc(g.nodes[nodeID].services, func(s *Service) bool { return s.Kind == kindDocker && s.Health == HealthRunning })
 	if reported || docker {
-		_, reason := g.lists.source(nodeID, SourceContainers)
-		return reason
+		if _, reason := g.lists.source(nodeID, SourceContainers); reason != "" {
+			return reason
+		}
 	}
 	return ""
+}
+
+// ruleGap is why the rules of a machine that are known can lack one, or "".
+func (g *Ground) ruleGap(nodeID string) string {
+	if gap := g.gap(nodeID); gap != "" || !g.nodes[nodeID].cut {
+		return gap
+	}
+	return ReasonListCut
 }
 
 // unclear is why a port can be open that no service has, or "".
 func (g *Ground) unclear(nodeID string) string {
 	for _, s := range g.nodes[nodeID].services {
-		if reason := s.Unproven(); reason != "" {
+		if reason := s.unclear(); reason != "" {
 			return reason
-		}
-		if s.Truncated {
-			return ReasonListenCut
 		}
 	}
 	return ""
+}
+
+// unclear is why the service can have a port that is not listed, or "".
+func (s *Service) unclear() string {
+	if reason := s.Unproven(); reason != "" || !s.Truncated {
+		return reason
+	}
+	return ReasonListenCut
 }
 
 // proves reports that every rule of nginx on the way names the host itself. A
@@ -380,10 +411,20 @@ func (p Path) proves(host string) bool {
 	return !slices.ContainsFunc(p.rules, func(rule string) bool { return hostName(rule) != hostName(host) || strings.Contains(host, "*") })
 }
 
+// unnamed reports that the first rule of nginx on the way has a regular expression
+// for a name, or none.
+func (p Path) unnamed() bool {
+	if len(p.rules) == 0 {
+		return false
+	}
+	first := p.rules[len(p.rules)-1]
+	return first == "" || strings.HasPrefix(first, "~")
+}
+
 func hostName(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) }
 
 // matches reports whether a server_name of nginx takes a host: the name itself, or
-// one that begins or ends with a wildcard. A regular expression never does here.
+// one that begins or ends with a wildcard. See unnamed for a regular expression.
 func matches(name, host string) bool {
 	name, host = hostName(name), hostName(host)
 	switch {

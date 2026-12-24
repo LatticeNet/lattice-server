@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -384,6 +385,19 @@ func TestWhereATunnelLeads(t *testing.T) {
 }
 
 // Nothing that a tunnel lacks is told as missing while a part of it is not known.
+func TestARuleWithAPathThatCannotBeShownIsNotForEverything(t *testing.T) {
+	for _, path := range []string{"\u200b", " ", "\u202e\u2028"} {
+		f := newFleet(t, "example.org")
+		f.proxied("CNAME", "app.example.org", tunnelA+".cfargotunnel.com")
+		f.tunnel(nil, cffake.Rule{Path: path, Service: "http_status:404"}, cffake.Rule{Hostname: "app.example.org", Path: path, Service: "http_status:403"},
+			cffake.Rule{Hostname: "app.example.org", Service: "http://localhost:80"})
+		f.leads("app.example.org", "nowhere tunnel_answers | tunnel:home", "nowhere tunnel_answers | tunnel:home", "arrives a | tunnel:home > machine:edge-01")
+		if ways, _ := f.resolver().Name("app.example.org"); ways[0].URLPath != "\ufffd" || ways[2].URLPath != "" {
+			t.Errorf("%q is shown as %q", path, ways[0].URLPath)
+		}
+	}
+}
+
 func TestATunnelIsNotCalledMissingWithoutProof(t *testing.T) {
 	const name = "app.example.org"
 	down := func(t *cffake.Tunnel) { t.Status = "down" }
@@ -501,6 +515,38 @@ func TestWhetherAllNamesAreKnown(t *testing.T) {
 	f.Step(t.Context())
 	if got := f.complete(); got != ImportOff {
 		t.Errorf("off: %q", got)
+	}
+}
+
+func TestWhichPrivateAddressesCanBeOfAMachine(t *testing.T) {
+	var f *fixture
+	fresh := func() {
+		f = newFleet(t, "example.org")
+		f.machines[0].AddInterfaces([]string{"203.0.113.10/24", "192.168.1.10/24", "169.254.7.7/16"}, false, true)
+		f.machines[0].Reported = true
+	}
+	gaps := func(what, reported, silent string) {
+		t.Helper()
+		f.run()
+		for id, want := range map[string]string{"a": reported, "b": silent} {
+			if _, got := f.resolver().OnPage(Page{NodeID: id, May: func(string) bool { return true }}); got != want {
+				t.Errorf("%s: names of %s = %q, want %q", what, id, got, want)
+			}
+		}
+	}
+	fresh()
+	f.record("A", "local.example.org", "127.0.0.1")
+	f.record("AAAA", "local.example.org", "::1")
+	gaps("loopback", "", "")
+	f.record("A", "nas.example.org", "192.168.1.77")
+	f.proxied("CNAME", "printer.example.org", tunnelA+".cfargotunnel.com")
+	f.tunnel(nil, cffake.Rule{Hostname: "printer.example.org", Service: "http://192.168.1.78"})
+	f.leads("printer.example.org", "not_known address_private a | tunnel:home > machine:edge-01")
+	gaps("another host in a private network", "", ReasonUnfollowed)
+	for _, own := range []string{"192.168.1.10", "169.254.7.7"} {
+		fresh()
+		f.record("A", "own.example.org", own)
+		gaps(own, ReasonUnfollowed, ReasonUnfollowed)
 	}
 }
 
@@ -656,6 +702,41 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 	}
 	if got := f.complete(); got != ReasonUnfollowed {
 		t.Errorf("complete = %q", got)
+	}
+}
+
+func TestANameThatWasNotReachedIsNotElsewhere(t *testing.T) {
+	f := newFleet(t, "example.org")
+	for i := range maxWays {
+		f.record("A", "wide.example.org", fmt.Sprintf("198.51.100.%d", i))
+	}
+	f.record("A", "push.example.org", "203.0.113.10")
+	f.record("A", "early.example.org", "203.0.113.20")
+	f.run()
+	page := func() map[string]string {
+		t.Helper()
+		var paths []services.Path
+		for _, name := range []string{"early.example.org", "push.example.org", "none.example.org", "push.example.net"} {
+			paths = append(paths, services.Path{Name: name, Hops: []services.Hop{{Kind: services.HopName, Label: name}, {Kind: services.HopMachine, ID: "z"}}})
+		}
+		out, gap := f.resolver().OnPage(Page{NodeID: "z", Paths: paths, May: func(string) bool { return true }})
+		reasons := map[string]string{"names": gap}
+		for _, p := range out {
+			reasons[p.Name] = p.Hops[1].Reason
+		}
+		return reasons
+	}
+	want := map[string]string{"names": "", "early.example.org": "dns_elsewhere", "push.example.org": "dns_elsewhere", "none.example.org": "no_record", "push.example.net": "dns_not_read"}
+	if got := page(); !maps.Equal(got, want) {
+		t.Errorf("with every way followed: %v", got)
+	}
+	for i := range maxRows / maxWays {
+		f.record("CNAME", fmt.Sprintf("many%d.example.org", i), "wide.example.org")
+	}
+	f.run()
+	want["names"], want["push.example.org"], want["none.example.org"] = ReasonUnfollowed, ReasonUnfollowed, ReasonUnfollowed
+	if got := page(); !maps.Equal(got, want) {
+		t.Errorf("with too many ways: %v", got)
 	}
 }
 

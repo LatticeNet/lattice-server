@@ -2,6 +2,7 @@ package services
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/LatticeNet/lattice-server/internal/graph"
@@ -67,7 +68,7 @@ func TestAFrontHasToTakeTheRequest(t *testing.T) {
 }
 
 func TestOnlyARuleThatNamesTheHostProvesItsService(t *testing.T) {
-	const wild, none = "not_known rule_by_wildcard", "machine no_rule"
+	const wild, unnamed, none = "not_known rule_by_wildcard", "not_known rule_unnamed", "machine no_rule"
 	for _, c := range []struct{ rule, host, want string }{
 		{"a.example.org", "a.example.org", "app.service"},
 		{"A.example.org.", "a.example.org", "app.service"},
@@ -78,15 +79,25 @@ func TestOnlyARuleThatNamesTheHostProvesItsService(t *testing.T) {
 		{".example.org", "example.org", wild},
 		{".example.org", "a.example.org", wild},
 		{"www.example.*", "www.example.org", wild},
-		{"~^a", "a.example.org", none},
+		{"~^a", "a.example.org", unnamed},
 		{"b.example.org", "a.example.org", none},
-		{"", "a.example.org", none},
+		{"", "a.example.org", unnamed},
 	} {
 		g := oneHost{units: []string{"nginx.service", "app.service"}, ports: map[string]string{"nginx.service": `"tcp/0.0.0.0:443"`},
 			edges: []graph.EdgeRecord{rule("nginx.service", "proxies_to", "app.service", c.rule, "443", 7001)}}.ground(t)
 		if got := ends(g.Named("n", c.host, recordA)); got != c.want {
 			t.Errorf("%q for %s: %q, want %q", c.rule, c.host, got, c.want)
 		}
+		want := strings.Replace(c.want, none, "nginx.service", 1) // the tunnel leads to the port
+		if got := ends(g.At("n", netip.Addr{}, 443, c.host, Hop{})); got != want {
+			t.Errorf("%q for %s through a tunnel: %q, want %q", c.rule, c.host, got, want)
+		}
+	}
+	// A block that no request from outside reaches takes none.
+	g := oneHost{units: []string{"nginx.service", "app.service"}, ports: map[string]string{"nginx.service": `"tcp/0.0.0.0:443","tcp/127.0.0.1:8443"`},
+		edges: []graph.EdgeRecord{rule("nginx.service", "proxies_to", "app.service", "", "127.0.0.1:8443", 7001)}}.ground(t)
+	if got := ends(g.Named("n", "a.example.org", recordA)); got != none {
+		t.Errorf("with an unnamed block on loopback: %q", got)
 	}
 }
 
@@ -115,5 +126,27 @@ func TestEveryRuleOnTheWayHasToNameTheHost(t *testing.T) {
 	h.edges = h.edges[:3]
 	if got := h.ground(t).Named("n", "a.example.org", recordA); ends(got) != "inner.service" || !got[0].Loose {
 		t.Errorf("a without an inner rule = %+v", got)
+	}
+}
+
+func TestATunnelReachesListenersOfItsAddressFamily(t *testing.T) {
+	const yes, no = "app.service", "nowhere nobody_listens"
+	for _, c := range []struct{ ports, localhost, v4, v6, any4, any6 string }{
+		{`"tcp/*:7500"`, yes, yes, yes, yes, yes},
+		{`"tcp/0.0.0.0:7500"`, yes, yes, no, yes, no},
+		{`"tcp/[::]:7500"`, yes, no, yes, no, yes},
+		{`"tcp/0.0.0.0:7500","tcp/[::]:7500"`, yes, yes, yes, yes, yes},
+		{`"tcp/127.0.0.1:7500"`, yes, yes, no, yes, no},
+		{`"tcp/[::1]:7500"`, yes, no, yes, no, yes},
+		{`"tcp/[::ffff:127.0.0.1]:7500"`, yes, yes, no, yes, no},
+		{`"tcp/10.0.0.5:7500"`, no, no, no, no, no},
+	} {
+		g := oneHost{units: []string{"app.service"}, ports: map[string]string{"app.service": c.ports}}.ground(t)
+		for to, want := range map[string]string{"": c.localhost, "127.0.0.1": c.v4, "::1": c.v6, "0.0.0.0": c.any4, "::": c.any6} {
+			addr, _ := netip.ParseAddr(to)
+			if got := ends(g.At("n", addr, 7500, "a.example.org", Hop{})); got != want {
+				t.Errorf("%s for %q: %q, want %q", c.ports, to, got, want)
+			}
+		}
 	}
 }

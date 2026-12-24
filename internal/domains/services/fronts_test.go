@@ -243,3 +243,39 @@ func TestATunnelWithAFileOnTheMachine(t *testing.T) {
 		}
 	}
 }
+
+func TestWhoConnectsToWhom(t *testing.T) {
+	connects := func(from, to string, port int) graph.EdgeRecord {
+		e := rule(from, RelConnectsTo, to, "", "", port)
+		delete(e.Attrs, "listen")
+		return e
+	}
+	h := oneHost{units: []string{"nginx.service", "app.service", "db.service"}, ports: map[string]string{"nginx.service": `"tcp/0.0.0.0:443"`, "db.service": `"tcp/127.0.0.1:5432"`},
+		edges: []graph.EdgeRecord{
+			rule("nginx.service", relProxiesTo, "app.service", "a.example.org", "443", 7001),
+			connects("nginx.service", "app.service", 7001), connects("app.service", "db.service", 5432), connects("app.service", "app.service", 7001),
+		}}
+	if got := written(h.one(t, "app.service").ReachedBy.Paths); !slices.Equal(got, []string{"a.example.org > edge-1? > nginx@443 > app.service:7001"}) {
+		t.Errorf("app is reached by %q", got)
+	}
+	db := h.one(t, "db.service").ReachedBy
+	if got := written(db.Paths); db.State != StateOK || !slices.Equal(got, []string{"edge-1 > app.service > db.service:5432"}) {
+		t.Fatalf("db is reached by %q", got)
+	}
+	if hops := db.Paths[0].Hops; hops[1].How != HowSeen || hops[2].How != HowSeen || !hops[2].At.Equal(oneNow) {
+		t.Errorf("hops = %+v", hops)
+	}
+	for unit, want := range map[string]string{"nginx.service": "app.service 7001 configured", "app.service": "db.service 5432 seen", "db.service": ""} {
+		got := ""
+		for _, i := range h.one(t, unit).Reaches.Items {
+			got += fmt.Sprintf("%s %d %s", i.Label, i.Port, i.How)
+		}
+		if got != want {
+			t.Errorf("%s reaches %q, want %q", unit, got, want)
+		}
+	}
+	// A connection is no rule: it leads no name to a service.
+	if g := h.ground(t); g.Behind("service:n/systemd/db.service") {
+		t.Error("a connection counts as a front")
+	}
+}

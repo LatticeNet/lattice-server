@@ -551,7 +551,9 @@ func TestWhatDependsOnAServiceIsNamed(t *testing.T) {
 	f := newAttentionFixture(t, "node-a")
 	front := unit("nginx.service", "nginx", "active", "running", "tcp/0.0.0.0:443")
 	front.links = []model.GraphEdge{{Rel: "proxies_to", To: "systemd/web.service", Attrs: map[string]string{"server_name": "git.example"}}}
-	f.units("node-a", front, failed("web.service"), failed("ssh.service"))
+	web := failed("web.service")
+	web.links = []model.GraphEdge{{Rel: "connects_to", To: "systemd/ssh.service", Attrs: map[string]string{"target_port": "22"}}} // says nothing about a failure
+	f.units("node-a", front, web, failed("ssh.service"))
 	f.minutes(2)
 	byName := func() map[string]string {
 		out := map[string]string{}

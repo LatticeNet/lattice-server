@@ -206,3 +206,19 @@ func TestATunnelThatAFileConfigures(t *testing.T) {
 		t.Errorf("names on node-b with a rule that can lead there = %+v", got)
 	}
 }
+
+func TestAConnectionIsOnBothPages(t *testing.T) {
+	f := newNamesFixture(t)
+	f.change("node-a", "bark-server.service", func(o *observed) {
+		o.links = []model.GraphEdge{{To: "systemd-user/1000/notes.service", Rel: "connects_to", Seq: 1, Attrs: map[string]string{"target_port": "7100"}}}
+	})
+	bark, _ := f.page(pageBark)
+	if items := bark.Reaches.Items; len(items) != 1 || items[0].ID != pageUser || items[0].Port != 7100 || items[0].How != "seen" || items[0].At == nil {
+		t.Errorf("Bark reaches %+v", items)
+	}
+	notes, _ := f.page(pageUser)
+	paths := notes.ReachedBy.Paths
+	if len(paths) != 2 || paths[1].Name != "" || len(paths[1].Hops) != 3 || paths[1].Hops[1].ID != pageBark || paths[1].Hops[1].How != "seen" || paths[1].Hops[2].Port != 7100 {
+		t.Errorf("the notes are reached by %+v", paths)
+	}
+}

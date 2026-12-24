@@ -53,6 +53,9 @@ const (
 	EntityKind   = "service"
 	relRunsOn    = "runs_on"
 	RelSecuredBy = "secured_by"
+	// RelConnectsTo is an open connection over loopback from one service of a
+	// machine to another one.
+	RelConnectsTo = "connects_to"
 
 	factSpec     = "service.spec"
 	factState    = "service.state"

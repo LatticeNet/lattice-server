@@ -305,7 +305,9 @@ func newLedger(now time.Time, nodes []model.Node, snap graph.NodeSnapshot) *ledg
 		}
 	}
 	for _, e := range snap.Edges {
-		if e.Rel == "runs_on" || (e.ExpiresAt != nil && now.After(*e.ExpiresAt)) {
+		// An open connection says who called whom at that moment. It is gone as soon
+		// as either end is, so it cannot say what a failure affects.
+		if e.Rel == "runs_on" || e.Rel == services.RelConnectsTo || (e.ExpiresAt != nil && now.After(*e.ExpiresAt)) {
 			continue
 		}
 		l.link(e)

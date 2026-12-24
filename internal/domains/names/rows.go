@@ -261,6 +261,9 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 			if !all && !looked[normal(p.Name)] && reason != services.ReasonDNSNotRead {
 				reason = ReasonUnfollowed
 			}
+			if reason == ReasonAddressUnknown {
+				gap = cmp.Or(gap, ReasonUnfollowed) // the address can be one of this machine
+			}
 			if page.Confined && reason != services.ReasonDNSNotRead {
 				reason = "confined"
 			}
@@ -279,14 +282,15 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	return out, gap
 }
 
-// whyNot says why a name of nginx is not known to lead to its rule.
+// whyNot says why a name of nginx is not known to lead to its rule. It leads
+// elsewhere only when each of its ways ends at another machine or a host outside.
 func (r *Resolver) whyNot(name string) string {
 	ways, reason := r.Name(name)
 	if len(ways) == 0 {
 		return reason
 	}
 	for _, w := range ways {
-		if w.End == EndNotKnown || w.End == EndNowhere {
+		if w.End == EndNotKnown || w.End == EndNowhere || w.Reason == ReasonAddressUnknown {
 			reason = cmp.Or(reason, w.Reason)
 		}
 	}

@@ -371,7 +371,10 @@ func TestThePageSaysWhyANameOfNginxIsNotFollowed(t *testing.T) {
 	f.record("A", "push.example.org", "198.51.100.77", false)
 	f.read()
 	reason(f, "dns_elsewhere", ok)
-	if _, raw := f.page(pageBark); strings.Contains(string(raw), "198.51.100.77") {
+	f.record("A", "push.example.org", "192.0.2.10", false) // no machine is known to have it
+	f.read()
+	reason(f, "address_unknown", services.NotKnown("unfollowed"))
+	if _, raw := f.page(pageBark); strings.Contains(string(raw), "198.51.100.77") || strings.Contains(string(raw), "192.0.2.10") {
 		t.Error("the page says where else the name leads")
 	}
 	f.fake.Fault("/zones/*/dns_records", cffake.Fault{Status: 403, Code: 10000, Message: "Authentication error"})

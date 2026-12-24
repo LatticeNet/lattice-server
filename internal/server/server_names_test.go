@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -333,6 +334,23 @@ func TestAGapInTheListsOfAMachineComesFirst(t *testing.T) {
 		f.minutes(2)
 		gap(f, "listen_cut", names[:2]...)
 	})
+}
+
+func TestThePageBeyondTheLimitOfWaysDoesNotDenyItsName(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	for i := range 50 {
+		f.record("A", "aa.example.org", fmt.Sprintf("192.0.2.%d", i+1), false)
+	}
+	for i := range 420 {
+		f.record("CNAME", fmt.Sprintf("c%d.example.org", i), "aa.example.org", false)
+	}
+	f.read()
+	page, raw := f.page(pageBark)
+	checkSections(t, pageBark, raw)
+	if p := page.ReachedBy.Paths; len(p) != 1 || p[0].Hops[1].Reason != "unfollowed" || *page.ReachedBy.Names != services.NotKnown("unfollowed") {
+		t.Errorf("Bark is reached by %+v, names %+v", p, page.ReachedBy.Names)
+	}
 }
 
 func TestThePageSaysWhyANameOfNginxIsNotFollowed(t *testing.T) {

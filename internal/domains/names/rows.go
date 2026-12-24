@@ -207,7 +207,14 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 	}
 	behind := page.Ground.Behind(page.Service)
 	stuck := map[string]string{} // why a name goes no further on this machine
+	looked := map[string]bool{}  // the names of its rules, true once their ways were seen
+	for _, p := range page.Paths {
+		looked[normal(p.Name)] = false
+	}
 	all := r.All(func(ways []Way) bool {
+		if _, ruled := looked[ways[0].Name]; ruled {
+			looked[ways[0].Name] = true
+		}
 		listed, open := false, false
 		for _, w := range ways {
 			if w.End == EndNotKnown && w.Reason != ReasonLoop {
@@ -251,6 +258,9 @@ func (r *Resolver) OnPage(page Page) (out []services.Path, gap string) {
 		reason := stuck[normal(p.Name)]
 		if reason == "" {
 			reason = r.whyNot(p.Name)
+			if !all && !looked[normal(p.Name)] && reason != services.ReasonDNSNotRead {
+				reason = ReasonUnfollowed
+			}
 			if page.Confined && reason != services.ReasonDNSNotRead {
 				reason = "confined"
 			}

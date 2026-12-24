@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -656,6 +657,41 @@ func TestTheWaysOfANameAndOfAnAnswerHaveALimit(t *testing.T) {
 	}
 	if got := f.complete(); got != ReasonUnfollowed {
 		t.Errorf("complete = %q", got)
+	}
+}
+
+func TestANameThatWasNotReachedIsNotElsewhere(t *testing.T) {
+	f := newFleet(t, "example.org")
+	for i := range maxWays {
+		f.record("A", "wide.example.org", fmt.Sprintf("198.51.100.%d", i))
+	}
+	f.record("A", "push.example.org", "203.0.113.10")
+	f.record("A", "early.example.org", "203.0.113.20")
+	f.run()
+	page := func() map[string]string {
+		t.Helper()
+		var paths []services.Path
+		for _, name := range []string{"early.example.org", "push.example.org", "none.example.org", "push.example.net"} {
+			paths = append(paths, services.Path{Name: name, Hops: []services.Hop{{Kind: services.HopName, Label: name}, {Kind: services.HopMachine, ID: "z"}}})
+		}
+		out, gap := f.resolver().OnPage(Page{NodeID: "z", Paths: paths, May: func(string) bool { return true }})
+		reasons := map[string]string{"names": gap}
+		for _, p := range out {
+			reasons[p.Name] = p.Hops[1].Reason
+		}
+		return reasons
+	}
+	want := map[string]string{"names": "", "early.example.org": "dns_elsewhere", "push.example.org": "dns_elsewhere", "none.example.org": "no_record", "push.example.net": "dns_not_read"}
+	if got := page(); !maps.Equal(got, want) {
+		t.Errorf("with every way followed: %v", got)
+	}
+	for i := range maxRows / maxWays {
+		f.record("CNAME", fmt.Sprintf("many%d.example.org", i), "wide.example.org")
+	}
+	f.run()
+	want["names"], want["push.example.org"], want["none.example.org"] = ReasonUnfollowed, ReasonUnfollowed, ReasonUnfollowed
+	if got := page(); !maps.Equal(got, want) {
+		t.Errorf("with too many ways: %v", got)
 	}
 }
 

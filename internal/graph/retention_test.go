@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -83,5 +84,38 @@ func TestIngestDropsCollectorsGoneFromTheNode(t *testing.T) {
 	}
 	if rowsOf(t, st, "agent:node-a/sockmem") == 0 || rowsOf(t, st, "agent:node-b/certs") == 0 {
 		t.Fatal("the reporting collector and other nodes keep their rows")
+	}
+}
+
+// An agent that still sends kernelnet is answered and nothing is kept, and what an
+// older server kept of it goes with the next report of the node.
+func TestKernelNetIsNotStored(t *testing.T) {
+	now := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+	st := openTestGraph(t, func() time.Time { return now })
+	const source = "agent:n/kernelnet"
+	for _, stmt := range []string{
+		`INSERT INTO collector_state (source, node_id, collector, schema_ver, last_hash, observed_at, expires_at) VALUES (?1, 'n', 'kernelnet', 'v1', 'old', ?2, ?2 + 300)`,
+		`INSERT INTO fact_current (entity, fact_key, origin, source, value_json, observed_at, expires_at) VALUES ('node:n', 'kernel.net_counters', 'observed', ?1, '{}', ?2, ?2 + 300)`,
+	} {
+		if _, err := st.db.Exec(stmt, source, now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func() (n int) {
+		t.Helper()
+		if err := st.db.QueryRow(`SELECT (SELECT COUNT(*) FROM collector_state WHERE source = ?1) + (SELECT COUNT(*) FROM fact_current WHERE source = ?1) + (SELECT COUNT(*) FROM capture_order WHERE collector = 'kernelnet')`, source).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	ack, err := st.IngestFactBatch(t.Context(), model.FactBatch{NodeID: "n", Collector: "kernelnet", Schema: model.GraphSchemaV1, Hash: "new", TTLSec: 300, ObservedAt: now,
+		Entities: []model.GraphEntity{{ID: "node:n", Kind: "node"}},
+		Facts:    []model.GraphFact{{Entity: "node:n", Key: "kernel.net_counters", Value: json.RawMessage(`{"tcp_retrans_segs":4}`)}}})
+	if err != nil || !ack.OK || !ack.Skipped || ack.NeedsFull || rows() != 2 {
+		t.Fatalf("ack = %+v %v, %d rows", ack, err, rows())
+	}
+	ingest(t, st, model.FactBatch{NodeID: "n", Collector: "units", Schema: model.GraphSchemaV1, Hash: "units", TTLSec: 300, ObservedAt: now})
+	if rows() != 0 {
+		t.Fatalf("%d rows of kernelnet are left", rows())
 	}
 }

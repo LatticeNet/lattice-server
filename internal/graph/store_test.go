@@ -330,12 +330,12 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 
 	body, _ := json.Marshal(model.FactBatch{
 		NodeID:    "node-a",
-		Collector: "kernelnet",
+		Collector: "sockmem",
 		Schema:    model.GraphSchemaV1,
 		Hash:      "h-http-1",
 		TTLSec:    60,
 		Entities:  []model.GraphEntity{{ID: "node:node-a", Kind: "node", Name: "Node A", Scope: "team-a"}},
-		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "kernel.net_counters", Value: json.RawMessage(`{"udp_sndbuf_errors":0}`)}},
+		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "socket.skmem", Value: json.RawMessage(`{"drops":0}`)}},
 	})
 
 	// Unauthenticated agent post is rejected with 401.

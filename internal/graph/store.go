@@ -75,7 +75,6 @@ var AllowedRelations = map[string]bool{
 // tokens/credentials appear only as metadata (scope, expiry, fingerprint,
 // reference ID).
 var AllowedFactKeys = map[string]bool{
-	"kernel.net_counters":   true,
 	"kernel.sysctl":         true,
 	"socket.skmem":          true,
 	"nft.summary":           true,
@@ -459,6 +458,13 @@ func clampTTLSec(ttlSec int) int {
 // ValidateFactBatch enforces schema, identifier, node-ownership, size,
 // relation, label, TTL, and fact-key allowlists before touching the database.
 func ValidateFactBatch(batch model.FactBatch) error {
+	if err := validateBatchHeader(batch); err != nil {
+		return err
+	}
+	return validateBatchRows(batch)
+}
+
+func validateBatchHeader(batch model.FactBatch) error {
 	nodeID := strings.TrimSpace(batch.NodeID)
 	if nodeID == "" || !identRe.MatchString(nodeID) {
 		return errors.New("valid node_id is required")
@@ -475,6 +481,11 @@ func ValidateFactBatch(batch model.FactBatch) error {
 	if batch.TTLSec < 0 || batch.TTLSec > MaxFactTTLSec {
 		return fmt.Errorf("batch ttl_sec %d out of range [0, %d]", batch.TTLSec, MaxFactTTLSec)
 	}
+	return nil
+}
+
+func validateBatchRows(batch model.FactBatch) error {
+	nodeID := strings.TrimSpace(batch.NodeID)
 	if batch.HashOnly {
 		if len(batch.Entities) > 0 || len(batch.Edges) > 0 || len(batch.Facts) > 0 {
 			return errors.New("hash_only batch must not carry entities, edges, or facts")
@@ -552,9 +563,10 @@ func ValidateFactBatch(batch model.FactBatch) error {
 // knownCollectors are the collectors an agent has or had. A batch from another
 // one is acknowledged and not stored, so an agent newer than this server keeps
 // quiet about it; once the server knows the name, the hash the agent sends next
-// asks for the full snapshot.
+// asks for the full snapshot. "kernelnet" is one that agents had: its counters go
+// to POST /api/agent/usage now, and what older agents still send is not stored.
 var knownCollectors = map[string]bool{
-	"certs": true, "containers": true, "docker": true, "kernelnet": true,
+	"certs": true, "containers": true, "docker": true,
 	"services": true, "sockmem": true, "units": true,
 }
 
@@ -605,11 +617,15 @@ func dropGoneCollectors(ctx context.Context, tx *sql.Tx, nodeID, reporting strin
 // see captureOrder.place for one that is not the latest. A batch that changes
 // nothing does not extend the expiry either.
 func (s *Store) IngestFactBatch(ctx context.Context, batch model.FactBatch) (model.FactBatchAck, error) {
-	if err := ValidateFactBatch(batch); err != nil {
+	if err := validateBatchHeader(batch); err != nil {
 		return model.FactBatchAck{}, err
 	}
+	// Before the rows: a collector that is not known may use keys that are not.
 	if !knownCollectors[batch.Collector] {
 		return model.FactBatchAck{OK: true, Skipped: true, StoredHash: batch.Hash}, nil
+	}
+	if err := validateBatchRows(batch); err != nil {
+		return model.FactBatchAck{}, err
 	}
 	now := s.now().UTC()
 	observed := now

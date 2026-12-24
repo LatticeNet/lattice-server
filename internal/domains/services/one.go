@@ -35,12 +35,14 @@ const (
 	HowSeen       = "seen"
 	HowConfigured = "configured"
 	HowStated     = "stated"
+	HowCloudflare = "cloudflare"
 )
 
 const (
 	HopName    = "name"
 	HopMachine = "machine"
 	HopService = "service"
+	HopTunnel  = "tunnel" // of cloudflared
 	// HopHidden stands for a machine the caller may not read, and says nothing else.
 	HopHidden = "hidden"
 
@@ -59,6 +61,7 @@ const (
 	handshakeWithin = 6 * time.Hour
 
 	maxPaths  = 200
+	morePaths = "more_paths"
 	maxFronts = 4    // of one path
 	maxClimbs = 2000 // rules looked at for the paths of one service
 )
@@ -88,6 +91,26 @@ type Hop struct {
 	How    string     `json:"how,omitempty"`
 	At     *time.Time `json:"at,omitempty"`
 	Reason string     `json:"reason,omitempty"`
+	// WithinS is set for a handshake, which happened at most that long before At.
+	WithinS int `json:"within_s,omitempty"`
+
+	// For a name that was read from Cloudflare. Wildcard is the record that answers
+	// for it when it has none of its own.
+	Record   string  `json:"record,omitempty"`
+	Proxied  *bool   `json:"proxied,omitempty"`
+	Wildcard string  `json:"wildcard,omitempty"`
+	Access   *Access `json:"access,omitempty"`
+}
+
+// Access is what Cloudflare Access does with a name.
+type Access struct {
+	State     string   `json:"state"`
+	Reason    string   `json:"reason,omitempty"`
+	App       string   `json:"app,omitempty"`
+	Host      string   `json:"host,omitempty"`
+	Decisions []string `json:"decisions,omitempty"`
+	// Paths have a rule of their own, or none at all.
+	Paths []string `json:"paths,omitempty"`
 }
 
 // Path is one way to a service, from the outside in.
@@ -120,11 +143,24 @@ type Forward struct {
 
 type ReachedBy struct {
 	Section
+	// Names says whether the names that lead here are all of them.
+	Names      *Section  `json:"names,omitempty"`
 	Paths      []Path    `json:"paths,omitzero"`
 	Machines   []Hop     `json:"machines,omitzero"`
 	Forwards   []Forward `json:"forwards,omitzero"`
 	NotVisible []string  `json:"not_visible,omitempty"`
 	lacking    Section   // the answer when there is nothing
+}
+
+// SetPaths replaces the paths and keeps as many as one answer has.
+func (r *ReachedBy) SetPaths(paths []Path) {
+	if len(paths) > maxPaths {
+		paths = paths[:maxPaths]
+		if !slices.Contains(r.NotVisible, morePaths) {
+			r.NotVisible = append(r.NotVisible, morePaths)
+		}
+	}
+	r.Paths = paths
 }
 
 // Settle fills in the state once everything that is known was added.
@@ -197,6 +233,8 @@ type Item struct {
 	OnMachine *int
 	// Alike counts the services of the machine with the Kind of this one.
 	Alike int
+	// Ground is the machine, to follow names on it.
+	Ground *Ground
 }
 
 // One answers GET /api/services/item from one snapshot of the node. service is an
@@ -213,7 +251,7 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 	if row == nil {
 		return Item{}, false, nil
 	}
-	item := Item{Service: *row, Coverage: CoverageOf(nodes, r.snap)}
+	item := Item{Service: *row, Coverage: CoverageOf(nodes, r.snap), Ground: r.ground(nodes, earlier)}
 	n := newNeighbours(node, r)
 
 	// What is not listed may exist as well when its list is old or cut.
@@ -230,7 +268,7 @@ func One(ctx context.Context, host Host, node model.Node, service string, earlie
 	}
 	var cut bool
 	if item.ReachedBy.Paths, cut = n.pathsTo(row); cut {
-		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, "more_paths")
+		item.ReachedBy.NotVisible = append(item.ReachedBy.NotVisible, morePaths)
 	}
 	item.Reaches.Items = n.reachedFrom(row)
 	item.Certificates = n.certificates(row, item.ReachedBy.Paths, CertificatesOf(r.snap), earlier)

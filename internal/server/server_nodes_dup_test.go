@@ -88,14 +88,14 @@ func TestDetectDuplicateNodes(t *testing.T) {
 func TestDuplicateDetectionCatchesARebuiltMachineByName(t *testing.T) {
 	rebuilt := []model.Node{
 		{
-			ID: "node_old", Name: "[cd]-xuezhang-ca-NAT", PublicIP: "70.51.247.242",
+			ID: "node_old", Name: "[team-a]-worker-ca-NAT", PublicIP: "192.0.2.126",
 			LastSeen:  time.Date(2026, 7, 21, 0, 0, 0, 0, time.UTC),
-			HostFacts: model.HostFacts{Hostname: "xz-ca", CPUModel: "old", CPUCores: 2, MemoryTotal: 1 << 30},
+			HostFacts: model.HostFacts{Hostname: "wk-ca", CPUModel: "old", CPUCores: 2, MemoryTotal: 1 << 30},
 		},
 		{
-			ID: "xz-ca", Name: "[cd]-xuezhang-ca-NAT", PublicIP: "142.188.146.51", Online: true,
+			ID: "wk-ca", Name: "[team-a]-worker-ca-NAT", PublicIP: "192.0.2.127", Online: true,
 			LastSeen:  time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC),
-			HostFacts: model.HostFacts{Hostname: "ca.xuezhang.roobli.org", CPUModel: "new", CPUCores: 4, MemoryTotal: 425 << 20},
+			HostFacts: model.HostFacts{Hostname: "ca.worker.example.org", CPUModel: "new", CPUCores: 4, MemoryTotal: 425 << 20},
 		},
 	}
 	groups := detectDuplicateNodes(rebuilt)
@@ -148,11 +148,11 @@ func TestDistinctNamesAreNotACollision(t *testing.T) {
 // you afterwards; this stops the second record from existing.
 func TestEnrollRefusesANameThatIsAlreadyTaken(t *testing.T) {
 	_, handler, st := newInventoryServer(t)
-	if err := st.UpsertNode(model.Node{ID: "node_old", Name: "[cd]-xuezhang-ca-NAT"}); err != nil {
+	if err := st.UpsertNode(model.Node{ID: "node_old", Name: "[team-a]-worker-ca-NAT"}); err != nil {
 		t.Fatal(err)
 	}
 	cookies, csrf := loginSession(t, handler)
-	body := `{"name":"[cd]-xuezhang-ca-NAT","tags":["cd"]}`
+	body := `{"name":"[team-a]-worker-ca-NAT","tags":["team-a"]}`
 
 	resp := doJSON(t, handler, http.MethodPost, "/api/nodes/enroll-token", body, cookies, csrf)
 	defer resp.Body.Close()
@@ -183,7 +183,7 @@ func TestEnrollRefusesANameThatIsAlreadyTaken(t *testing.T) {
 	// A speed bump, not a wall: two machines may legitimately share a name if
 	// the operator says so, and the override is recorded.
 	forced := doJSON(t, handler, http.MethodPost, "/api/nodes/enroll-token",
-		`{"name":"[cd]-xuezhang-ca-NAT","allow_duplicate_name":true}`, cookies, csrf)
+		`{"name":"[team-a]-worker-ca-NAT","allow_duplicate_name":true}`, cookies, csrf)
 	defer forced.Body.Close()
 	if forced.StatusCode != http.StatusOK {
 		t.Fatalf("an explicit override must be allowed, got %d", forced.StatusCode)

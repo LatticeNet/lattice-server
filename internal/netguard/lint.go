@@ -11,7 +11,7 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/network"
 )
 
-// Plan linting turns the dmit-eb-wee failure class from a post-apply rollback
+// Plan linting turns the door-lb-two failure class from a post-apply rollback
 // into a pre-plan refusal. The guard chain is policy drop, so a plan that
 // accepts nothing on the node's management port severs the operator's own SSH
 // path the moment it commits. (design-13 §4.4)

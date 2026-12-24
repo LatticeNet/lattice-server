@@ -19,7 +19,7 @@ func TestCatalogueNamesWhatTheFleetRuns(t *testing.T) {
 		{unit: "lattice-selfdns.service", exe: "coredns", kind: "lattice-selfdns"},
 		{supervisor: "compose", image: "ghcr.io/latticenet/lattice-server:alpha-7a3", kind: "lattice-server"},
 		{unit: "xray-manual.service", exe: "xray", kind: "xray"},
-		{unit: "frpc_huoshan_shanghai.service", kind: "frpc"},
+		{unit: "frpc_mirror_shanghai.service", kind: "frpc"},
 		{unit: "AdGuardHome.service", exe: "AdGuardHome", kind: "adguardhome"},
 		{unit: "node_exporter-9100.service", kind: "node-exporter"},
 		{unit: "prometheus-9090.service", kind: "prometheus"},

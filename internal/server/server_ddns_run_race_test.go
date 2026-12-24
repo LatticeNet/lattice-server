@@ -58,19 +58,19 @@ func waitEntered(t *testing.T, entered <-chan struct{}) {
 func TestDDNSCNAMERunKeepsAnEditSavedWhileItRan(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
+	seedFiberNode(t, srv)
 	clock := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
 	serverClock(t, srv).set(clock)
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(`,"comment_mode":"none"`), cookies, csrf)
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(`,"comment_mode":"none"`), cookies, csrf)
 	made := decodeCNAMEView(t, raw)
 	entered, release := gateDDNSProvider(srv)
 
 	swept := make(chan int, 1)
 	go func() { swept <- srv.sweepDDNSOnce() }()
 	waitEntered(t, entered)
-	const newTarget, secondHost = "nat-us-29tz.aproxy.top", "frontier2.nat.aaitr.roobli.org"
-	edit := strings.Replace(frontierCNAMEBody(`,"comment_mode":"none","id":"`+made.ID+`"`), frontierTarget, newTarget, 1)
-	edit = strings.Replace(edit, `"domains":["`+frontierHost+`"]`, `"domains":["`+frontierHost+`","`+secondHost+`"]`, 1)
+	const newTarget, secondHost = "nat-us-29tz.example.net", "fiber2.nat.cache.example.org"
+	edit := strings.Replace(fiberCNAMEBody(`,"comment_mode":"none","id":"`+made.ID+`"`), fiberTarget, newTarget, 1)
+	edit = strings.Replace(edit, `"domains":["`+fiberHost+`"]`, `"domains":["`+fiberHost+`","`+secondHost+`"]`, 1)
 	if code, _, raw := saveDDNS(t, handler, edit, cookies, csrf); code != http.StatusOK {
 		t.Fatalf("edit during the run: %d %s", code, raw)
 	}
@@ -83,7 +83,7 @@ func TestDDNSCNAMERunKeepsAnEditSavedWhileItRan(t *testing.T) {
 	if got.CNAMETarget != newTarget || len(got.Domains) != 2 {
 		t.Fatalf("the run undid the edit: target %q domains %v", got.CNAMETarget, got.Domains)
 	}
-	if got.LastTarget != frontierTarget || got.LastError != "" || !got.LastRunAt.Equal(clock) {
+	if got.LastTarget != fiberTarget || got.LastError != "" || !got.LastRunAt.Equal(clock) {
 		t.Fatalf("the run's own outcome: %+v", got)
 	}
 
@@ -92,7 +92,7 @@ func TestDDNSCNAMERunKeepsAnEditSavedWhileItRan(t *testing.T) {
 	if n := srv.sweepDDNSOnce(); n != 1 {
 		t.Fatalf("the check after the edit ran %d profiles, want 1", n)
 	}
-	for _, host := range []string{frontierHost, secondHost} {
+	for _, host := range []string{fiberHost, secondHost} {
 		if recs := fake.Find(host, "CNAME"); len(recs) != 1 || recs[0].Content != newTarget {
 			t.Fatalf("%s after the next check: %+v", host, recs)
 		}
@@ -103,13 +103,13 @@ func TestDDNSCNAMERunKeepsAnEditSavedWhileItRan(t *testing.T) {
 func TestDDNSAddressRunKeepsAnEditSavedWhileItRan(t *testing.T) {
 	srv, handler, st, _ := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
+	seedFiberNode(t, srv)
 	const body = `{"name":"egress","node_id":"n1","provider":"cloudflare","cf_api_token":"t","enable_ipv4":true,"comment_mode":"none","domains":["egress.example.com"`
 	_, _, raw := saveDDNS(t, handler, body+`]}`, cookies, csrf)
 	made := decodeCNAMEView(t, raw)
 	entered, release := gateDDNSProvider(srv)
 
-	srv.maybeTriggerDDNS("n1", frontierEgress, "", "47.148.162.51", "")
+	srv.maybeTriggerDDNS("n1", fiberEgress, "", "192.0.2.109", "")
 	waitEntered(t, entered)
 	if code, _, raw := saveDDNS(t, handler, body+`,"egress2.example.com"],"id":"`+made.ID+`"}`, cookies, csrf); code != http.StatusOK {
 		t.Fatalf("edit during the run: %d %s", code, raw)
@@ -118,7 +118,7 @@ func TestDDNSAddressRunKeepsAnEditSavedWhileItRan(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		got, _ := st.DDNSProfile(made.ID)
-		if got.LastIPv4 == "47.148.162.51" {
+		if got.LastIPv4 == "192.0.2.109" {
 			if len(got.Domains) != 2 {
 				t.Fatalf("the run undid the edit: domains %v", got.Domains)
 			}
@@ -159,8 +159,8 @@ func (h holdFirstPost) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestDDNSRunsOfOneProfileDoNotOverlap(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	seedFiberNode(t, srv)
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	made := decodeCNAMEView(t, raw)
 	hold := holdFirstPost{base: fake.Client().Transport, once: &sync.Once{}, entered: make(chan struct{}), release: make(chan struct{})}
 	srv.ddnsProvider = func(p model.DDNSProfile) (ddns.Provider, error) {
@@ -207,10 +207,10 @@ func TestDDNSRunsOfOneProfileDoNotOverlap(t *testing.T) {
 	if posts != 1 {
 		t.Fatalf("%d creates, want 1: %+v", posts, fake.Writes())
 	}
-	if recs := fake.Find(frontierHost, ""); len(recs) != 1 || recs[0].Type != "CNAME" || recs[0].Content != frontierTarget {
+	if recs := fake.Find(fiberHost, ""); len(recs) != 1 || recs[0].Type != "CNAME" || recs[0].Content != fiberTarget {
 		t.Fatalf("records: %+v", recs)
 	}
-	if got, _ := st.DDNSProfile(made.ID); got.LastError != "" || got.LastTarget != frontierTarget {
+	if got, _ := st.DDNSProfile(made.ID); got.LastError != "" || got.LastTarget != fiberTarget {
 		t.Fatalf("profile after both runs: %+v", got)
 	}
 }
@@ -220,7 +220,7 @@ func TestDDNSRunsOfOneProfileDoNotOverlap(t *testing.T) {
 func TestDDNSCNAMERunsWithoutItsNode(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	code, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("save: %d %s", code, raw)
 	}
@@ -231,7 +231,7 @@ func TestDDNSCNAMERunsWithoutItsNode(t *testing.T) {
 	if n := srv.sweepDDNSOnce(); n != 1 {
 		t.Fatalf("the sweep ran %d profiles, want 1", n)
 	}
-	if recs := fake.Find(frontierHost, "CNAME"); len(recs) != 1 || recs[0].Content != frontierTarget {
+	if recs := fake.Find(fiberHost, "CNAME"); len(recs) != 1 || recs[0].Content != fiberTarget {
 		t.Fatalf("records after the sweep: %+v", recs)
 	}
 	if code := runNow(t, handler, cookies, csrf, made.ID); code != http.StatusOK {
@@ -244,20 +244,20 @@ func TestDDNSCNAMERunsWithoutItsNode(t *testing.T) {
 func TestDDNSSaveWarningsGiveTheLookupItsOwnBudget(t *testing.T) {
 	srv, handler, _, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	fake.Seed(cffake.Record{Type: "A", Name: frontierHost, Content: "1.2.3.4", TTL: 60})
+	seedFiberNode(t, srv)
+	fake.Seed(cffake.Record{Type: "A", Name: fiberHost, Content: "1.2.3.4", TTL: 60})
 	srv.ddnsLookupTimeout = 50 * time.Millisecond
 	srv.ddnsLookupHost = func(ctx context.Context, _ string) ([]string, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	code, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("save: %d %s", code, raw)
 	}
 	warnings := decodeCNAMEView(t, raw).Warnings
 	if len(warnings) != 2 || !strings.Contains(warnings[0], "does not resolve from the control plane") ||
-		!strings.HasPrefix(warnings[1], frontierHost+" already has an A record (1.2.3.4)") {
+		!strings.HasPrefix(warnings[1], fiberHost+" already has an A record (1.2.3.4)") {
 		t.Fatalf("warnings: %q", warnings)
 	}
 }
@@ -268,22 +268,22 @@ func TestDDNSSaveWarningsGiveTheLookupItsOwnBudget(t *testing.T) {
 func TestDDNSCNAMESaveRefusesChainsAndDeploymentHostnames(t *testing.T) {
 	srv, handler, st, _ := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	if code, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf); code != http.StatusOK {
-		t.Fatalf("save frontier: %d %s", code, raw)
+	seedFiberNode(t, srv)
+	if code, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf); code != http.StatusOK {
+		t.Fatalf("save fiber: %d %s", code, raw)
 	}
 	cname := func(name, domain, target string) string {
 		return `{"name":"` + name + `","node_id":"n1","provider":"cloudflare","domains":["` + domain + `"],"cf_api_token":"t","record_type":"cname","cname_target":"` + target + `"}`
 	}
 	refusals := map[string]string{
-		"target is frontier's name":    cname("chain", "b.roobli.org", frontierHost),
-		"name is frontier's target":    cname("chain", frontierTarget, "nat-b.aproxy.top"),
-		"target under frontier's name": cname("chain", "b.roobli.org", "edge."+frontierHost),
+		"target is fiber's name":    cname("chain", "b.example.org", fiberHost),
+		"name is fiber's target":    cname("chain", fiberTarget, "nat-b.example.net"),
+		"target under fiber's name": cname("chain", "b.example.org", "edge."+fiberHost),
 	}
 	for label, body := range refusals {
 		code, _, raw := saveDDNS(t, handler, body, cookies, csrf)
-		if code != http.StatusBadRequest || !strings.Contains(raw, `CNAME profile \"frontier\"`) {
-			t.Fatalf("%s: got %d %s, want 400 naming the frontier profile", label, code, raw)
+		if code != http.StatusBadRequest || !strings.Contains(raw, `CNAME profile \"fiber\"`) {
+			t.Fatalf("%s: got %d %s, want 400 naming the fiber profile", label, code, raw)
 		}
 	}
 	if code, _, raw := saveDDNS(t, handler, `{"name":"node","node_id":"n1","provider":"cloudflare","domains":["node.example.com"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf); code != http.StatusOK {
@@ -302,13 +302,13 @@ func TestDDNSCNAMESaveRefusesChainsAndDeploymentHostnames(t *testing.T) {
 		raw, _ := io.ReadAll(res.Body)
 		return res.StatusCode, string(raw)
 	}
-	if code, raw := deployment(strings.ToUpper(frontierHost)); code != http.StatusBadRequest || !strings.Contains(raw, `is a CNAME the DDNS profile \"frontier\" publishes`) {
+	if code, raw := deployment(strings.ToUpper(fiberHost)); code != http.StatusBadRequest || !strings.Contains(raw, `is a CNAME the DDNS profile \"fiber\" publishes`) {
 		t.Fatalf("deployment on the CNAME's name: %d %s", code, raw)
 	}
-	if code, raw := deployment("ns.roobli.org"); code != http.StatusOK {
+	if code, raw := deployment("ns.example.org"); code != http.StatusOK {
 		t.Fatalf("deployment on a free name: %d %s", code, raw)
 	}
-	code, _, raw := saveDDNS(t, handler, cname("ns", "ns.roobli.org.", "nat-c.aproxy.top"), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, cname("ns", "ns.example.org.", "nat-c.example.net"), cookies, csrf)
 	if code != http.StatusBadRequest || !strings.Contains(raw, `the DNS deployment \"private dns\" publishes`) {
 		t.Fatalf("CNAME on a deployment's hostname: %d %s", code, raw)
 	}

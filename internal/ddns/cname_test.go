@@ -11,15 +11,15 @@ import (
 )
 
 const (
-	frontierName   = "frontier.nat.aaitr.roobli.org"
-	frontierTarget = "nat-us-28tz.aproxy.top"
+	fiberName   = "fiber.nat.cache.example.org"
+	fiberTarget = "nat-us-28tz.example.net"
 )
 
 func cnameProfile(mode string) model.DDNSProfile {
 	return model.DDNSProfile{
-		ID: "ddns_baioum5vmvw66ups", Name: "frontier", NodeID: "node_frontier",
-		Provider: model.DDNSProviderCloudflare, Domains: []string{frontierName},
-		RecordType: model.DDNSRecordCNAME, CNAMETarget: frontierTarget,
+		ID: "ddns_baioum5vmvw66ups", Name: "fiber", NodeID: "node_fiber",
+		Provider: model.DDNSProviderCloudflare, Domains: []string{fiberName},
+		RecordType: model.DDNSRecordCNAME, CNAMETarget: fiberTarget,
 		EnableIPv4: true, EnableIPv6: true, TTL: 60, CFAPIToken: "t", CommentMode: mode,
 	}
 }
@@ -37,16 +37,16 @@ func onlyRecord(t *testing.T, fake *cffake.Server, name string) cffake.Record {
 // target writes nothing, even when Cloudflare spells the target with a
 // trailing dot or in another case.
 func TestCNAMEAdoptsSameTargetWithoutWriting(t *testing.T) {
-	for _, content := range []string{frontierTarget, "NAT-US-28TZ.aproxy.top."} {
+	for _, content := range []string{fiberTarget, "NAT-US-28TZ.example.net."} {
 		fake, cf := fakeCloudflare(t)
-		fake.Seed(cffake.Record{Type: "CNAME", Name: frontierName, Content: content, TTL: 1, Proxied: false, Comment: "made by hand"})
-		if err := Apply(context.Background(), cf, cnameProfile(""), "47.148.162.50", "", commentRun()); err != nil {
+		fake.Seed(cffake.Record{Type: "CNAME", Name: fiberName, Content: content, TTL: 1, Proxied: false, Comment: "made by hand"})
+		if err := Apply(context.Background(), cf, cnameProfile(""), "192.0.2.108", "", commentRun()); err != nil {
 			t.Fatalf("%s: %v", content, err)
 		}
 		if n := len(fake.Writes()); n != 0 {
 			t.Fatalf("%s: adopting a CNAME already at the target wrote %d times: %+v", content, n, fake.Writes())
 		}
-		if rec := onlyRecord(t, fake, frontierName); rec.Comment != "made by hand" || rec.Content != content {
+		if rec := onlyRecord(t, fake, fiberName); rec.Comment != "made by hand" || rec.Content != content {
 			t.Fatalf("%s: adopted record changed: %+v", content, rec)
 		}
 	}
@@ -57,12 +57,12 @@ func TestCNAMEAdoptsSameTargetWithoutWriting(t *testing.T) {
 // sent at all.
 func TestCNAMERetargetsKeepingProxiedAndComment(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierName, Content: "nat-us-old.aproxy.top", TTL: 1, Proxied: true, Comment: "operator note"})
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberName, Content: "nat-us-old.example.net", TTL: 1, Proxied: true, Comment: "operator note"})
 	if err := Apply(context.Background(), cf, cnameProfile(model.DDNSCommentNone), "", "", commentRun()); err != nil {
 		t.Fatal(err)
 	}
-	rec := onlyRecord(t, fake, frontierName)
-	if rec.Type != "CNAME" || rec.Content != frontierTarget || !rec.Proxied || rec.Comment != "operator note" {
+	rec := onlyRecord(t, fake, fiberName)
+	if rec.Type != "CNAME" || rec.Content != fiberTarget || !rec.Proxied || rec.Comment != "operator note" {
 		t.Fatalf("retargeted record: %+v", rec)
 	}
 	writes := fake.Writes()
@@ -83,17 +83,17 @@ func TestCNAMECreatesUnproxiedWithComment(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
 	profile := cnameProfile(model.DDNSCommentCustom)
 	profile.RecordComment = "#node# #type# to #target# ip=[#ip#]"
-	if err := Apply(context.Background(), cf, profile, "47.148.162.50", "2001:db8::1", commentRun()); err != nil {
+	if err := Apply(context.Background(), cf, profile, "192.0.2.108", "2001:db8::1", commentRun()); err != nil {
 		t.Fatal(err)
 	}
-	rec := onlyRecord(t, fake, frontierName)
-	if rec.Type != "CNAME" || rec.Content != frontierTarget || rec.Proxied || rec.TTL != 60 {
+	rec := onlyRecord(t, fake, fiberName)
+	if rec.Type != "CNAME" || rec.Content != fiberTarget || rec.Proxied || rec.TTL != 60 {
 		t.Fatalf("created record: %+v", rec)
 	}
-	if want := "tokyo-1 CNAME to " + frontierTarget + " ip=[]"; rec.Comment != want {
+	if want := "tokyo-1 CNAME to " + fiberTarget + " ip=[]"; rec.Comment != want {
 		t.Fatalf("comment\n got %q\nwant %q", rec.Comment, want)
 	}
-	if len(fake.Find(frontierName, "A")) != 0 || len(fake.Find(frontierName, "AAAA")) != 0 {
+	if len(fake.Find(fiberName, "A")) != 0 || len(fake.Find(fiberName, "AAAA")) != 0 {
 		t.Fatal("a CNAME profile wrote an address record")
 	}
 }
@@ -102,11 +102,11 @@ func TestCNAMECreatesUnproxiedWithComment(t *testing.T) {
 // error names the record in plain words, and it is not retried.
 func TestCNAMEConflictWithAddressRecordDeletesNothing(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
-	fake.Seed(cffake.Record{Type: "A", Name: frontierName, Content: "1.2.3.4", TTL: 60})
+	fake.Seed(cffake.Record{Type: "A", Name: fiberName, Content: "1.2.3.4", TTL: 60})
 	profile := cnameProfile("")
 	profile.MaxRetries = 3
 	err := Apply(context.Background(), cf, profile, "", "", commentRun())
-	want := frontierName + " already has an A record (1.2.3.4); a name cannot hold a CNAME and other records. Remove it in Cloudflare, then run again."
+	want := fiberName + " already has an A record (1.2.3.4); a name cannot hold a CNAME and other records. Remove it in Cloudflare, then run again."
 	if err == nil || err.Error() != want {
 		t.Fatalf("error\n got %v\nwant %s", err, want)
 	}
@@ -117,11 +117,11 @@ func TestCNAMEConflictWithAddressRecordDeletesNothing(t *testing.T) {
 	if n := len(fake.Writes()); n != 0 {
 		t.Fatalf("a conflict wrote %d times", n)
 	}
-	if rec := onlyRecord(t, fake, frontierName); rec.Type != "A" || rec.Content != "1.2.3.4" {
+	if rec := onlyRecord(t, fake, fiberName); rec.Type != "A" || rec.Content != "1.2.3.4" {
 		t.Fatalf("the A record changed: %+v", rec)
 	}
 
-	fake.Seed(cffake.Record{Type: "AAAA", Name: frontierName, Content: "2001:db8::9", TTL: 60})
+	fake.Seed(cffake.Record{Type: "AAAA", Name: fiberName, Content: "2001:db8::9", TTL: 60})
 	err = Apply(context.Background(), cf, profile, "", "", commentRun())
 	if err == nil || !strings.Contains(err.Error(), "an A record (1.2.3.4) and an AAAA record (2001:db8::9)") || !strings.Contains(err.Error(), "Remove them in Cloudflare") {
 		t.Fatalf("two blockers: %v", err)
@@ -132,7 +132,7 @@ func TestCNAMEConflictWithAddressRecordDeletesNothing(t *testing.T) {
 // for an address record; a scheduled run does not.
 func TestCNAMERunNowRefreshesCommentOnly(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierName, Content: frontierTarget, TTL: 1, Proxied: true, Comment: "made by hand"})
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberName, Content: fiberTarget, TTL: 1, Proxied: true, Comment: "made by hand"})
 	profile := cnameProfile(model.DDNSCommentCustom)
 	profile.RecordComment = "Lattice #node# to #target#"
 	if err := Apply(context.Background(), cf, profile, "", "", commentRun()); err != nil {
@@ -146,8 +146,8 @@ func TestCNAMERunNowRefreshesCommentOnly(t *testing.T) {
 	if err := Apply(context.Background(), cf, profile, "", "", run); err != nil {
 		t.Fatal(err)
 	}
-	rec := onlyRecord(t, fake, frontierName)
-	if rec.Comment != "Lattice tokyo-1 to "+frontierTarget || rec.Content != frontierTarget || !rec.Proxied {
+	rec := onlyRecord(t, fake, fiberName)
+	if rec.Comment != "Lattice tokyo-1 to "+fiberTarget || rec.Content != fiberTarget || !rec.Proxied {
 		t.Fatalf("refreshed record: %+v", rec)
 	}
 }
@@ -172,21 +172,21 @@ func TestValidateRecordSettings(t *testing.T) {
 		{"webhook", func(p *model.DDNSProfile) { p.Provider = model.DDNSProviderWebhook }, "needs the cloudflare provider"},
 		{"unknown type", func(p *model.DDNSProfile) { p.RecordType = "mx" }, "record_type must be address or cname"},
 		{"empty", func(p *model.DDNSProfile) { p.CNAMETarget = " " }, "cname_target is required"},
-		{"ipv4", func(p *model.DDNSProfile) { p.CNAMETarget = "40.160.254.9" }, "not an IP address"},
+		{"ipv4", func(p *model.DDNSProfile) { p.CNAMETarget = "192.0.2.110" }, "not an IP address"},
 		{"ipv6", func(p *model.DDNSProfile) { p.CNAMETarget = "2001:db8::1" }, "not an IP address"},
-		{"same name", func(p *model.DDNSProfile) { p.CNAMETarget = "Frontier.nat.aaitr.roobli.org." }, "a record cannot point into the names it publishes"},
-		{"under own name", func(p *model.DDNSProfile) { p.CNAMETarget = "edge." + frontierName }, "a record cannot point into the names it publishes"},
+		{"same name", func(p *model.DDNSProfile) { p.CNAMETarget = "Fiber.nat.cache.example.org." }, "a record cannot point into the names it publishes"},
+		{"under own name", func(p *model.DDNSProfile) { p.CNAMETarget = "edge." + fiberName }, "a record cannot point into the names it publishes"},
 		{"single label", func(p *model.DDNSProfile) { p.CNAMETarget = "localhost" }, "fully qualified"},
-		{"empty label", func(p *model.DDNSProfile) { p.CNAMETarget = "a..aproxy.top" }, "empty label"},
-		{"hyphen", func(p *model.DDNSProfile) { p.CNAMETarget = "-nat.aproxy.top" }, "starts or ends with a hyphen"},
-		{"bad character", func(p *model.DDNSProfile) { p.CNAMETarget = "nat us.aproxy.top" }, "only letters, digits"},
-		{"long label", func(p *model.DDNSProfile) { p.CNAMETarget = strings.Repeat("a", 64) + ".aproxy.top" }, "longer than 63"},
+		{"empty label", func(p *model.DDNSProfile) { p.CNAMETarget = "a..example.net" }, "empty label"},
+		{"hyphen", func(p *model.DDNSProfile) { p.CNAMETarget = "-nat.example.net" }, "starts or ends with a hyphen"},
+		{"bad character", func(p *model.DDNSProfile) { p.CNAMETarget = "nat us.example.net" }, "only letters, digits"},
+		{"long label", func(p *model.DDNSProfile) { p.CNAMETarget = strings.Repeat("a", 64) + ".example.net" }, "longer than 63"},
 		{"long name", func(p *model.DDNSProfile) { p.CNAMETarget = strings.Repeat(strings.Repeat("a", 60)+".", 5) + "top" }, "at most 253"},
 		// IPv4 addresses in the inet_aton forms net.ParseIP does not read.
 		{"short ipv4", func(p *model.DDNSProfile) { p.CNAMETarget = "127.1" }, "a top-level domain starts with a letter"},
 		{"hex ipv4", func(p *model.DDNSProfile) { p.CNAMETarget = "0x7f.1" }, "a top-level domain starts with a letter"},
 		{"hex last part", func(p *model.DDNSProfile) { p.CNAMETarget = "0x7f.0x1" }, "a top-level domain starts with a letter"},
-		{"numeric tld", func(p *model.DDNSProfile) { p.CNAMETarget = "nat.aproxy.123" }, "a top-level domain starts with a letter"},
+		{"numeric tld", func(p *model.DDNSProfile) { p.CNAMETarget = "nat.example.123" }, "a top-level domain starts with a letter"},
 	}
 	for _, c := range cases {
 		p := ok
@@ -199,7 +199,7 @@ func TestValidateRecordSettings(t *testing.T) {
 	}
 	// A sibling of the profile's name is not under it, and a digit-only
 	// label short of the top-level domain is an ordinary hostname.
-	for _, target := range []string{"other.nat.aaitr.roobli.org", "1.nat-us.aproxy.top", "nat.xn--fiqs8s"} {
+	for _, target := range []string{"other.nat.cache.example.org", "1.nat-us.example.net", "nat.xn--fiqs8s"} {
 		p := ok
 		p.CNAMETarget = target
 		if err := ValidateRecordSettings(p); err != nil {
@@ -209,7 +209,7 @@ func TestValidateRecordSettings(t *testing.T) {
 	if err := ValidateCommentTemplate("Lattice #node# via #target#"); err != nil {
 		t.Fatalf("#target# refused in a custom template: %v", err)
 	}
-	if got := NormalizeHost(" NAT-us-28tz.aproxy.top. "); got != frontierTarget {
+	if got := NormalizeHost(" NAT-us-28tz.example.net. "); got != fiberTarget {
 		t.Fatalf("NormalizeHost = %q", got)
 	}
 }
@@ -220,11 +220,11 @@ func TestCNAMEInSync(t *testing.T) {
 	if in, err := CNAMEInSync(context.Background(), cf, profile); err != nil || in {
 		t.Fatalf("no record: in=%v err=%v", in, err)
 	}
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierName, Content: "elsewhere.aproxy.top"})
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberName, Content: "elsewhere.example.net"})
 	if in, _ := CNAMEInSync(context.Background(), cf, profile); in {
 		t.Fatal("a CNAME to another target counted as in sync")
 	}
-	profile.CNAMETarget = "elsewhere.aproxy.top"
+	profile.CNAMETarget = "elsewhere.example.net"
 	if in, err := CNAMEInSync(context.Background(), cf, profile); err != nil || !in {
 		t.Fatalf("matching CNAME: in=%v err=%v", in, err)
 	}
@@ -235,12 +235,12 @@ func TestCNAMEInSync(t *testing.T) {
 func TestCNAMEApplyNormalizesTheTarget(t *testing.T) {
 	fake, cf := fakeCloudflare(t)
 	profile := cnameProfile(model.DDNSCommentNone)
-	profile.CNAMETarget = " NAT-us-28tz.aproxy.TOP. "
+	profile.CNAMETarget = " NAT-us-28tz.example.net. "
 	if err := Apply(context.Background(), cf, profile, "", "", commentRun()); err != nil {
 		t.Fatal(err)
 	}
-	if rec := onlyRecord(t, fake, frontierName); rec.Content != frontierTarget {
-		t.Fatalf("created content %q, want %q", rec.Content, frontierTarget)
+	if rec := onlyRecord(t, fake, fiberName); rec.Content != fiberTarget {
+		t.Fatalf("created content %q, want %q", rec.Content, fiberTarget)
 	}
 }
 
@@ -249,7 +249,7 @@ func TestCNAMEApplyNormalizesTheTarget(t *testing.T) {
 // refused in either save order. An address profile's name is a fine target.
 func TestCNAMEChainError(t *testing.T) {
 	a := cnameProfile("")
-	a.ID, a.Name, a.Domains, a.CNAMETarget = "ddns_a", "a", []string{"a.example.com"}, "nat-a.aproxy.top"
+	a.ID, a.Name, a.Domains, a.CNAMETarget = "ddns_a", "a", []string{"a.example.com"}, "nat-a.example.net"
 	address := model.DDNSProfile{ID: "ddns_addr", Name: "addr", Provider: model.DDNSProviderCloudflare, Domains: []string{"node.example.com"}}
 	others := []model.DDNSProfile{a, address}
 
@@ -260,10 +260,10 @@ func TestCNAMEChainError(t *testing.T) {
 	}{
 		{"target is another profile's name", []string{"b.example.com"}, "A.example.com", `which the CNAME profile "a" publishes`},
 		{"target under another profile's name", []string{"b.example.com"}, "edge.a.example.com", `which the CNAME profile "a" publishes`},
-		{"name is another profile's target", []string{"nat-a.aproxy.top."}, "nat-b.aproxy.top", `the CNAME profile "a" points at nat-a.aproxy.top`},
-		{"name holds another profile's target", []string{"aproxy.top"}, "nat-b.aproxy.top", `the CNAME profile "a" points at nat-a.aproxy.top`},
+		{"name is another profile's target", []string{"nat-a.example.net."}, "nat-b.example.net", `the CNAME profile "a" points at nat-a.example.net`},
+		{"name holds another profile's target", []string{"example.net"}, "nat-b.example.net", `the CNAME profile "a" points at nat-a.example.net`},
 		{"address profile's name", []string{"b.example.com"}, "node.example.com", ""},
-		{"unrelated", []string{"b.example.com"}, "nat-b.aproxy.top", ""},
+		{"unrelated", []string{"b.example.com"}, "nat-b.example.net", ""},
 	}
 	for _, c := range cases {
 		b := cnameProfile("")

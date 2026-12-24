@@ -15,12 +15,12 @@ import (
 	"github.com/LatticeNet/lattice-server/internal/ddns/cffake"
 )
 
-// The real case: frontier egresses from 47.148.162.50 but is reached through
+// The real case: fiber egresses from 192.0.2.108 but is reached through
 // its NAT provider's hostname, and the operator made the CNAME by hand.
 const (
-	frontierHost   = "frontier.nat.aaitr.roobli.org"
-	frontierTarget = "nat-us-28tz.aproxy.top"
-	frontierEgress = "47.148.162.50"
+	fiberHost   = "fiber.nat.cache.example.org"
+	fiberTarget = "nat-us-28tz.example.net"
+	fiberEgress = "192.0.2.108"
 )
 
 type ddnsCNAMEView struct {
@@ -52,13 +52,13 @@ func listCNAMEViews(t *testing.T, handler http.Handler, cookies []*http.Cookie) 
 	return views
 }
 
-func frontierCNAMEBody(extra string) string {
-	return `{"name":"frontier","node_id":"n1","provider":"cloudflare","domains":["` + frontierHost + `"],"cf_api_token":"t","record_type":"cname","cname_target":"` + frontierTarget + `"` + extra + `}`
+func fiberCNAMEBody(extra string) string {
+	return `{"name":"fiber","node_id":"n1","provider":"cloudflare","domains":["` + fiberHost + `"],"cf_api_token":"t","record_type":"cname","cname_target":"` + fiberTarget + `"` + extra + `}`
 }
 
-func seedFrontierNode(t *testing.T, srv *Server) {
+func seedFiberNode(t *testing.T, srv *Server) {
 	t.Helper()
-	if err := srv.store.UpsertNode(model.Node{ID: "n1", Name: "[cd]-Aaitr-Frontier-NAT", PublicIP: frontierEgress}); err != nil {
+	if err := srv.store.UpsertNode(model.Node{ID: "n1", Name: "[team-a]-Cache-Fiber-NAT", PublicIP: fiberEgress}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -77,17 +77,17 @@ func runNow(t *testing.T, handler http.Handler, cookies []*http.Cookie, csrf, id
 func TestDDNSCNAMEAdoptsExistingRecord(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: frontierTarget,
+	seedFiberNode(t, srv)
+	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: fiberTarget,
 		Nodes: []model.SingBoxNode{{Name: "in", Protocol: "vless", Port: "443"}}})
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierHost, Content: frontierTarget, TTL: 1, Comment: "made by hand"})
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberHost, Content: fiberTarget, TTL: 1, Comment: "made by hand"})
 
-	code, _, raw := saveDDNS(t, handler, strings.Replace(frontierCNAMEBody(`,"enable_ipv4":true,"enable_ipv6":true`), frontierTarget, "NAT-us-28tz.aproxy.top.", 1), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, strings.Replace(fiberCNAMEBody(`,"enable_ipv4":true,"enable_ipv6":true`), fiberTarget, "NAT-us-28tz.example.net.", 1), cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("save: %d %s", code, raw)
 	}
 	made := decodeCNAMEView(t, raw)
-	if made.RecordType != "cname" || made.CNAMETarget != frontierTarget {
+	if made.RecordType != "cname" || made.CNAMETarget != fiberTarget {
 		t.Fatalf("saved view: %+v", made)
 	}
 	if len(made.Warnings) != 0 {
@@ -100,20 +100,20 @@ func TestDDNSCNAMEAdoptsExistingRecord(t *testing.T) {
 	if code := runNow(t, handler, cookies, csrf, made.ID); code != http.StatusOK {
 		t.Fatalf("run now: %d", code)
 	}
-	recs := fake.Find(frontierHost, "")
-	if len(recs) != 1 || recs[0].Type != "CNAME" || recs[0].Content != frontierTarget || recs[0].Proxied {
+	recs := fake.Find(fiberHost, "")
+	if len(recs) != 1 || recs[0].Type != "CNAME" || recs[0].Content != fiberTarget || recs[0].Proxied {
 		t.Fatalf("records after run now: %+v", recs)
 	}
-	if !strings.HasPrefix(recs[0].Comment, "Lattice DDNS for [cd]-Aaitr-Frontier-NAT, ") {
+	if !strings.HasPrefix(recs[0].Comment, "Lattice DDNS for [team-a]-Cache-Fiber-NAT, ") {
 		t.Fatalf("run now did not refresh the comment: %q", recs[0].Comment)
 	}
 	for _, w := range fake.Writes() {
-		if string(w.Body["content"]) != `"`+frontierTarget+`"` || w.Method != http.MethodPatch {
+		if string(w.Body["content"]) != `"`+fiberTarget+`"` || w.Method != http.MethodPatch {
 			t.Fatalf("adopting wrote something other than the same CNAME: %s %+v", w.Method, w.Body)
 		}
 	}
 	views := listCNAMEViews(t, handler, cookies)
-	if len(views) != 1 || views[0].LastTarget != frontierTarget || views[0].LastIPv4 != "" || views[0].LastIPv6 != "" || views[0].LastError != "" {
+	if len(views) != 1 || views[0].LastTarget != fiberTarget || views[0].LastIPv4 != "" || views[0].LastIPv6 != "" || views[0].LastError != "" {
 		t.Fatalf("list view: %+v", views)
 	}
 }
@@ -123,11 +123,11 @@ func TestDDNSCNAMEAdoptsExistingRecord(t *testing.T) {
 func TestDDNSCNAMEConflictWithARecord(t *testing.T) {
 	srv, handler, _, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	fake.Seed(cffake.Record{Type: "A", Name: frontierHost, Content: "1.2.3.4", TTL: 60})
-	want := frontierHost + " already has an A record (1.2.3.4); a name cannot hold a CNAME and other records. Remove it in Cloudflare, then run again."
+	seedFiberNode(t, srv)
+	fake.Seed(cffake.Record{Type: "A", Name: fiberHost, Content: "1.2.3.4", TTL: 60})
+	want := fiberHost + " already has an A record (1.2.3.4); a name cannot hold a CNAME and other records. Remove it in Cloudflare, then run again."
 
-	code, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("save: %d %s", code, raw)
 	}
@@ -142,7 +142,7 @@ func TestDDNSCNAMEConflictWithARecord(t *testing.T) {
 	if len(views) != 1 || views[0].LastError != want || views[0].LastTarget != "" {
 		t.Fatalf("last_error\n got %+v\nwant %s", views, want)
 	}
-	if recs := fake.Find(frontierHost, ""); len(recs) != 1 || recs[0].Type != "A" || recs[0].Content != "1.2.3.4" {
+	if recs := fake.Find(fiberHost, ""); len(recs) != 1 || recs[0].Type != "A" || recs[0].Content != "1.2.3.4" {
 		t.Fatalf("the A record was touched: %+v", recs)
 	}
 	if n := len(fake.Writes()); n != 0 {
@@ -154,11 +154,11 @@ func TestDDNSCNAMESaveRefusals(t *testing.T) {
 	_, handler, st := newDDNSServer(t)
 	cookies, csrf := loginSession(t, handler)
 	cases := map[string]string{
-		"needs the cloudflare provider": `{"name":"w","node_id":"n1","provider":"webhook","webhook_url":"https://example.com/h","domains":["a.example.com"],"record_type":"cname","cname_target":"` + frontierTarget + `"}`,
-		"cannot point into the names":   strings.Replace(frontierCNAMEBody(""), frontierTarget, "edge."+frontierHost+".", 1),
-		"not an IP address":             strings.Replace(frontierCNAMEBody(""), frontierTarget, "40.160.254.9", 1),
-		"cname_target is required":      strings.Replace(frontierCNAMEBody(""), frontierTarget, "", 1),
-		"must be address or cname":      strings.Replace(frontierCNAMEBody(""), `"record_type":"cname"`, `"record_type":"txt"`, 1),
+		"needs the cloudflare provider": `{"name":"w","node_id":"n1","provider":"webhook","webhook_url":"https://example.com/h","domains":["a.example.com"],"record_type":"cname","cname_target":"` + fiberTarget + `"}`,
+		"cannot point into the names":   strings.Replace(fiberCNAMEBody(""), fiberTarget, "edge."+fiberHost+".", 1),
+		"not an IP address":             strings.Replace(fiberCNAMEBody(""), fiberTarget, "192.0.2.110", 1),
+		"cname_target is required":      strings.Replace(fiberCNAMEBody(""), fiberTarget, "", 1),
+		"must be address or cname":      strings.Replace(fiberCNAMEBody(""), `"record_type":"cname"`, `"record_type":"txt"`, 1),
 	}
 	for want, body := range cases {
 		code, _, raw := saveDDNS(t, handler, body, cookies, csrf)
@@ -177,16 +177,16 @@ func TestDDNSCNAMESaveRefusals(t *testing.T) {
 func TestDDNSCNAMEWarnsWhenTargetDoesNotResolve(t *testing.T) {
 	srv, handler, st, _ := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
+	seedFiberNode(t, srv)
 	srv.ddnsLookupHost = func(context.Context, string) ([]string, error) {
-		return nil, errors.New("lookup nat-us-28tz.aproxy.top: no such host")
+		return nil, errors.New("lookup nat-us-28tz.example.net: no such host")
 	}
-	code, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	code, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	if code != http.StatusOK {
 		t.Fatalf("an unresolvable target must not refuse the save: %d %s", code, raw)
 	}
 	made := decodeCNAMEView(t, raw)
-	if len(made.Warnings) != 1 || !strings.Contains(made.Warnings[0], frontierTarget+" does not resolve from the control plane") || !strings.Contains(made.Warnings[0], "no such host") {
+	if len(made.Warnings) != 1 || !strings.Contains(made.Warnings[0], fiberTarget+" does not resolve from the control plane") || !strings.Contains(made.Warnings[0], "no such host") {
 		t.Fatalf("warnings: %q", made.Warnings)
 	}
 	if len(st.DDNSProfiles()) != 1 {
@@ -199,14 +199,14 @@ func TestDDNSCNAMEWarnsWhenTargetDoesNotResolve(t *testing.T) {
 func TestDDNSNATWarningOnlyForAddressProfiles(t *testing.T) {
 	srv, handler, _, _ := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: frontierTarget,
+	seedFiberNode(t, srv)
+	setTestInventory(srv, &model.SingBoxInventory{NodeID: "n1", At: time.Now(), Network: "nat", ProviderEdge: fiberTarget,
 		Nodes: []model.SingBoxNode{{Name: "in", Protocol: "vless", Port: "443"}}})
 	_, address, _ := saveDDNS(t, handler, `{"name":"a","node_id":"n1","provider":"cloudflare","domains":["a.example.com"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf)
 	if len(address.Warnings) != 1 || !strings.Contains(address.Warnings[0], "behind NAT") {
 		t.Fatalf("address profile warnings: %q", address.Warnings)
 	}
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	if strings.Contains(raw, "behind NAT") {
 		t.Fatalf("a CNAME profile got the NAT warning: %s", raw)
 	}
@@ -229,8 +229,8 @@ func (p recordingProvider) SetRecord(ctx context.Context, r ddns.Record) error {
 func TestDDNSCNAMEIgnoresHeartbeatAddressChange(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	if _, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf); !strings.Contains(raw, `"record_type":"cname"`) {
+	seedFiberNode(t, srv)
+	if _, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf); !strings.Contains(raw, `"record_type":"cname"`) {
 		t.Fatalf("save cname: %s", raw)
 	}
 	if code, _, raw := saveDDNS(t, handler, `{"name":"addr","node_id":"n1","provider":"cloudflare","domains":["egress.example.com"],"cf_api_token":"t","enable_ipv4":true}`, cookies, csrf); code != http.StatusOK {
@@ -246,7 +246,7 @@ func TestDDNSCNAMEIgnoresHeartbeatAddressChange(t *testing.T) {
 		return recordingProvider{Provider: prov, ch: seen}, nil
 	}
 
-	srv.maybeTriggerDDNS("n1", frontierEgress, "", "47.148.162.51", "")
+	srv.maybeTriggerDDNS("n1", fiberEgress, "", "192.0.2.109", "")
 	select {
 	case rec := <-seen:
 		if rec.Name != "egress.example.com" {
@@ -260,7 +260,7 @@ func TestDDNSCNAMEIgnoresHeartbeatAddressChange(t *testing.T) {
 		t.Fatalf("a heartbeat touched another record: %+v", rec)
 	case <-time.After(300 * time.Millisecond):
 	}
-	if recs := fake.Find(frontierHost, ""); len(recs) != 0 {
+	if recs := fake.Find(fiberHost, ""); len(recs) != 0 {
 		t.Fatalf("a heartbeat published the CNAME: %+v", recs)
 	}
 	for _, p := range st.DDNSProfiles() {
@@ -276,7 +276,7 @@ func TestDDNSCNAMEIgnoresHeartbeatAddressChange(t *testing.T) {
 func TestDDNSCNAMESweepRepairsDrift(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
+	seedFiberNode(t, srv)
 	clock := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
 	serverClock(t, srv).set(clock)
 	tick := func() { clock = clock.Add(10 * time.Minute); serverClock(t, srv).set(clock) }
@@ -289,15 +289,15 @@ func TestDDNSCNAMESweepRepairsDrift(t *testing.T) {
 		mu.Unlock()
 		return build(p)
 	}
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierHost, Content: frontierTarget, TTL: 1})
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(`,"comment_mode":"none"`), cookies, csrf)
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberHost, Content: fiberTarget, TTL: 1})
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(`,"comment_mode":"none"`), cookies, csrf)
 	profileID := decodeCNAMEView(t, raw).ID
 
 	// The first sweep confirms the adopted record and records the target.
 	if n := srv.sweepDDNSOnce(); n != 1 {
 		t.Fatalf("first sweep ran %d profiles, want 1", n)
 	}
-	if got, _ := st.DDNSProfile(profileID); got.LastTarget != frontierTarget || got.LastError != "" {
+	if got, _ := st.DDNSProfile(profileID); got.LastTarget != fiberTarget || got.LastError != "" {
 		t.Fatalf("after the first sweep: %+v", got)
 	}
 	runs := countAuditAction(st, "ddns.run")
@@ -331,12 +331,12 @@ func TestDDNSCNAMESweepRepairsDrift(t *testing.T) {
 	mu.Unlock()
 
 	// Retargeted by hand in Cloudflare: put back on the next check.
-	retargetByHand(t, fake, frontierHost, "somewhere-else.example.net")
+	retargetByHand(t, fake, fiberHost, "somewhere-else.example.net")
 	tick()
 	if n := srv.sweepDDNSOnce(); n != 1 {
 		t.Fatalf("a drifted sweep ran %d profiles, want 1", n)
 	}
-	if recs := fake.Find(frontierHost, "CNAME"); len(recs) != 1 || recs[0].Content != frontierTarget {
+	if recs := fake.Find(fiberHost, "CNAME"); len(recs) != 1 || recs[0].Content != fiberTarget {
 		t.Fatalf("drift not repaired: %+v", recs)
 	}
 }
@@ -367,15 +367,15 @@ func retargetByHand(t *testing.T, fake *cffake.Server, name, target string) {
 func TestDDNSCNAMEEditedTargetIsPublishedByTheSweep(t *testing.T) {
 	srv, handler, st, fake := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	fake.Seed(cffake.Record{Type: "CNAME", Name: frontierHost, Content: frontierTarget, TTL: 1})
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(""), cookies, csrf)
+	seedFiberNode(t, srv)
+	fake.Seed(cffake.Record{Type: "CNAME", Name: fiberHost, Content: fiberTarget, TTL: 1})
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(""), cookies, csrf)
 	made := decodeCNAMEView(t, raw)
 	srv.sweepDDNSOnce()
 
-	_, _, raw = saveDDNS(t, handler, strings.Replace(frontierCNAMEBody(`,"id":"`+made.ID+`"`), frontierTarget, "nat-us-29tz.aproxy.top", 1), cookies, csrf)
+	_, _, raw = saveDDNS(t, handler, strings.Replace(fiberCNAMEBody(`,"id":"`+made.ID+`"`), fiberTarget, "nat-us-29tz.example.net", 1), cookies, csrf)
 	edited := decodeCNAMEView(t, raw)
-	if edited.LastTarget != frontierTarget || edited.CNAMETarget != "nat-us-29tz.aproxy.top" {
+	if edited.LastTarget != fiberTarget || edited.CNAMETarget != "nat-us-29tz.example.net" {
 		t.Fatalf("edit view: %+v", edited)
 	}
 	stored, _ := st.DDNSProfile(made.ID)
@@ -386,10 +386,10 @@ func TestDDNSCNAMEEditedTargetIsPublishedByTheSweep(t *testing.T) {
 	if n := srv.sweepDDNSOnce(); n != 1 {
 		t.Fatalf("sweep after an edit ran %d profiles, want 1", n)
 	}
-	if recs := fake.Find(frontierHost, "CNAME"); len(recs) != 1 || recs[0].Content != "nat-us-29tz.aproxy.top" {
+	if recs := fake.Find(fiberHost, "CNAME"); len(recs) != 1 || recs[0].Content != "nat-us-29tz.example.net" {
 		t.Fatalf("edited target not published: %+v", recs)
 	}
-	if got, _ := st.DDNSProfile(made.ID); got.LastTarget != "nat-us-29tz.aproxy.top" {
+	if got, _ := st.DDNSProfile(made.ID); got.LastTarget != "nat-us-29tz.example.net" {
 		t.Fatalf("last_target after the run: %q", got.LastTarget)
 	}
 }
@@ -399,22 +399,22 @@ func TestDDNSCNAMEEditedTargetIsPublishedByTheSweep(t *testing.T) {
 func TestDDNSRecordTypeSwitchDropsOtherStatus(t *testing.T) {
 	srv, handler, st, _ := newDDNSServerWithCloudflare(t)
 	cookies, csrf := loginSession(t, handler)
-	seedFrontierNode(t, srv)
-	if err := st.UpsertDDNSProfile(model.DDNSProfile{ID: "ddns_frontier", Name: "frontier", NodeID: "n1", Provider: model.DDNSProviderCloudflare,
-		Domains: []string{frontierHost}, EnableIPv4: true, CFAPIToken: "t", LastIPv4: frontierEgress}); err != nil {
+	seedFiberNode(t, srv)
+	if err := st.UpsertDDNSProfile(model.DDNSProfile{ID: "ddns_fiber", Name: "fiber", NodeID: "n1", Provider: model.DDNSProviderCloudflare,
+		Domains: []string{fiberHost}, EnableIPv4: true, CFAPIToken: "t", LastIPv4: fiberEgress}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, raw := saveDDNS(t, handler, frontierCNAMEBody(`,"id":"ddns_frontier"`), cookies, csrf)
+	_, _, raw := saveDDNS(t, handler, fiberCNAMEBody(`,"id":"ddns_fiber"`), cookies, csrf)
 	if v := decodeCNAMEView(t, raw); v.LastIPv4 != "" || v.RecordType != "cname" {
 		t.Fatalf("switched to cname: %+v", v)
 	}
-	stored, _ := st.DDNSProfile("ddns_frontier")
-	stored.LastTarget = frontierTarget
+	stored, _ := st.DDNSProfile("ddns_fiber")
+	stored.LastTarget = fiberTarget
 	if err := st.UpsertDDNSProfile(stored); err != nil {
 		t.Fatal(err)
 	}
-	_, _, raw = saveDDNS(t, handler, `{"id":"ddns_frontier","name":"frontier","node_id":"n1","provider":"cloudflare","domains":["`+frontierHost+`"],"enable_ipv4":true,"record_type":"address","cname_target":"`+frontierTarget+`"}`, cookies, csrf)
-	if v := decodeCNAMEView(t, raw); v.LastTarget != "" || v.RecordType != "address" || v.CNAMETarget != frontierTarget {
+	_, _, raw = saveDDNS(t, handler, `{"id":"ddns_fiber","name":"fiber","node_id":"n1","provider":"cloudflare","domains":["`+fiberHost+`"],"enable_ipv4":true,"record_type":"address","cname_target":"`+fiberTarget+`"}`, cookies, csrf)
+	if v := decodeCNAMEView(t, raw); v.LastTarget != "" || v.RecordType != "address" || v.CNAMETarget != fiberTarget {
 		t.Fatalf("switched back to address: %+v", v)
 	}
 }
@@ -431,9 +431,9 @@ func TestDNSPublishReusingCNAMEProfilePublishesAddress(t *testing.T) {
 		return fp, nil
 	}
 	if err := st.UpsertDDNSProfile(model.DDNSProfile{
-		ID: "ddns_cname", Name: "frontier", NodeID: "n1", Provider: model.DDNSProviderCloudflare,
-		Domains: []string{frontierHost}, CFAPIToken: "shared-token",
-		RecordType: model.DDNSRecordCNAME, CNAMETarget: frontierTarget,
+		ID: "ddns_cname", Name: "fiber", NodeID: "n1", Provider: model.DDNSProviderCloudflare,
+		Domains: []string{fiberHost}, CFAPIToken: "shared-token",
+		RecordType: model.DDNSRecordCNAME, CNAMETarget: fiberTarget,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestDNSPublishReusingCNAMEProfilePublishesAddress(t *testing.T) {
 	}
 	cookies, csrf := loginSession(t, handler)
 	create := doJSON(t, handler, http.MethodPost, "/api/dns/deployments", `{
-		"name":"private dns","node_id":"n1","hostname":"ns.dns.roobli.org","ddns_profile_id":"ddns_cname",
+		"name":"private dns","node_id":"n1","hostname":"ns.dns.example.org","ddns_profile_id":"ddns_cname",
 		"publish_ipv4":true,"record_ttl":60,"zones":[{"suffix":".","mode":"forward","upstreams":["1.1.1.1"]}]
 	}`, cookies, csrf)
 	var created struct {
@@ -462,7 +462,7 @@ func TestDNSPublishReusingCNAMEProfilePublishesAddress(t *testing.T) {
 	if ddns.IsCNAME(seen) || seen.CFAPIToken != "shared-token" {
 		t.Fatalf("deployment profile: %+v", seen)
 	}
-	if len(fp.records) != 1 || fp.records[0].Type != "A" || fp.records[0].IP != "203.0.113.89" || fp.records[0].Name != "ns.dns.roobli.org" {
+	if len(fp.records) != 1 || fp.records[0].Type != "A" || fp.records[0].IP != "203.0.113.89" || fp.records[0].Name != "ns.dns.example.org" {
 		t.Fatalf("published: %+v", fp.records)
 	}
 }
@@ -474,15 +474,15 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughCNAMEProfile(t *testing.T) {
 	srv := newLinesTestServer(t)
 	for _, n := range []model.Node{
 		{ID: "hub", Name: "Hub", PublicIP: "203.0.113.5"},
-		{ID: "frontier", Name: "[cd]-Aaitr-Frontier-NAT", PublicIP: frontierEgress},
+		{ID: "fiber", Name: "[team-a]-Cache-Fiber-NAT", PublicIP: fiberEgress},
 	} {
 		if err := srv.store.UpsertNode(n); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := srv.store.UpsertDDNSProfile(model.DDNSProfile{
-		ID: "ddns_baioum5vmvw66ups", Name: "frontier", NodeID: "frontier", Provider: "cloudflare",
-		Domains: []string{frontierHost}, RecordType: model.DDNSRecordCNAME, CNAMETarget: frontierTarget,
+		ID: "ddns_baioum5vmvw66ups", Name: "fiber", NodeID: "fiber", Provider: "cloudflare",
+		Domains: []string{fiberHost}, RecordType: model.DDNSRecordCNAME, CNAMETarget: fiberTarget,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -492,17 +492,17 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughCNAMEProfile(t *testing.T) {
 			NodeID: "hub", At: srv.now(), Status: "ok",
 			Nodes: []model.SingBoxNode{
 				{Name: "hub-public", Protocol: "vless", Network: "tcp", Address: "203.0.113.5", Port: "443",
-					OutboundRef: "to-frontier-public", OutboundServer: frontierHost, OutboundPort: "30443", OutboundType: "vless"},
+					OutboundRef: "to-fiber-public", OutboundServer: fiberHost, OutboundPort: "30443", OutboundType: "vless"},
 				{Name: "hub-listen", Protocol: "vless", Network: "tcp", Address: "203.0.113.5", Port: "444",
-					OutboundRef: "to-frontier-listen", OutboundServer: frontierHost, OutboundPort: "1080", OutboundType: "vless"},
+					OutboundRef: "to-fiber-listen", OutboundServer: fiberHost, OutboundPort: "1080", OutboundType: "vless"},
 			},
 		},
 		// Reports its own bare address and a forwarded port; neither the
 		// record name nor the provider's edge is what the relay names.
-		"frontier": {
-			NodeID: "frontier", At: srv.now(), Status: "ok", Network: "nat", ProviderEdge: "edge-elsewhere.aproxy.top",
+		"fiber": {
+			NodeID: "fiber", At: srv.now(), Status: "ok", Network: "nat", ProviderEdge: "edge-elsewhere.example.net",
 			Nodes: []model.SingBoxNode{
-				{Name: "frontier-in", Protocol: "vless", Network: "tcp", Address: frontierEgress, Port: "1080", PublicPort: "30443"},
+				{Name: "fiber-in", Protocol: "vless", Network: "tcp", Address: fiberEgress, Port: "1080", PublicPort: "30443"},
 			},
 		},
 	}
@@ -515,13 +515,13 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughCNAMEProfile(t *testing.T) {
 			lines[groups[gi].Lines[li].Tag] = &groups[gi].Lines[li]
 		}
 	}
-	frontier := lines["frontier-in"]
-	if frontier == nil || lines["hub-public"] == nil || lines["hub-listen"] == nil {
+	fiber := lines["fiber-in"]
+	if fiber == nil || lines["hub-public"] == nil || lines["hub-listen"] == nil {
 		t.Fatalf("expected all lines: %+v", groups)
 	}
 	for _, tag := range []string{"hub-public", "hub-listen"} {
-		if edges := lines[tag].JumpEdges; len(edges) != 1 || edges[0] != frontier.LineHashID {
-			t.Fatalf("%s through the CNAME profile's domain: %v, want [%s]", tag, edges, frontier.LineHashID)
+		if edges := lines[tag].JumpEdges; len(edges) != 1 || edges[0] != fiber.LineHashID {
+			t.Fatalf("%s through the CNAME profile's domain: %v, want [%s]", tag, edges, fiber.LineHashID)
 		}
 	}
 }

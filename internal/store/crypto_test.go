@@ -54,7 +54,7 @@ func seedSecrets(t *testing.T, s *Store) {
 		t.Fatal(err)
 	}
 	if err := s.UpsertMachineProfile(model.MachineProfile{
-		ID: "m1", NodeID: "node-a", Vendor: "DMIT",
+		ID: "m1", NodeID: "node-a", Vendor: "DOOR",
 		ConsoleURL: consoleURLPlain, DetailURL: detailURLPlain,
 	}); err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestEncryptedAtRest(t *testing.T) {
 		t.Fatal("expected encrypted envelopes on disk, found none")
 	}
 	// Non-secret fields stay readable (we did not over-encrypt).
-	for _, plain := range []string{"admin", "home", "cloudflare", "telegram", "DMIT", "vless reality", "alice"} {
+	for _, plain := range []string{"admin", "home", "cloudflare", "telegram", "DOOR", "vless reality", "alice"} {
 		if !strings.Contains(disk, plain) {
 			t.Fatalf("expected non-secret field %q to remain readable on disk", plain)
 		}

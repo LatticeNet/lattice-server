@@ -1,8 +1,8 @@
 # Node delete residue audit, 2026-08-20
 
 Coverage note for two manual node deletions on the production control plane at
-https://lattice.roobli.org, running `alpha-0.2.2a31`. The operator deleted
-`[cd]-OHNO-aca-NAT` and `[cd]-nmcloud-tw-hinet-nat` and asked whether the
+https://lattice.example.org, running `alpha-0.2.2a31`. The operator deleted
+`[team-a]-PROBE-aca-NAT` and `[team-a]-panel-tw-cable-nat` and asked whether the
 deletions actually completed, whether they removed the right set, and whether
 the plugin side was cleaned up.
 
@@ -17,14 +17,14 @@ on 2026-08-20 around 12:20 host time.
 Names and ids differ in this fleet, and both nodes had to be resolved from the
 audit log because their records are gone:
 
-- `[cd]-OHNO-aca-NAT` is node id `node_eewaewf267gp45wo`, deleted
+- `[team-a]-PROBE-aca-NAT` is node id `node_samplef2samplef2`, deleted
   2026-08-20T03:46:50.344Z by `user_admin`, correlation `req_wgvdpilf3nludyqb`,
   audit event `audit_4mwttxxdmuni5wm5` at WAL seq 444120.
-- `[cd]-nmcloud-tw-hinet-nat` is node id `nmcloud-tw`, deleted
+- `[team-a]-panel-tw-cable-nat` is node id `panel-tw`, deleted
   2026-08-20T03:47:46.663Z by `user_admin`, correlation `req_3kbbgtaz7okcwqs7`,
   audit event `audit_ujj34fhcgjxqpwle` at WAL seq 444268.
 
-The short id `nmcloud-tw` is a substring of its own display name and of several
+The short id `panel-tw` is a substring of its own display name and of several
 unrelated strings, so every count below for that node was verified by
 classifying each hit rather than by counting matches.
 
@@ -56,8 +56,8 @@ Live state on the HK host, read-only:
 
 - `/opt/lattice/server/compose/data/state.json`, the authoritative JSON store,
   swept twice: once for both node ids as keys and as substrings of any string
-  value at any depth, once for the node names and their fragments (`ohno`,
-  `nmcloud`, `hinet`, `aca-nat`), and then a third structured pass resolving
+  value at any depth, once for the node names and their fragments (`probe`,
+  `panel`, `cable`, `aca-nat`), and then a third structured pass resolving
   every node-keyed map and every node-valued field against the 33 surviving ids.
 - `/opt/lattice/server/compose/data/state-hot.db`, the 354 MB bolt sidecar.
   This mattered: `jsonPersistStateFrom` blanks `kv`, `static`, `proxy_users`,
@@ -86,7 +86,7 @@ should make:
 - `GET /api/kv` for the live KV view, to confirm the bolt findings below match
   what the server currently serves.
 - The sub-store UI subscription list, specifically the `cdcd-self-host`
-  subscription and the `merge-cd-openjobs` collection, to confirm the stale
+  subscription and the `merge-ta-workshop` collection, to confirm the stale
   proxy entries render to a client.
 - The vpn-core lines view and `nodes/list`.
 - The netguard bindings and zones views.
@@ -166,7 +166,7 @@ independently.
 Both `node.delete` events recorded `decision: allow` and a complete cascade
 report. Counters as recorded:
 
-| counter | OHNO | nmcloud |
+| counter | PROBE | panel |
 | --- | --- | --- |
 | tasks_deleted | 3 | 26 |
 | tasks_stripped | 1 | 1 |
@@ -212,11 +212,11 @@ just these two nodes:
 The single exception, and the only orphan reference of any kind in the entire
 core state:
 
-**Task `task_uo4kywjqyxvkqvbs` still carries `target_leases` entries for both
+**Task `task_samplen2samplen2` still carries `target_leases` entries for both
 deleted nodes.** It is a `failed` 25-target task created 2026-07-04T09:20:03Z.
 Its `targets` array correctly no longer lists either node (this is the
 `tasks_stripped: 1` on both delete reports), but
-`target_leases["node_eewaewf267gp45wo"]` and `target_leases["nmcloud-tw"]` are
+`target_leases["node_samplef2samplef2"]` and `target_leases["panel-tw"]` are
 still present, each holding a `lease_id` and a `started_at`.
 
 Cause: step 1 rewrites `Task.Targets` and never touches `Task.TargetLeases`,
@@ -309,17 +309,17 @@ operator-imported subscription, id `imported-cdcd-self-host`, name
 YAML still defines five proxies belonging to the two deleted nodes, with live
 hostnames, ports and credentials:
 
-- `ohno-aca-nat-HOME_vless`, `ohno-aca.nat.roobli.org:49701`
-- `ohno-aca-nat-HOME_hy2`, `ohno-aca.nat.roobli.org:49702`
-- `mkcloud-iplc->ohno-aca-nat-HOME_vless`, `beijing.aliyun.roobli.org:34104`
-- `nmcloud-tw-Hinet-nat_vless`, `tw-hinet-std.nmcloud.roobli.org:17897`
-- `mkcloud-iplc->nmcloud-tw-Hinet-nat_vless`, `beijing.aliyun.roobli.org:34106`
+- `probe-aca-nat-HOME_vless`, `probe-aca.nat.example.org:49701`
+- `probe-aca-nat-HOME_hy2`, `probe-aca.nat.example.org:49702`
+- `portal-iplc->probe-aca-nat-HOME_vless`, `beijing.apps.example.org:34104`
+- `panel-tw-Cable-nat_vless`, `tw-cable-std.panel.example.org:17897`
+- `portal-iplc->panel-tw-Cable-nat_vless`, `beijing.apps.example.org:34106`
 
 Each appears twice in the record because it keeps both the working `content` and
 the `origin.raw` copy of the imported text. None of the five is referenced by a
 proxy-group inside that document, but the subscription is a member of the
-collection `imported-col-merge-cd-openjobs` (`merge-cd-openjobs`, whose
-`members` are `imported-cdcd-self-host` and `imported-openjobs-host`), so the
+collection `imported-col-merge-ta-workshop` (`merge-ta-workshop`, whose
+`members` are `imported-cdcd-self-host` and `imported-workshop-host`), so the
 entries propagate to anything fetching that collection.
 
 This is not a cascade bug. The content is operator-authored static text and node
@@ -338,20 +338,20 @@ manifest naming either node.
 Remediation is an operator edit, not a code change: remove those five proxy
 blocks from the `cdcd-self-host` subscription content. Doing so also revokes the
 two dead nodes' credentials from every client still fetching
-`merge-cd-openjobs`.
+`merge-ta-workshop`.
 
 ## Audit residue, which is correct
 
 For completeness, since it dominates any raw scan. In `state-hot.db`,
-`node_eewaewf267gp45wo` occurs 9492 times and every single occurrence is an
-audit event (9380 of them `singbox.discover.report`). `nmcloud-tw` occurs 11070
+`node_samplef2samplef2` occurs 9492 times and every single occurrence is an
+audit event (9380 of them `singbox.discover.report`). `panel-tw` occurs 11070
 times, of which 11066 are audit events and 4 are the sub-store record above.
 This is the append-only WAL doing its job and is not residue.
 
 ## Findings, none applied
 
 1. `Task.TargetLeases` and `Task.RerunOfNodeID` are not cleaned by cascade step
-   1. Live residue confirmed on `task_uo4kywjqyxvkqvbs` for both nodes. Fix is
+   1. Live residue confirmed on `task_samplen2samplen2` for both nodes. Fix is
    in `internal/store/cascade.go` step 1, plus two report counters.
 2. Cascade steps 10 and 11 delete `ProxyProfiles[nodeID]` and
    `ProxyUsage[nodeID]` from memory only. `DeleteNode` persists through

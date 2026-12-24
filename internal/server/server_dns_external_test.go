@@ -49,7 +49,7 @@ const externalDNSBody = `{
 	"name":"operator dnsproxy",
 	"node_id":"n1",
 	"engine":"external",
-	"hostname":"dns.roobli.org",
+	"hostname":"dns.example.org",
 	"exposure":"public",
 	"cert_not_after":"2026-11-17T00:00:00Z",
 	"listeners":[
@@ -213,10 +213,10 @@ func TestExternalDNSDeploymentRejectsPublishingIntent(t *testing.T) {
 	seedNodeListeners(t, st, "n1", dnsproxyListeners())
 
 	cases := map[string]string{
-		"no listeners": `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.roobli.org"}`,
+		"no listeners": `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.example.org"}`,
 		"no hostname":  `{"name":"x","node_id":"n1","engine":"external","listeners":[{"protocol":"tcp","port":53}]}`,
-		"credential":   `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.roobli.org","cf_api_token":"tok","listeners":[{"protocol":"tcp","port":53}]}`,
-		"bad protocol": `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.roobli.org","listeners":[{"protocol":"sctp","port":53}]}`,
+		"credential":   `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.example.org","cf_api_token":"tok","listeners":[{"protocol":"tcp","port":53}]}`,
+		"bad protocol": `{"name":"x","node_id":"n1","engine":"external","hostname":"dns.example.org","listeners":[{"protocol":"sctp","port":53}]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

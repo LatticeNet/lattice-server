@@ -275,7 +275,7 @@ func TestSingBoxProbeTaskResultAcceptsRuntimeFallbackList(t *testing.T) {
 	}
 	stdout := singBoxProbeListMarker + `
 ERROR: unknown flag --addr; use sing-box help
-{"ok":true,"count":1,"nodes":[{"name":"VLESS-REALITY-31001.json","protocol":"vless","network":"reality","address":"64.186.227.5","port":"31001","sni":"www.cloudflare.com","host":"::"}]}
+{"ok":true,"count":1,"nodes":[{"name":"VLESS-REALITY-31001.json","protocol":"vless","network":"reality","address":"192.0.2.117","port":"31001","sni":"www.cloudflare.com","host":"::"}]}
 ` + singBoxProbeProvisionMarker + `
 ERROR: unknown flag --addr; use sing-box help
 {"version":"1.13.12"}

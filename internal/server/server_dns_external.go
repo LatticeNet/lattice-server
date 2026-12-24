@@ -14,7 +14,7 @@ import (
 )
 
 // An external DNS engine is a resolver the operator runs and Lattice only
-// observes (the first is dnsproxy on the malibu host, which the operator uses
+// observes (the first is dnsproxy on the harbor host, which the operator uses
 // from everywhere and must not be disturbed). The record names the node, the
 // hostname, the listener set the engine owns and the certificate expiry the
 // operator typed in. Nothing is ever rendered, applied or published for it:

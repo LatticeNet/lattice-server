@@ -94,7 +94,7 @@ func armScript(art Artifacts) (string, error) {
 	// add a port; it must never take one away. The drop-in this package
 	// replaces can itself carry a Port, so removing the old file removes that
 	// listener, and every keyword check would still pass because none of them
-	// looks at ports. That is exactly what happened on gomami-hkg on
+	// looks at ports. That is exactly what happened on gate-hkg on
 	// 2026-08-29: the migration off 60-lattice-guard.conf dropped tcp/58394,
 	// the operator's only path in, and the apply reported success.
 	b.WriteString("SSHGUARD_PORTS_BEFORE=$(\"$SSHD\" -T 2>/dev/null | awk '$1==\"port\"{print $2}' | sort -u | tr '\\n' ' ')\n\n")

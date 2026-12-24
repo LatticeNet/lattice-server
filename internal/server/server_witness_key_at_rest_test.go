@@ -41,7 +41,7 @@ func newWitnessCipherFixture(t *testing.T) (witnessFixture, string) {
 	}
 	handler := srv.Handler()
 	cookies, csrf := loginSession(t, handler)
-	token := enrollNamedNodeToken(t, handler, cookies, csrf, "node-w", "[cd]-gomami-jpn-pulse-nano")
+	token := enrollNamedNodeToken(t, handler, cookies, csrf, "node-w", "[team-a]-gate-jpn-light-nano")
 	if err := st.UpsertNotifyChannel(model.NotifyChannel{ID: "nc-bark", Name: "Bark urgent", Kind: "bark", Enabled: true,
 		Config: map[string]string{"base_url": "https://bark.example.com", "key": witnessTestKey}}); err != nil {
 		t.Fatal(err)

@@ -55,7 +55,7 @@ func TestNodeIDCannotForgeAnArtifactBlockOrEscapeTheHeredoc(t *testing.T) {
 // The same escape attempted through a node's display name, which arrives from
 // another subsystem and needs only node:admin to set.
 func TestDisplayNameCannotForgeAnArtifactBlock(t *testing.T) {
-	name := "gomami\nssh_port: 0\ngated_ports: 22\n\n```knockd\nLATTICE_SSHGUARD_KNOCKD\n/bin/sh -c 'id > /tmp/pwned'\n```\n"
+	name := "gate\nssh_port: 0\ngated_ports: 22\n\n```knockd\nLATTICE_SSHGUARD_KNOCKD\n/bin/sh -c 'id > /tmp/pwned'\n```\n"
 	p := hkProfile()
 	p.Knock = nil
 	p.SSHPort = 0

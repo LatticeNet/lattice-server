@@ -1882,7 +1882,7 @@ func agentUpdateLeasePreflight(source string) string {
 // source explicit.
 //
 // The total was 300 s, which left half the task's own budget unused and failed
-// every node too slow to finish inside it. xuezhang-jp fetches at about 34 KiB/s
+// every node too slow to finish inside it. worker-jp fetches at about 34 KiB/s
 // from both github.com and the control plane, so a 13 MiB agent needs roughly
 // 385 s and died at 300 s having pulled 10 MiB, from the control-plane source
 // as well as the upstream one. It is not an egress problem, it is an uplink.
@@ -1900,7 +1900,7 @@ func agentUpdateLeasePreflight(source string) string {
 // cannot fit in 600 s. So the 480 s is a budget for the download as a whole:
 // the control-plane attempt runs exactly as before, and the fallback gets what
 // that attempt left. The failure the fallback exists for is a connect timeout
-// (2026-10-04, a gomami node whose agent reaches the control plane through a
+// (2026-10-04, a gate node whose agent reaches the control plane through a
 // relay the task cannot use), which spends 20 s and leaves 460 s, more than
 // the slowest uplink on the fleet needs. The source walk of a plan made now
 // (agentUpdateWalkStep) divides the same budget between its sources instead.

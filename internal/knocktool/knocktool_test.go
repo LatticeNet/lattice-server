@@ -124,7 +124,7 @@ func TestCheckBaseURLRefusesWhatAShellWouldInterpret(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
-		"https://lattice.roobli.org",
+		"https://lattice.example.org",
 		"https://lattice.example.com/",
 		"https://example.com:8443/lattice",
 	} {

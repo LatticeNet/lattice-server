@@ -248,7 +248,7 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughProviderEdge(t *testing.T) {
 	srv := newLinesTestServer(t)
 	for _, n := range []model.Node{
 		{ID: "hub", Name: "Hub", PublicIP: "203.0.113.5"},
-		{ID: "nat", Name: "NAT exit", PublicIP: "47.148.209.221"},
+		{ID: "nat", Name: "NAT exit", PublicIP: "192.0.2.121"},
 	} {
 		if err := srv.store.UpsertNode(n); err != nil {
 			t.Fatal(err)
@@ -260,7 +260,7 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughProviderEdge(t *testing.T) {
 			NodeID: "hub", At: srv.now(), Status: "ok",
 			Nodes: []model.SingBoxNode{
 				{Name: "hub-out", Protocol: "vless", Network: "tcp", Address: "203.0.113.5", Port: "443",
-					OutboundRef: "to-nat", OutboundServer: "nat-us-28tz.aproxy.top", OutboundPort: "27944", OutboundType: "vless"},
+					OutboundRef: "to-nat", OutboundServer: "nat-us-28tz.example.net", OutboundPort: "27944", OutboundType: "vless"},
 			},
 		},
 		"nat": {
@@ -268,9 +268,9 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughProviderEdge(t *testing.T) {
 			// Listens on 22918; the provider forwards 27944 from its own edge
 			// hostname, and the node declares both.
 			Network:      "nat",
-			ProviderEdge: "nat-us-28tz.aproxy.top",
+			ProviderEdge: "nat-us-28tz.example.net",
 			Nodes: []model.SingBoxNode{
-				{Name: "nat-in", Protocol: "vless", Network: "tcp", Address: "frontier.nat.example.org", Port: "22918", PublicPort: "27944"},
+				{Name: "nat-in", Protocol: "vless", Network: "tcp", Address: "fiber.nat.example.org", Port: "22918", PublicPort: "27944"},
 			},
 		},
 	}
@@ -291,7 +291,7 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughProviderEdge(t *testing.T) {
 	if hub == nil || exit == nil {
 		t.Fatalf("expected both lines: %+v", groups)
 	}
-	if exit.ProviderEdge != "nat-us-28tz.aproxy.top" {
+	if exit.ProviderEdge != "nat-us-28tz.example.net" {
 		t.Fatalf("provider edge must reach the read model, got %q", exit.ProviderEdge)
 	}
 	if len(hub.JumpEdges) != 1 || hub.JumpEdges[0] != exit.LineHashID {
@@ -306,7 +306,7 @@ func TestProviderEdgeIndexDoesNotStealADirectEndpoint(t *testing.T) {
 	for _, n := range []model.Node{
 		{ID: "hub", Name: "Hub", PublicIP: "203.0.113.5"},
 		{ID: "direct", Name: "Direct", PublicIP: "198.51.100.9"},
-		{ID: "nat", Name: "NAT", PublicIP: "47.148.209.221"},
+		{ID: "nat", Name: "NAT", PublicIP: "192.0.2.121"},
 	} {
 		if err := srv.store.UpsertNode(n); err != nil {
 			t.Fatal(err)
@@ -361,13 +361,13 @@ func TestProviderEdgeIndexDoesNotStealADirectEndpoint(t *testing.T) {
 
 // A relay can name a node by a DDNS record the node itself never reports: the
 // node knows only its bare address, while the record exists because Lattice
-// publishes it. Two real relays pointed at att.aaitr.roobli.org and
-// eb-wee.dmit.roobli.org and resolved to nothing for exactly that reason.
+// publishes it. Two real relays pointed at dsl.cache.example.org and
+// lb-two.door.example.org and resolved to nothing for exactly that reason.
 func TestBuildLineGroupsResolvesJumpEdgesThroughDDNSRecord(t *testing.T) {
 	srv := newLinesTestServer(t)
 	for _, n := range []model.Node{
 		{ID: "hub", Name: "Hub", PublicIP: "203.0.113.5"},
-		{ID: "exit", Name: "Exit", PublicIP: "108.195.128.236"},
+		{ID: "exit", Name: "Exit", PublicIP: "192.0.2.106"},
 	} {
 		if err := srv.store.UpsertNode(n); err != nil {
 			t.Fatal(err)
@@ -375,7 +375,7 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughDDNSRecord(t *testing.T) {
 	}
 	if err := srv.store.UpsertDDNSProfile(model.DDNSProfile{
 		ID: "ddns_exit", Name: "exit", NodeID: "exit", Provider: "cloudflare",
-		Domains: []string{"att.aaitr.roobli.org"}, EnableIPv4: true,
+		Domains: []string{"dsl.cache.example.org"}, EnableIPv4: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -385,14 +385,14 @@ func TestBuildLineGroupsResolvesJumpEdgesThroughDDNSRecord(t *testing.T) {
 			NodeID: "hub", At: srv.now(), Status: "ok",
 			Nodes: []model.SingBoxNode{
 				{Name: "hub-out", Protocol: "vless", Network: "tcp", Address: "203.0.113.5", Port: "443",
-					OutboundRef: "to-exit", OutboundServer: "att.aaitr.roobli.org", OutboundPort: "57289", OutboundType: "vless"},
+					OutboundRef: "to-exit", OutboundServer: "dsl.cache.example.org", OutboundPort: "57289", OutboundType: "vless"},
 			},
 		},
 		// Reports only its bare address; the record name is Lattice's to know.
 		"exit": {
 			NodeID: "exit", At: srv.now(), Status: "ok",
 			Nodes: []model.SingBoxNode{
-				{Name: "exit-in", Protocol: "vless", Network: "tcp", Address: "108.195.128.236", Port: "57289"},
+				{Name: "exit-in", Protocol: "vless", Network: "tcp", Address: "192.0.2.106", Port: "57289"},
 			},
 		},
 	}

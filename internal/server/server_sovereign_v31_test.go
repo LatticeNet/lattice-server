@@ -15,7 +15,7 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 
 	yes := true
 	if err := st.UpsertNode(model.Node{
-		ID:            "node_btgyr2awchlfref7",
+		ID:            "node_sampled2sampled2",
 		Name:          "epyc-tokyo",
 		DisplayName:   "EPYC Tokyo",
 		Online:        true,
@@ -41,7 +41,7 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 	}
 
 	// 1. Node assessment GET & POST interval customization
-	res := doJSON(t, handler, http.MethodPost, "/api/nodes/assessment", `{"node_id":"node_btgyr2awchlfref7","interval_hours":12}`, cookies, csrf)
+	res := doJSON(t, handler, http.MethodPost, "/api/nodes/assessment", `{"node_id":"node_sampled2sampled2","interval_hours":12}`, cookies, csrf)
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("assessment post failed: %d", res.StatusCode)
@@ -55,7 +55,7 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 	}
 
 	// 2. Free billing mode creates a valid zero-cost profile and increments free_count
-	mpRes := doJSON(t, handler, http.MethodPost, "/api/machines", `{"node_id":"node_btgyr2awchlfref7","vendor":"Self-Owned","billing_mode":"free"}`, cookies, csrf)
+	mpRes := doJSON(t, handler, http.MethodPost, "/api/machines", `{"node_id":"node_sampled2sampled2","vendor":"Self-Owned","billing_mode":"free"}`, cookies, csrf)
 	defer mpRes.Body.Close()
 	if mpRes.StatusCode != http.StatusOK {
 		t.Fatalf("create free machine profile failed: %d", mpRes.StatusCode)
@@ -70,9 +70,9 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 
 	// 3. Adopt live host systemd workload non-disruptively
 	adoptRes := doJSON(t, handler, http.MethodPost, "/api/cloud/adopt", `{
-		"node_id":"node_btgyr2awchlfref7",
+		"node_id":"node_sampled2sampled2",
 		"service_unit_name":"dnsproxy-server.service",
-		"name":"Malibu DoH/DoT Resolver",
+		"name":"Harbor DoH/DoT Resolver",
 		"kind":"systemd",
 		"listen_port":8443,
 		"listen_proto":"tcp"
@@ -83,7 +83,7 @@ func TestNodeAssessmentAndFreeBillingModeAndWorkloadAdopt(t *testing.T) {
 	}
 	var adopted model.WorkloadUnit
 	_ = json.NewDecoder(adoptRes.Body).Decode(&adopted)
-	if adopted.Origin != model.WorkloadOriginAdopted || adopted.ServiceUnitName != "dnsproxy-server.service" || adopted.Placement.NodeID != "node_btgyr2awchlfref7" {
+	if adopted.Origin != model.WorkloadOriginAdopted || adopted.ServiceUnitName != "dnsproxy-server.service" || adopted.Placement.NodeID != "node_sampled2sampled2" {
 		t.Fatalf("unexpected adopted workload: %+v", adopted)
 	}
 	_ = time.Now()
@@ -95,13 +95,13 @@ func TestMultiExitRelayJumpEdgesAndOutboundFallbackUsage(t *testing.T) {
 	st := srv.store
 
 	for _, n := range []model.Node{
-		{ID: "relay-hub", Name: "[Metix]-DMIT-3", PublicIP: "154.21.95.189", Online: true, LastSeen: now},
-		{ID: "exit-sg", Name: "zoro-sg", PublicIP: "61.13.236.35", Online: true, LastSeen: now},
+		{ID: "relay-hub", Name: "[Team-B]-DOOR-3", PublicIP: "192.0.2.128", Online: true, LastSeen: now},
+		{ID: "exit-sg", Name: "voice-sg", PublicIP: "192.0.2.104", Online: true, LastSeen: now},
 		{
-			ID: "exit-nat", Name: "xz-can-nat", PublicIP: "142.189.151.83", Online: true, LastSeen: now,
+			ID: "exit-nat", Name: "wk-can-nat", PublicIP: "192.0.2.122", Online: true, LastSeen: now,
 			Reachability: &model.NodeReachability{
 				Mode:        model.ReachabilityNATPortMapped,
-				IngressHost: "oldyyz03451.vgrapi.xyz",
+				IngressHost: "old01234.example.net",
 				PortForwardings: []model.PortForwardingRule{
 					{ID: "pf_vless", Protocol: "tcp", ExternalPort: 51737, InternalPort: 10584, Purpose: "proxy_inbound"},
 				},
@@ -119,23 +119,23 @@ func TestMultiExitRelayJumpEdgesAndOutboundFallbackUsage(t *testing.T) {
 			NodeID: "relay-hub", At: now, Status: "ok",
 			Nodes: []model.SingBoxNode{{
 				Name: "zz-manual-hy2-salamander.json", Protocol: "hysteria2", Port: "37443",
-				OutboundRef: "out-sg", OutboundServer: "61.13.236.35", OutboundPort: "54101",
+				OutboundRef: "out-sg", OutboundServer: "192.0.2.104", OutboundPort: "54101",
 				Metadata: map[string]string{
 					"inbound_tags":       `["HY2-SALAMANDER-37443","LOCAL-SOCKS-FOR-XRAY"]`,
-					"downstream_targets": `[{"tag":"out-sg","server":"61.13.236.35","server_port":54101},{"tag":"out-can","server":"oldyyz03451.vgrapi.xyz","server_port":51737}]`,
+					"downstream_targets": `[{"tag":"out-sg","server":"192.0.2.104","server_port":54101},{"tag":"out-can","server":"old01234.example.net","server_port":51737}]`,
 				},
 			}},
 		},
 		"exit-sg": {
 			NodeID: "exit-sg", At: now, Status: "ok",
 			Nodes: []model.SingBoxNode{{
-				Name: "vless-reality-exit", Protocol: "vless", Address: "61.13.236.35", Port: "54101", OutboundRef: "direct",
+				Name: "vless-reality-exit", Protocol: "vless", Address: "192.0.2.104", Port: "54101", OutboundRef: "direct",
 			}},
 		},
 		"exit-nat": {
 			NodeID: "exit-nat", At: now, Status: "ok",
 			Nodes: []model.SingBoxNode{{
-				Name: "vless-reality-exit", Protocol: "vless", Address: "142.189.151.83", Port: "10584", OutboundRef: "direct",
+				Name: "vless-reality-exit", Protocol: "vless", Address: "192.0.2.122", Port: "10584", OutboundRef: "direct",
 			}},
 		},
 	}

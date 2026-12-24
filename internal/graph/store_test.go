@@ -30,26 +30,26 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 	ctx := context.Background()
 
 	batch := model.FactBatch{
-		NodeID:    "node-gomami-jp",
+		NodeID:    "node-gate-jp",
 		Collector: "sockmem",
 		Schema:    model.GraphSchemaV1,
 		Hash:      "h1-abc",
 		TTLSec:    120,
 		Entities: []model.GraphEntity{
 			{
-				ID:     "listener:node-gomami-jp/udp/37443",
+				ID:     "listener:node-gate-jp/udp/37443",
 				Kind:   "listener",
 				Name:   "sing-box :37443",
-				Scope:  "metix",
+				Scope:  "team-b",
 				Labels: map[string]string{"proto": "udp"},
 			},
 		},
 		Edges: []model.GraphEdge{
-			{From: "listener:node-gomami-jp/udp/37443", To: "node:node-gomami-jp", Rel: "runs_on"},
+			{From: "listener:node-gate-jp/udp/37443", To: "node:node-gate-jp", Rel: "runs_on"},
 		},
 		Facts: []model.GraphFact{
 			{
-				Entity: "listener:node-gomami-jp/udp/37443",
+				Entity: "listener:node-gate-jp/udp/37443",
 				Key:    "socket.skmem",
 				Value:  json.RawMessage(`{"rb":16777216,"tb":16777216,"drops":0}`),
 				TTLSec: 120,
@@ -78,7 +78,7 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 
 	// 3. Hash-only keepalive on matching hash succeeds; on unknown hash requests full resend.
 	ackKA, err := st.IngestFactBatch(ctx, model.FactBatch{
-		NodeID:    "node-gomami-jp",
+		NodeID:    "node-gate-jp",
 		Collector: "sockmem",
 		Schema:    model.GraphSchemaV1,
 		Hash:      "h1-abc",
@@ -89,7 +89,7 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 		t.Fatalf("unexpected keepalive ack: %+v err=%v", ackKA, err)
 	}
 	ackMiss, err := st.IngestFactBatch(ctx, model.FactBatch{
-		NodeID:    "node-gomami-jp",
+		NodeID:    "node-gate-jp",
 		Collector: "sockmem",
 		Schema:    model.GraphSchemaV1,
 		Hash:      "different-hash",
@@ -100,14 +100,14 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 	}
 
 	// 4. Fresh read returns status=fresh and the value.
-	facts, err := st.QueryFacts(ctx, "listener:node-gomami-jp/udp/37443", "socket.skmem", 10)
+	facts, err := st.QueryFacts(ctx, "listener:node-gate-jp/udp/37443", "socket.skmem", 10)
 	if err != nil || len(facts) != 1 || facts[0].Status != StatusFresh || len(facts[0].Value) == 0 {
 		t.Fatalf("expected fresh fact, got %+v err=%v", facts, err)
 	}
 
 	// 5. After TTL expires, fact reads as status=unknown with empty Value (never false green).
 	now = now.Add(180 * time.Second)
-	expiredFacts, err := st.QueryFacts(ctx, "listener:node-gomami-jp/udp/37443", "socket.skmem", 10)
+	expiredFacts, err := st.QueryFacts(ctx, "listener:node-gate-jp/udp/37443", "socket.skmem", 10)
 	if err != nil || len(expiredFacts) != 1 {
 		t.Fatalf("expired query: %+v err=%v", expiredFacts, err)
 	}
@@ -119,7 +119,7 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 	badKeyBatch := batch
 	badKeyBatch.Hash = "h2-badkey"
 	badKeyBatch.Facts = []model.GraphFact{
-		{Entity: "node:node-gomami-jp", Key: "secret.raw_token", Value: json.RawMessage(`"leaked"`)},
+		{Entity: "node:node-gate-jp", Key: "secret.raw_token", Value: json.RawMessage(`"leaked"`)},
 	}
 	if _, err := st.IngestFactBatch(ctx, badKeyBatch); err == nil {
 		t.Fatal("expected unregistered fact key to be rejected")
@@ -128,7 +128,7 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 	badRelBatch := batch
 	badRelBatch.Hash = "h3-badrel"
 	badRelBatch.Edges = []model.GraphEdge{
-		{From: "node:node-gomami-jp", To: "listener:node-gomami-jp/udp/37443", Rel: "invented_edge_type"},
+		{From: "node:node-gate-jp", To: "listener:node-gate-jp/udp/37443", Rel: "invented_edge_type"},
 	}
 	if _, err := st.IngestFactBatch(ctx, badRelBatch); err == nil {
 		t.Fatal("expected unregistered relation to be rejected")
@@ -152,7 +152,7 @@ func TestIngestIdempotencyHashSkipTTLExpiryAndAllowlist(t *testing.T) {
 	agentDeclared := batch
 	agentDeclared.Hash = "h6-declared"
 	agentDeclared.Entities = []model.GraphEntity{{
-		ID:       "listener:node-gomami-jp/udp/37443",
+		ID:       "listener:node-gate-jp/udp/37443",
 		Kind:     "listener",
 		Declared: json.RawMessage(`{"owner":"spoof"}`),
 	}}
@@ -320,7 +320,7 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 		Schema:    model.GraphSchemaV1,
 		Hash:      "h-http-1",
 		TTLSec:    60,
-		Entities:  []model.GraphEntity{{ID: "node:node-a", Kind: "node", Name: "Node A", Scope: "cd"}},
+		Entities:  []model.GraphEntity{{ID: "node:node-a", Kind: "node", Name: "Node A", Scope: "team-a"}},
 		Facts:     []model.GraphFact{{Entity: "node:node-a", Key: "kernel.net_counters", Value: json.RawMessage(`{"udp_sndbuf_errors":0}`)}},
 	})
 
@@ -341,7 +341,7 @@ func TestHTTPRegisterEndpoints(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", recOK.Code, recOK.Body.String())
 	}
 
-	reqEnt := httptest.NewRequest(http.MethodGet, "/api/graph/entities?scope=cd", nil)
+	reqEnt := httptest.NewRequest(http.MethodGet, "/api/graph/entities?scope=team-a", nil)
 	recEnt := httptest.NewRecorder()
 	mux.ServeHTTP(recEnt, reqEnt)
 	if recEnt.Code != http.StatusOK {

@@ -42,7 +42,7 @@ func newWitnessFixture(t *testing.T, publicURL string) witnessFixture {
 	}
 	handler := srv.Handler()
 	cookies, csrf := loginSession(t, handler)
-	token := enrollNamedNodeToken(t, handler, cookies, csrf, "node-w", "[cd]-gomami-jpn-pulse-nano")
+	token := enrollNamedNodeToken(t, handler, cookies, csrf, "node-w", "[team-a]-gate-jpn-light-nano")
 	if err := st.UpsertNotifyChannel(model.NotifyChannel{ID: "nc-bark", Name: "Bark urgent", Kind: "bark", Enabled: true,
 		Config: map[string]string{"base_url": "https://bark.example.com", "key": witnessTestKey}}); err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func TestWitnessPlanShowsConfigAndUnitButNeverTheKey(t *testing.T) {
 // which refuses unknown fields: exactly these keys, with the defaults the
 // agent would also apply.
 func TestWitnessConfigMatchesTheAgentContract(t *testing.T) {
-	doc, err := witnessConfigFromRequest(witnessPlanRequest{BarkURL: "http://127.0.0.1:7001/"}, "pulse-nano", witnessTestPublic+"/readyz")
+	doc, err := witnessConfigFromRequest(witnessPlanRequest{BarkURL: "http://127.0.0.1:7001/"}, "light-nano", witnessTestPublic+"/readyz")
 	if err != nil {
 		t.Fatal(err)
 	}

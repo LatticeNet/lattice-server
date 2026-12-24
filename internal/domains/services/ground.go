@@ -359,8 +359,8 @@ func (l Listener) takes(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return host.IsUnspecified() || host == netip.IPv6Loopback() || host == netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	}
-	// A listener on :: takes IPv4 as well unless the program says otherwise.
-	return host == addr || host.IsUnspecified() && (host.Is6() || addr.Is4()) || addr.IsUnspecified() && host.IsLoopback()
+	// "[::]" is a listener for IPv6 alone, as in accepts.
+	return host == addr || host.Is4() == addr.Is4() && (host.IsUnspecified() || addr.IsUnspecified() && host.IsLoopback())
 }
 
 // gap is why the lists of a machine do not prove that something is not on it, or

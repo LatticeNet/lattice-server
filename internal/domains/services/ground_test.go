@@ -128,3 +128,25 @@ func TestEveryRuleOnTheWayHasToNameTheHost(t *testing.T) {
 		t.Errorf("a without an inner rule = %+v", got)
 	}
 }
+
+func TestATunnelReachesListenersOfItsAddressFamily(t *testing.T) {
+	const yes, no = "app.service", "nowhere nobody_listens"
+	for _, c := range []struct{ ports, localhost, v4, v6, any4, any6 string }{
+		{`"tcp/*:7500"`, yes, yes, yes, yes, yes},
+		{`"tcp/0.0.0.0:7500"`, yes, yes, no, yes, no},
+		{`"tcp/[::]:7500"`, yes, no, yes, no, yes},
+		{`"tcp/0.0.0.0:7500","tcp/[::]:7500"`, yes, yes, yes, yes, yes},
+		{`"tcp/127.0.0.1:7500"`, yes, yes, no, yes, no},
+		{`"tcp/[::1]:7500"`, yes, no, yes, no, yes},
+		{`"tcp/[::ffff:127.0.0.1]:7500"`, yes, yes, no, yes, no},
+		{`"tcp/10.0.0.5:7500"`, no, no, no, no, no},
+	} {
+		g := oneHost{units: []string{"app.service"}, ports: map[string]string{"app.service": c.ports}}.ground(t)
+		for to, want := range map[string]string{"": c.localhost, "127.0.0.1": c.v4, "::1": c.v6, "0.0.0.0": c.any4, "::": c.any6} {
+			addr, _ := netip.ParseAddr(to)
+			if got := ends(g.At("n", addr, 7500, "a.example.org", Hop{})); got != want {
+				t.Errorf("%s for %q: %q, want %q", c.ports, to, got, want)
+			}
+		}
+	}
+}

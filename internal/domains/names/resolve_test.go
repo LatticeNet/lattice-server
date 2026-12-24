@@ -461,14 +461,14 @@ func TestAccessBeforeAName(t *testing.T) {
 			`{"state":"app","app":"App","host":"app.example.org","decisions":["allow"],"paths":["app.example.org/api"]}`},
 		{"a public path", []map[string]any{with(app("App", nil, "allow"), "destinations", overrides)},
 			`{"state":"app","app":"App","host":"app.example.org","decisions":["allow"],"paths":["app.example.org/health"]}`},
-		{"the older list of hosts", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": "x.example.org", "self_hosted_domains": []string{"y.example.org", name}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
-		{"the oldest field", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": name}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
+		{"the older list of hosts", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": "x.example.org", "self_hosted_domains": []string{"y.example.org", name}, "policies": []any{}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
+		{"the oldest field", []map[string]any{{"id": "1", "name": "Old", "type": "self_hosted", "domain": name, "policies": []any{}}}, `{"state":"app","app":"Old","host":"app.example.org"}`},
 		{"destinations count before both", []map[string]any{with(app("App", []string{"z.example.org"}), "self_hosted_domains", []string{name})}, `{"state":"none"}`},
 		{"a bookmark", []map[string]any{{"id": "1", "type": "bookmark", "domain": name}}, `{"state":"none"}`},
 		{"an app for Workers", []map[string]any{with(app("W", nil, "allow"), "destinations", []map[string]any{{"type": "all_workers"}})}, `{"state":"not_known","reason":"worker_app"}`},
 		{"a private network", []map[string]any{with(app("P", nil, "allow"), "destinations", []map[string]any{{"type": "private", "cidr": "10.0.0.0/8"}})}, `{"state":"none"}`},
 		{"an unknown destination", []map[string]any{with(app("N", nil, "allow"), "destinations", []map[string]any{{"type": "new"}})}, `{"state":"not_known","reason":"app_unclear"}`},
-		{"an unknown type", []map[string]any{{"id": "1", "type": "new", "domain": name}}, `{"state":"not_known","reason":"app_unclear"}`},
+		{"an unknown type", []map[string]any{{"id": "1", "type": "new", "domain": name, "policies": []any{}}}, `{"state":"not_known","reason":"app_unclear"}`},
 	} {
 		f := newFleet(t, "example.org")
 		f.proxied("A", name, "203.0.113.10")
@@ -499,7 +499,7 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	f.record("CNAME", "chain.example.org", name)
 	f.proxied("A", "*.wild.example.org", "203.0.113.10")
 	f.fake.Configure(func(c *cffake.Setup) {
-		c.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": "one.wild.example.org"})
+		c.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": "one.wild.example.org", "policies": []any{}})
 	})
 	f.run()
 	check(f, name, services.Access{State: AccessNone})

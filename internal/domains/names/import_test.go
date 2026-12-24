@@ -685,3 +685,19 @@ func TestAListWithFewerItemsThanItSaysIsCut(t *testing.T) {
 		}
 	}
 }
+
+func TestAnApplicationWithoutItsPoliciesFailsThePart(t *testing.T) {
+	f := newFixture(t, "example.org")
+	for _, c := range []struct{ apps, status string }{
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org"}`, PartFailed},
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org","policies":null}`, PartFailed},
+		{`{"id":"1","type":"self_hosted","domain":"www.example.org","policies":[]}`, PartOK},
+		{`{"id":"1","type":"warp"},{"id":"2","type":"bookmark","domain":"www.example.org"}`, PartOK}, // they stand before no host
+	} {
+		f.fake.Fault("/accounts/acc1/access/apps", cffake.Fault{Status: 200, Body: fmt.Sprintf(`{"success":true,"result":[%s],"result_info":{"total_count":%d}}`, c.apps, strings.Count(c.apps, `"id"`))})
+		f.run()
+		if p := f.part("access"); p.Status != c.status || c.status == PartFailed && p.Message != "the answer lacks the policies of an application" {
+			t.Errorf("%s: %+v", c.apps, p)
+		}
+	}
+}

@@ -358,7 +358,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 			} `json:"overrides"`
 		} `json:"destinations"`
 		SelfHosted []string `json:"self_hosted_domains"`
-		Policies   []struct {
+		Policies   *[]struct {
 			Decision string `json:"decision"`
 		} `json:"policies"`
 	}
@@ -380,6 +380,10 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 		}
 		if slices.Contains(otherApps, r.Type) {
 			continue
+		}
+		if r.Policies == nil {
+			// One of them can let everybody through.
+			return nil, false, lacking("the policies of an application")
 		}
 		app := App{Name: r.Name, Unclear: !slices.Contains(guardingApps, r.Type)}
 		for _, d := range r.Destinations {
@@ -409,7 +413,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 				app.Hosts = []string{appHost(r.Domain)}
 			}
 		}
-		for _, p := range r.Policies {
+		for _, p := range *r.Policies {
 			if p.Decision == "" {
 				return nil, false, lacking("the decision of a policy")
 			}

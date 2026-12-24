@@ -202,14 +202,19 @@ func (s *Server) handleServiceIndex(w http.ResponseWriter, r *http.Request, p pr
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
+	cut := false
 	list, err := services.Index(r.Context(), s.serviceHost(), func(nodeID string) bool {
 		return rbac.Allows(p.Principal, "node:read", nodeID)
-	}, s.earlierUses(), s.indexNames(r, p))
+	}, s.earlierUses(), s.indexNames(r, p, &cut))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"as_of": s.now().UTC(), "services": list})
+	answer := map[string]any{"as_of": s.now().UTC(), "services": list}
+	if cut {
+		answer["cut"] = true
+	}
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // addServiceMachines adds the machines whose sing-box lines lead to the lines of

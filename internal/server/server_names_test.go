@@ -336,16 +336,26 @@ func TestAGapInTheListsOfAMachineComesFirst(t *testing.T) {
 	})
 }
 
-func TestThePageBeyondTheLimitOfWaysDoesNotDenyItsName(t *testing.T) {
+func TestBeyondTheLimitOfWaysNoNameIsDenied(t *testing.T) {
 	f := newNamesFixture(t)
 	f.record("A", "push.example.org", "203.0.113.10", false)
 	for i := range 50 {
 		f.record("A", "aa.example.org", fmt.Sprintf("192.0.2.%d", i+1), false)
 	}
+	f.read()
+	var whole map[string]any
+	if f.get("/api/services/index", &whole); whole["cut"] != nil || whole["services"] == nil {
+		t.Errorf("an index with every name has cut = %v", whole["cut"])
+	}
 	for i := range 420 {
 		f.record("CNAME", fmt.Sprintf("c%d.example.org", i), "aa.example.org", false)
 	}
 	f.read()
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	var index struct{ Cut bool }
+	if f.get("/api/services/index", &index); !index.Cut {
+		t.Error("the index does not say that it lacks names")
+	}
 	page, raw := f.page(pageBark)
 	checkSections(t, pageBark, raw)
 	if p := page.ReachedBy.Paths; len(p) != 1 || p[0].Hops[1].Reason != "unfollowed" || *page.ReachedBy.Names != services.NotKnown("unfollowed") {

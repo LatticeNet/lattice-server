@@ -138,10 +138,11 @@ func (r *Row) hideTunnel() {
 	}
 }
 
-// Ending lists the names that end at each service of the machines in where.
-func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) map[string][]string {
+// Ending lists the names that end at each service of the machines in where. It
+// reports false when there are more ways than it follows, so that names can lack.
+func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) bool) (map[string][]string, bool) {
 	out := map[string][]string{}
-	r.All(func(ways []Way) bool {
+	whole := r.All(func(ways []Way) bool {
 		for _, w := range ways {
 			if w.End != "" || !where(w.NodeID) {
 				continue
@@ -157,7 +158,7 @@ func (r *Resolver) Ending(ground *services.Ground, where func(nodeID string) boo
 	for id := range out {
 		slices.Sort(out[id])
 	}
-	return out
+	return out, whole
 }
 
 // Page is the page of one service, on the machine NodeID.

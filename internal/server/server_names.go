@@ -218,8 +218,9 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 }
 
 // indexNames finds the names that end at the services of a search index. It is nil
-// for a caller that may not read names, and while there are none.
-func (s *Server) indexNames(r *http.Request, p principal) func(*services.Ground) (map[string][]string, error) {
+// for a caller that may not read names, and while there are none. It sets cut when
+// the limit of an answer leaves names out.
+func (s *Server) indexNames(r *http.Request, p principal, cut *bool) func(*services.Ground) (map[string][]string, error) {
 	res := s.names.Resolver()
 	if !rbac.Allows(p.Principal, scopeNames, "") || res.Status().ReadAt == nil {
 		return nil
@@ -228,6 +229,8 @@ func (s *Server) indexNames(r *http.Request, p principal) func(*services.Ground)
 		if err := s.connect(r, res, ground, ""); err != nil {
 			return nil, err
 		}
-		return res.Ending(ground, func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) }), nil
+		ending, whole := res.Ending(ground, func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) })
+		*cut = !whole
+		return ending, nil
 	}
 }

@@ -158,11 +158,11 @@ func (w *Watch) Evaluate(in Input) Outcome {
 	for i, inc := range in.Active {
 		switch inc.Kind {
 		case KindServiceFailed, KindServiceCrashLoop, KindControlLost, KindCertRenewalFailing:
-			open[subjectIDOf(inc)] = &in.Active[i]
+			open[SubjectIDOf(inc)] = &in.Active[i]
 		case KindLedgerDrift:
-			signed.drift[subjectIDOf(inc)] = &in.Active[i]
+			signed.drift[SubjectIDOf(inc)] = &in.Active[i]
 		case KindExposureUnexpected:
-			signed.exposure[subjectIDOf(inc)] = &in.Active[i]
+			signed.exposure[SubjectIDOf(inc)] = &in.Active[i]
 		}
 	}
 	out := Outcome{Cores: coreStates(l)}
@@ -259,10 +259,10 @@ func (o *Outcome) add(p *Problem, e *Ending) {
 	}
 }
 
-// subjectIDOf rebuilds the entity id from the incident's key. The record has it
+// SubjectIDOf rebuilds the entity id from the incident's key. The record has it
 // too, but an older server that rewrites the record drops the fields it does not
 // know, and keeps the key.
-func subjectIDOf(inc store.Incident) string {
+func SubjectIDOf(inc store.Incident) string {
 	kind := map[string]string{KindControlLost: controlEntityKind, KindCertRenewalFailing: services.CertEntityKind}[inc.Kind]
 	return cmp.Or(kind, services.EntityKind) + ":" + strings.TrimPrefix(inc.Key, inc.Kind+"/")
 }

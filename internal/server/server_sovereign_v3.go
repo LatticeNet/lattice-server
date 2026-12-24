@@ -824,7 +824,7 @@ func (s *Server) handleNodeIdentity(w http.ResponseWriter, r *http.Request, p pr
 		Scope:    "node:admin",
 		Decision: "allow",
 	})
-	writeJSON(w, http.StatusOK, s.toNodeView(updated))
+	writeJSON(w, http.StatusOK, s.toNodeView(p, updated))
 }
 
 // --- Wave 1: BlastRadiusGuard & ChangeSet Transaction Engine ---

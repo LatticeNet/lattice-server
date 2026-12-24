@@ -128,7 +128,7 @@ func (s *Server) handleAcceptAgentLevel(w http.ResponseWriter, r *http.Request, 
 	}
 	s.recordPrincipalAudit(p, model.AuditEvent{ID: id.New("audit"), NodeID: node.ID, Action: "node.agent_level.accept", Scope: "node:admin", Decision: "allow",
 		Metadata: map[string]string{"level": node.AgentLevel, "withheld": strings.Join(accepted.Withheld, ",")}})
-	writeJSON(w, http.StatusOK, s.toNodeView(node))
+	writeJSON(w, http.StatusOK, s.toNodeView(p, node))
 }
 
 // evaluateAgentLevels opens policy.changed for a node that withholds more than

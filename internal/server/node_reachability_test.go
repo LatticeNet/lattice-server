@@ -81,7 +81,7 @@ func TestFreshlyEnrolledNodeViewSaysNeverRatherThanOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := srv.toNodeView(model.Node{ID: "n1", Name: "just-enrolled", CreatedAt: time.Now().UTC()})
+	view := srv.toNodeView(beaconAdmin(), model.Node{ID: "n1", Name: "just-enrolled", CreatedAt: time.Now().UTC()})
 	if view.Reachability != ReachabilityNever {
 		t.Fatalf("a node that has never beaten reports %q", view.Reachability)
 	}

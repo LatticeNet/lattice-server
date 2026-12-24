@@ -2800,7 +2800,15 @@ type agentRuntimeConfig struct {
 	ReportedAt            time.Time `json:"reported_at,omitzero"`
 }
 
-func (s *Server) toNodeView(n model.Node) nodeView {
+// toNodeView is the node as p may see it: its groups need group:read and what an
+// operator noted about where it comes from needs inventory:read.
+func (s *Server) toNodeView(p principal, n model.Node) nodeView {
+	if !rbac.Allows(p.Principal, "group:read", n.ID) {
+		n.GroupIDs = nil
+	}
+	if !rbac.Allows(p.Principal, "inventory:read", n.ID) {
+		n.Inventory = nil
+	}
 	now := s.now()
 	st := s.nodeStatusFor(n, now)
 	assess := computeNodeAssessment(n, now)
@@ -3077,7 +3085,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request, p principal
 	for _, n := range nodes {
 		if rbac.Allows(p.Principal, "node:read", n.ID) {
 			n.GroupIDs = groups.GroupIDsForNode(n.ID, resolvedGroups)
-			views = append(views, s.toNodeView(n))
+			views = append(views, s.toNodeView(p, n))
 		}
 	}
 	writeJSON(w, http.StatusOK, views)

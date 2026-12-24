@@ -279,7 +279,7 @@ func TestNodeViewsCarryOneStatusOnTheWire(t *testing.T) {
 		if !ok {
 			t.Fatalf("node %s vanished", id)
 		}
-		got := decode(srv.toNodeView(node))
+		got := decode(srv.toNodeView(beaconAdmin(), node))
 		if got.Status != w.status {
 			t.Fatalf("%s: status = %q, want %q (%s)", id, got.Status, w.status, got.StatusReason)
 		}
@@ -298,7 +298,7 @@ func TestNodeViewsCarryOneStatusOnTheWire(t *testing.T) {
 			t.Fatalf("%s: geo view says %q, nodes view says %q", id, geo.Status, got.Status)
 		}
 	}
-	if got := decode(srv.toNodeView(mustNode(t, st, "degraded"))); !strings.Contains(got.StatusReason, "7 restarts") {
+	if got := decode(srv.toNodeView(beaconAdmin(), mustNode(t, st, "degraded"))); !strings.Contains(got.StatusReason, "7 restarts") {
 		t.Fatalf("degraded reason does not carry the evidence: %q", got.StatusReason)
 	}
 }

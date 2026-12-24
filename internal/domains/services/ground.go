@@ -204,8 +204,11 @@ func (p Path) first(hops int) string {
 }
 
 // Names lists the names that the fronts of the machines answer for.
-func (g *Ground) Names() (out []string) {
-	for _, at := range g.nodes {
+func (g *Ground) Names(may ...func(nodeID string) bool) (out []string) {
+	for id, at := range g.nodes {
+		if len(may) > 0 && may[0] != nil && !may[0](id) {
+			continue
+		}
 		for _, p := range at.paths {
 			if p.Name != "" {
 				out = append(out, p.Name)
@@ -529,6 +532,8 @@ func matches(name, host string) bool {
 	switch {
 	case name == "" || host == "":
 		return false
+	case name == "*":
+		return true
 	case strings.HasPrefix(name, "*."):
 		return strings.HasSuffix(host, name[1:])
 	case strings.HasPrefix(name, "."):

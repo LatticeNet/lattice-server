@@ -162,6 +162,9 @@ func (n *neighbours) enter(l link) bool {
 		n.books[l.book()] = b
 	}
 	name := hostName(l.name)
+	if name == "*" && n.rows[l.from] != nil && n.rows[l.from].Kind == kindCloudflared {
+		name = ""
+	}
 	if b.whole {
 		key := enteredKey{l.rel, name, l.to, l.port, l.udp}
 		if l.away != nil {

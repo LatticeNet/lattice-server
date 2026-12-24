@@ -172,7 +172,7 @@ func (s *Server) handleNamesRead(w http.ResponseWriter, r *http.Request, p princ
 
 // connect lets the resolver follow tunnels: it needs to know which machines run
 // cloudflared, also those that are not in ground.
-func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground) error {
+func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.Ground, may ...func(nodeID string) bool) error {
 	var more *services.Ground
 	if missing := slices.DeleteFunc(res.Connectors(), ground.Has); len(missing) > 0 {
 		var err error
@@ -187,7 +187,7 @@ func (s *Server) connect(r *http.Request, res *names.Resolver, ground *services.
 		return more.Cloudflared(nodeID)
 	}, func(nodeID, tunnelID string) bool {
 		return ground.TunnelFile(nodeID, tunnelID) || more.TunnelFile(nodeID, tunnelID)
-	}, ground.Names())
+	}, ground.Names(may...))
 	return nil
 }
 
@@ -227,11 +227,12 @@ func (s *Server) addServiceNames(r *http.Request, p principal, node model.Node, 
 		if err := s.widen(r, res, item.Ground); err != nil {
 			return err
 		}
-		if err := s.connect(r, res, item.Ground); err != nil {
+		may := func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }
+		if err := s.connect(r, res, item.Ground, may); err != nil {
 			return err
 		}
 		paths, more := res.OnPage(names.Page{NodeID: node.ID, Service: item.Service.ID, Paths: item.ReachedBy.Paths, Ground: item.Ground, Confined: principalHasNodeRestriction(p),
-			May: func(nodeID string) bool { return rbac.Allows(p.Principal, "node:read", nodeID) }})
+			May: may})
 		item.ReachedBy.SetPaths(paths)
 		gap = cmp.Or(gap, more)
 	}
@@ -250,10 +251,11 @@ func (s *Server) indexNames(r *http.Request, p principal, cut *bool) func(*servi
 		return nil
 	}
 	return func(ground *services.Ground) (map[string][]string, error) {
-		if err := s.connect(r, res, ground); err != nil {
+		may := func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) }
+		if err := s.connect(r, res, ground, may); err != nil {
 			return nil, err
 		}
-		ending, whole := res.Ending(ground, func(nodeID string) bool { return ground.Has(nodeID) && rbac.Allows(p.Principal, scopeNames, nodeID) })
+		ending, whole := res.Ending(ground, may)
 		*cut = !whole
 		return ending, nil
 	}

@@ -35,7 +35,7 @@ func namesFleet(tb testing.TB) *Server {
 		tunnels = append(tunnels, t)
 	}
 	for i := range 500 {
-		apps = append(apps, map[string]any{"name": "app", "type": "self_hosted", "domain": fmt.Sprintf("h%d.example.org", i*7), "policies": []map[string]any{{"decision": "allow"}}})
+		apps = append(apps, map[string]any{"id": fmt.Sprint(i), "name": "app", "type": "self_hosted", "domain": fmt.Sprintf("h%d.example.org", i*7), "policies": []map[string]any{{"decision": "allow"}}})
 	}
 	fake.Configure(func(c *cffake.Setup) { c.SetTunnels(tunnels...); c.SetApps("acc1", apps...) })
 	for z, zone := range []string{"example.org", "example.net"} {

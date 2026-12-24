@@ -658,3 +658,30 @@ func machine(id, label string, addresses ...string) Machine {
 	}
 	return m
 }
+
+func TestAListWithFewerItemsThanItSaysIsCut(t *testing.T) {
+	zone := `{"id":"zone1","name":"example.org","status":"active","account":{"id":"acc1"}}`
+	saas := `{"id":"a","type":"saas"}`
+	for _, c := range []struct{ path, part, items string }{
+		{"/zones", "zones", ""}, {"/zones", "zones", zone + "," + zone + "," + zone},
+		{"/accounts/acc1/access/apps", "access", ""}, {"/accounts/acc1/access/apps", "access", saas + "," + saas + "," + saas},
+	} {
+		f := newFleet(t, "example.org")
+		f.proxied("A", "www.example.org", "203.0.113.10")
+		f.record("CNAME", "blog.example.org", "pages.example.com")
+		f.run()
+		f.fake.Fault(c.path, cffake.Fault{Status: 200, Body: `{"success":true,"result":[` + c.items + `],"result_info":{"total_count":3}}`})
+		f.run()
+		if p := f.part(c.part); p.Status != PartCut || f.shown().Status != ImportPartial {
+			t.Errorf("%s of %q = %+v", c.part, c.items, p)
+		}
+		if c.part == "access" {
+			ways, _ := f.resolver().Name("www.example.org")
+			if a := f.resolver().Access(ways[0]); a.State != EndNotKnown || a.Reason != ReasonPartCut {
+				t.Errorf("access = %+v", a)
+			}
+		} else if c.items != "" {
+			f.leads("blog.example.org", "not_known part_cut |")
+		}
+	}
+}

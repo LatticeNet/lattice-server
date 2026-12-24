@@ -104,7 +104,7 @@ func TestANameLeadsThroughNginxToItsService(t *testing.T) {
 	f := newNamesFixture(t)
 	f.record("A", "push.example.org", "203.0.113.10", true)
 	f.fake.Configure(func(c *cffake.Setup) {
-		c.SetApps("acc1", map[string]any{"name": "Push", "type": "self_hosted", "domain": "push.example.org", "policies": []map[string]any{{"decision": "allow"}}})
+		c.SetApps("acc1", map[string]any{"id": "1", "name": "Push", "type": "self_hosted", "domain": "push.example.org", "policies": []map[string]any{{"decision": "allow"}}})
 	})
 	f.read()
 	got := f.names()

@@ -499,7 +499,7 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	f.record("CNAME", "chain.example.org", name)
 	f.proxied("A", "*.wild.example.org", "203.0.113.10")
 	f.fake.Configure(func(c *cffake.Setup) {
-		c.SetApps("acc1", map[string]any{"type": "self_hosted", "domain": "one.wild.example.org"})
+		c.SetApps("acc1", map[string]any{"id": "1", "type": "self_hosted", "domain": "one.wild.example.org"})
 	})
 	f.run()
 	check(f, name, services.Access{State: AccessNone})
@@ -516,8 +516,8 @@ func TestAccessIsNoneOnlyFromAWholeList(t *testing.T) {
 	check(f, name, unknown(ReasonPermission))
 	f.fake.Fault("/accounts/acc1/access/apps", cffake.Fault{})
 	many := []map[string]any{}
-	for range maxApps + 1 {
-		many = append(many, map[string]any{"type": "bookmark"})
+	for i := range maxApps + 1 {
+		many = append(many, map[string]any{"id": fmt.Sprint(i), "type": "bookmark"})
 	}
 	f.fake.Configure(func(c *cffake.Setup) { c.SetApps("acc1", many...) })
 	f.run()

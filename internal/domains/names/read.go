@@ -94,7 +94,7 @@ func readZones(ctx context.Context, c *client) ([]Zone, bool, *callError) {
 			ID string `json:"id"`
 		} `json:"account"`
 	}
-	rows, _, cut, fail := list[row](ctx, c, "/zones", nil, 50, maxZones)
+	rows, total, cut, fail := list[row](ctx, c, "/zones", nil, 50, maxZones)
 	if fail != nil {
 		return nil, false, fail
 	}
@@ -109,7 +109,7 @@ func readZones(ctx context.Context, c *client) ([]Zone, bool, *callError) {
 		}
 	}
 	slices.SortFunc(out, func(a, b Zone) int { return cmp.Compare(a.Name, b.Name) })
-	return out, cut, nil
+	return out, cut || len(out) < total, nil
 }
 
 func readRecords(ctx context.Context, c *client, z *Zone, limit int) ([]Record, bool, *callError) {
@@ -362,12 +362,19 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 			Decision string `json:"decision"`
 		} `json:"policies"`
 	}
-	rows, _, cut, fail := list[row](ctx, c, base+"/access/apps", nil, 100, maxApps)
+	rows, total, cut, fail := list[row](ctx, c, base+"/access/apps", nil, 100, maxApps)
 	if fail != nil {
 		return nil, false, fail
 	}
-	out := []App{}
+	out, seen := []App{}, map[string]bool{}
 	for _, r := range rows {
+		if r.ID == "" {
+			return nil, false, lacking("the id of an application")
+		}
+		if seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
 		if r.Type == "" {
 			return nil, false, lacking("the type of an application")
 		}
@@ -412,7 +419,7 @@ func readApps(ctx context.Context, c *client, base string) ([]App, bool, *callEr
 		}
 		out = append(out, app)
 	}
-	return out, cut, nil
+	return out, cut || len(seen) < total, nil
 }
 
 // appHost writes the host and path an application protects without a scheme. A

@@ -692,3 +692,30 @@ func TestWithoutNodeReadNothingNamesATunnel(t *testing.T) {
 		}
 	}
 }
+
+// A name that arrives at the machine and that no rule names can be a further name of
+// any block of nginx.
+func TestANameWithoutARuleCanLeadToAnyServiceBehindNginx(t *testing.T) {
+	f := newNamesFixture(t)
+	f.record("A", "push.example.org", "203.0.113.10", false)
+	f.read()
+	section := func(id string) services.Section {
+		t.Helper()
+		page, _ := f.page(id)
+		return *page.ReachedBy.Names
+	}
+	ok, open := services.Section{State: "ok"}, services.NotKnown("unfollowed")
+	f.cookies, f.csrf = loginSession(t, f.handler)
+	if got := section(pageBark); got != ok {
+		t.Errorf("with its own name alone = %+v", got)
+	}
+	f.record("A", "edge.example.org", "203.0.113.10", false)
+	f.read()
+	f.leads("edge.example.org", "machine no_rule")
+	// realm forwards to the notes whatever the name is, and nginx does not.
+	for id, want := range map[string]services.Section{pageBark: open, pageNginx: open, pageSSH: ok, pageUser: ok, pageShop: ok} {
+		if got := section(id); got != want {
+			t.Errorf("names of %s = %+v, want %+v", id, got, want)
+		}
+	}
+}

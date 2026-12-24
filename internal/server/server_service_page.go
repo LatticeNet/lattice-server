@@ -181,6 +181,7 @@ func (s *Server) handleServiceItem(w http.ResponseWriter, r *http.Request, p pri
 		return
 	}
 	s.addServiceMachines(p, node, &item)
+	s.addServiceUsage(&item.Service)
 	item.ReachedBy.Forwards = serviceForwards(node, &item.Service)
 	item.ReachedBy.Settle()
 	item.Reaches.Settle()

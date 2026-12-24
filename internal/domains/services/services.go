@@ -131,6 +131,9 @@ type Service struct {
 	Proposed       *Proposal `json:"proposed,omitempty"`
 	ObservedHash   string    `json:"observed_hash,omitempty"`
 
+	// Usage is what the service used in the last five minutes, when its agent says.
+	Usage *Usage `json:"usage,omitempty"`
+
 	// Provides is what the machine loses without the service, in words.
 	Provides string `json:"-"`
 	// Oneshot is a unit that runs a job and ends.
@@ -154,6 +157,14 @@ type Service struct {
 	// of the tunnel in the file of cloudflared.
 	whole  bool
 	tunnel string
+}
+
+// Usage is one reading of what a service uses.
+type Usage struct {
+	CPUPercent float64   `json:"cpu_percent"` // 100 is one core
+	MemBytes   uint64    `json:"mem_bytes"`   // without the page cache, with swap
+	IOBps      float64   `json:"io_bps,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 type Link struct {

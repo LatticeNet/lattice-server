@@ -116,6 +116,10 @@ func TestSelfMonitorRecordsBeatsAsNodeHistory(t *testing.T) {
 	if g := got[seriesNodeMem].Gauge; g.Avg() != 25 {
 		t.Fatalf("mem = %v%%, want 25", g.Avg())
 	}
+	// An agent that does not say what programs hold sends what is in use.
+	if g := got[seriesNodeMemAnonSwap].Gauge; g.Avg() != 250 {
+		t.Fatalf("mem_anon_swap = %v, want 250", g.Avg())
+	}
 	if g := got[seriesNodeDisk].Gauge; g.Avg() != 25 {
 		t.Fatalf("disk = %v%%, want 25", g.Avg())
 	}
@@ -137,7 +141,7 @@ func TestSelfMonitorRecordsBeatsAsNodeHistory(t *testing.T) {
 	if err := json.NewDecoder(res2.Body).Decode(&view); err != nil {
 		t.Fatal(err)
 	}
-	if view.Tier != "1m" || len(view.Series) != 7 {
+	if view.Tier != "1m" || len(view.Series) != 8 {
 		t.Fatalf("history view = %+v", view)
 	}
 	for _, s := range view.Series {
@@ -149,8 +153,8 @@ func TestSelfMonitorRecordsBeatsAsNodeHistory(t *testing.T) {
 	// Deleting the node takes its history with it.
 	del := doJSON(t, f.handler, http.MethodPost, "/api/nodes/delete", `{"node_id":"`+nodeID+`"}`, cookies, csrf)
 	summary := decodeNodeDeleteSummary(t, del)
-	if summary.MetricsSeriesPurged != 7 {
-		t.Fatalf("metrics_series_purged = %d, want 7", summary.MetricsSeriesPurged)
+	if summary.MetricsSeriesPurged != 8 {
+		t.Fatalf("metrics_series_purged = %d, want 8", summary.MetricsSeriesPurged)
 	}
 	owners, err := f.db.Owners()
 	if err != nil {
@@ -274,6 +278,8 @@ func TestSelfMonitorPrunesGoneOwners(t *testing.T) {
 		gauge("plugin/recent-gone", "process.cpu"),
 		gauge("node/kept-node", "cpu"),
 		gauge("node/deleted-node", "cpu"),
+		gauge("svc/kept-node", "systemd/a.service#cpu"),
+		gauge("svc/deleted-node", "systemd/a.service#cpu"),
 		gauge("cp", "proc.heap"),
 	}); err != nil {
 		t.Fatal(err)
@@ -287,7 +293,7 @@ func TestSelfMonitorPrunesGoneOwners(t *testing.T) {
 	for _, o := range owners {
 		names = append(names, o.Owner)
 	}
-	want := []string{"cp", "node/kept-node", "plugin/recent-gone"}
+	want := []string{"cp", "node/kept-node", "plugin/recent-gone", "svc/kept-node"}
 	if fmt.Sprint(names) != fmt.Sprint(want) {
 		t.Fatalf("owners after prune = %v, want %v (a deleted node goes at once, a plugin after 30 days unloaded)", names, want)
 	}

@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +50,8 @@ const (
 	selfMonOwnerStore        = "cp.store"
 	selfMonOwnerPluginPrefix = "plugin/"
 	selfMonOwnerNodePrefix   = "node/"
+	// selfMonOwnerServicePrefix is one owner per node for all of its services.
+	selfMonOwnerServicePrefix = "svc/"
 
 	selfMonSampleEvery = 10 * time.Second
 	selfMonFlushEvery  = time.Minute
@@ -86,6 +91,22 @@ const (
 	seriesNodeRx      = "net_rx"
 	seriesNodeTx      = "net_tx"
 	seriesNodeBeatGap = "beat_gap"
+	// seriesNodeMemAnonSwap is what programs hold, in memory or swapped out.
+	seriesNodeMemAnonSwap = "mem_anon_swap"
+
+	// What the kernel of a node counted in the five minutes before a report.
+	seriesKnetPrefix          = "knet."
+	seriesKnetUDPInErr        = seriesKnetPrefix + "udp_in_err"
+	seriesKnetUDPRcvbufErr    = seriesKnetPrefix + "udp_rcvbuf_err"
+	seriesKnetUDPSndbufErr    = seriesKnetPrefix + "udp_sndbuf_err"
+	seriesKnetTCPRetrans      = seriesKnetPrefix + "tcp_retrans"
+	seriesKnetListenOverflows = seriesKnetPrefix + "listen_overflows"
+	seriesKnetListenDrops     = seriesKnetPrefix + "listen_drops"
+
+	// A series of a service is its key on the node and one of these.
+	seriesServiceCPU = "#cpu"
+	seriesServiceMem = "#mem"
+	seriesServiceIO  = "#io"
 
 	// A plugin owner's process series, beside its method (event) series.
 	seriesPluginProcessCPU = "process.cpu"
@@ -99,8 +120,22 @@ func selfMonUnit(owner, name string) string {
 		return "bytes"
 	case owner == selfMonOwnerHTTP || owner == selfMonOwnerStore || strings.HasPrefix(owner, selfMonOwnerPluginPrefix):
 		return "seconds"
+	case strings.HasPrefix(owner, selfMonOwnerServicePrefix):
+		switch {
+		case strings.HasSuffix(name, seriesServiceCPU):
+			return "percent"
+		case strings.HasSuffix(name, seriesServiceMem):
+			return "bytes"
+		case strings.HasSuffix(name, seriesServiceIO):
+			return "bytes_per_second"
+		}
 	case strings.HasPrefix(owner, selfMonOwnerNodePrefix):
+		if strings.HasPrefix(name, seriesKnetPrefix) {
+			return "count"
+		}
 		switch name {
+		case seriesNodeMemAnonSwap:
+			return "bytes"
 		case seriesNodeCPU, seriesNodeMem, seriesNodeDisk:
 			return "percent"
 		case seriesNodeLoad1:
@@ -130,6 +165,22 @@ func selfMonUnit(owner, name string) string {
 type gaugeKey struct {
 	owner string
 	name  string
+}
+
+const (
+	// maxUsageServices is how many services of one report are kept.
+	maxUsageServices = 64
+	// maxUsageKeyBytes bounds the key of a service in a report.
+	maxUsageKeyBytes = 160
+	// usageShownFor is how long the last reading of a service is shown beside it.
+	// Agents send one every five minutes.
+	usageShownFor = 15 * time.Minute
+)
+
+// usageReading is the last report about what one service uses.
+type usageReading struct {
+	model.ServiceUsageSample
+	at time.Time // when it arrived
 }
 
 // selfSample is one reading of the process and the host. A field whose Have
@@ -177,6 +228,7 @@ type selfMonitor struct {
 	mu        sync.Mutex
 	gauges    map[gaugeKey]*metricsdb.Gauge
 	lastBeat  map[string]time.Time
+	usage     map[string]map[string]usageReading // by node and key of the service
 	latest    selfSample
 	cpuPrev   float64
 	cpuPrevAt time.Time
@@ -212,6 +264,7 @@ func newSelfMonitor(opts SelfMonitorOptions, logger *log.Logger, now func() time
 		startedAt:    now(),
 		gauges:       map[gaugeKey]*metricsdb.Gauge{},
 		lastBeat:     map[string]time.Time{},
+		usage:        map[string]map[string]usageReading{},
 		fileSizes:    map[string]int64{},
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
@@ -250,7 +303,12 @@ func (m *selfMonitor) observeBeat(nodeID string, metrics model.Metrics, now time
 	}
 	m.observeLocked(owner, seriesNodeCPU, metrics.CPUPercent)
 	if metrics.MemoryTotal > 0 {
-		m.observeLocked(owner, seriesNodeMem, 100*float64(metrics.MemoryUsed)/float64(metrics.MemoryTotal))
+		held := metrics.MemoryAnonSwap
+		if held == 0 {
+			held = metrics.MemoryUsed
+		}
+		m.observeLocked(owner, seriesNodeMem, min(100, 100*float64(held)/float64(metrics.MemoryTotal)))
+		m.observeLocked(owner, seriesNodeMemAnonSwap, float64(held))
 	}
 	if metrics.DiskTotal > 0 {
 		m.observeLocked(owner, seriesNodeDisk, 100*float64(metrics.DiskUsed)/float64(metrics.DiskTotal))
@@ -258,6 +316,52 @@ func (m *selfMonitor) observeBeat(nodeID string, metrics model.Metrics, now time
 	m.observeLocked(owner, seriesNodeLoad1, metrics.Load1)
 	m.observeLocked(owner, seriesNodeRx, metrics.NetRxSpeed)
 	m.observeLocked(owner, seriesNodeTx, metrics.NetTxSpeed)
+}
+
+// observeUsage records a five-minute report of a node received at now. The caller
+// has left out what the node withholds and what is not well formed.
+func (m *selfMonitor) observeUsage(nodeID string, kernel *model.KernelNetUsage, services []model.ServiceUsageSample, now time.Time) {
+	if m == nil || nodeID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if kernel != nil {
+		owner := selfMonOwnerNodePrefix + nodeID
+		m.observeLocked(owner, seriesKnetUDPInErr, float64(kernel.UDPInErrors))
+		m.observeLocked(owner, seriesKnetUDPRcvbufErr, float64(kernel.UDPRcvbufErrors))
+		m.observeLocked(owner, seriesKnetUDPSndbufErr, float64(kernel.UDPSndbufErrors))
+		m.observeLocked(owner, seriesKnetTCPRetrans, float64(kernel.TCPRetransSegs))
+		m.observeLocked(owner, seriesKnetListenOverflows, float64(kernel.ListenOverflows))
+		m.observeLocked(owner, seriesKnetListenDrops, float64(kernel.ListenDrops))
+	}
+	last := map[string]usageReading{}
+	for key, u := range m.usage[nodeID] {
+		if now.Sub(u.at) <= usageShownFor {
+			last[key] = u
+		}
+	}
+	owner := selfMonOwnerServicePrefix + nodeID
+	for _, svc := range services[:min(len(services), maxUsageServices)] {
+		m.observeLocked(owner, svc.LocalKey+seriesServiceCPU, svc.CPUPercent)
+		m.observeLocked(owner, svc.LocalKey+seriesServiceMem, float64(svc.MemBytes))
+		if svc.IOBps > 0 {
+			m.observeLocked(owner, svc.LocalKey+seriesServiceIO, svc.IOBps)
+		}
+		last[svc.LocalKey] = usageReading{svc, now}
+	}
+	m.usage[nodeID] = last
+}
+
+// serviceUsage is the last reading of a service, while it is recent.
+func (m *selfMonitor) serviceUsage(nodeID, key string, now time.Time) (usageReading, bool) {
+	if m == nil {
+		return usageReading{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.usage[nodeID][key]
+	return u, ok && now.Sub(u.at) <= usageShownFor
 }
 
 // pauseBeats leaves the time until the node's next observed beat out of its gaps.
@@ -276,16 +380,19 @@ func (m *selfMonitor) forgetNode(nodeID string) (int, error) {
 	if m == nil {
 		return 0, nil
 	}
-	owner := selfMonOwnerNodePrefix + nodeID
+	owner, services := selfMonOwnerNodePrefix+nodeID, selfMonOwnerServicePrefix+nodeID
 	m.mu.Lock()
 	for k := range m.gauges {
-		if k.owner == owner {
+		if k.owner == owner || k.owner == services {
 			delete(m.gauges, k)
 		}
 	}
 	delete(m.lastBeat, nodeID)
+	delete(m.usage, nodeID)
 	m.mu.Unlock()
-	return m.db.DeleteOwner(owner)
+	n, err := m.db.DeleteOwner(owner)
+	more, errServices := m.db.DeleteOwner(services)
+	return n + more, errors.Join(err, errServices)
 }
 
 var selfMonRuntimeSamples = []string{
@@ -513,8 +620,22 @@ func (m *selfMonitor) prune(now time.Time, series bool) {
 			m.logger.Printf("metrics store: dropped %d series with no point left from the catalog", n)
 		}
 	}
+	if m.nodeExists != nil {
+		m.mu.Lock()
+		nodes := slices.Collect(maps.Keys(m.usage))
+		m.mu.Unlock()
+		// nodeExists takes the lock of the store, so not under m.mu.
+		nodes = slices.DeleteFunc(nodes, m.nodeExists)
+		m.mu.Lock()
+		for _, nodeID := range nodes {
+			delete(m.usage, nodeID)
+		}
+		m.mu.Unlock()
+	}
 	gone, err := m.db.PruneOwners(func(owner string, newest time.Time) bool {
 		switch {
+		case strings.HasPrefix(owner, selfMonOwnerServicePrefix):
+			return m.nodeExists != nil && !m.nodeExists(strings.TrimPrefix(owner, selfMonOwnerServicePrefix))
 		case strings.HasPrefix(owner, selfMonOwnerNodePrefix):
 			return m.nodeExists != nil && !m.nodeExists(strings.TrimPrefix(owner, selfMonOwnerNodePrefix))
 		case strings.HasPrefix(owner, selfMonOwnerPluginPrefix):

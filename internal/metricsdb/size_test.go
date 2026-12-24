@@ -13,6 +13,81 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+const (
+	fleetNodes    = 44
+	fleetServices = 500
+)
+
+// usageBatch is what the nodes add every five minutes: the counters of their
+// kernels and the usage of 500 services, a fifth of which do I/O. The first node
+// has as many as one report holds, and all of them do.
+func usageBatch(rng *rand.Rand) []Sample {
+	var out []Sample
+	for n := range fleetNodes {
+		owner := fmt.Sprintf("node/node_%02d", n)
+		for _, name := range []string{"udp_in_err", "udp_rcvbuf_err", "udp_sndbuf_err", "tcp_retrans", "listen_overflows", "listen_drops"} {
+			out = append(out, gauge(owner, "knet."+name, float64(rng.Intn(50))))
+		}
+	}
+	for i := range fleetServices {
+		n, io := 0, true
+		if i >= 64 {
+			n, io = 1+i%(fleetNodes-1), i%5 == 0
+		}
+		owner, key := fmt.Sprintf("svc/node_%02d", n), fmt.Sprintf("systemd/unit-%03d.service", i)
+		out = append(out, gauge(owner, key+"#cpu", rng.Float64()*20), gauge(owner, key+"#mem", rng.Float64()*1e9))
+		if io {
+			out = append(out, gauge(owner, key+"#io", rng.Float64()*1e6))
+		}
+	}
+	return out
+}
+
+// TestUsageFitsTheSeriesCaps: with the usage of the services the fleet stays under
+// half of the series that the store holds, and no owner comes near its own cap.
+func TestUsageFitsTheSeriesCaps(t *testing.T) {
+	c := &clock{t: t0}
+	db, err := Open(t.TempDir()+"/metrics.db", Options{Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.bolt.NoSync = true
+	rng := rand.New(rand.NewSource(1))
+	// 40 minutes, for every route group and method to come up.
+	for i := range 40 {
+		batch := realisticFleetBatch(rng)
+		if i%5 == 0 {
+			batch = append(batch, usageBatch(rng)...)
+		}
+		mustWrite(t, db, t0.Add(time.Duration(i)*time.Minute), batch...)
+	}
+	checkSeriesBudget(t, db)
+}
+
+func checkSeriesBudget(t *testing.T, db *DB) {
+	t.Helper()
+	st, err := db.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Series >= 2000 || st.RefusedSamples != 0 || len(st.RefusedSeries) != 0 {
+		t.Errorf("%d series, %d samples refused: %+v", st.Series, st.RefusedSamples, st.RefusedSeries)
+	}
+	owners, err := db.Owners()
+	if err != nil {
+		t.Fatal(err)
+	}
+	most := 0
+	for _, o := range owners {
+		most = max(most, o.Series)
+	}
+	if most != 192 {
+		t.Errorf("the owner with the most has %d series, want the 192 of 64 services", most)
+	}
+	t.Logf("%d series, at most %d of one owner", st.Series, most)
+}
+
 // realisticFleetBatch is fleetBatch with latencies spread the way they are in
 // production (log-normal, a few failures), so the histograms carry as many
 // non-empty bins as real ones do.
@@ -52,9 +127,9 @@ func realisticFleetBatch(rng *rand.Rand) []Sample {
 			}
 		}
 	}
-	for n := 0; n < 34; n++ {
+	for n := 0; n < fleetNodes; n++ {
 		owner := fmt.Sprintf("node/node_%02d", n)
-		for _, name := range []string{"cpu", "mem", "disk", "load1", "net_rx", "net_tx", "beat_gap"} {
+		for _, name := range []string{"cpu", "mem", "mem_anon_swap", "disk", "load1", "net_rx", "net_tx", "beat_gap"} {
 			out = append(out, gauge(owner, name, rng.Float64()*100, rng.Float64()*100, rng.Float64()*100, rng.Float64()*100))
 		}
 	}
@@ -68,6 +143,9 @@ func realisticFleetBatch(rng *rand.Rand) []Sample {
 // request:
 //
 //	METRICSDB_MEASURE_MINUTES=2880 go test -run TestMeasureFleetFootprint -v ./internal/metricsdb
+//
+// METRICSDB_MEASURE_WITHOUT_USAGE=1 leaves out what POST /api/agent/usage adds, to
+// compare.
 func TestMeasureFleetFootprint(t *testing.T) {
 	minutes, _ := strconv.Atoi(os.Getenv("METRICSDB_MEASURE_MINUTES"))
 	if minutes <= 0 {
@@ -88,7 +166,11 @@ func TestMeasureFleetFootprint(t *testing.T) {
 	var slowest time.Duration
 	var total time.Duration
 	for i := 0; i < minutes; i++ {
-		res, err := db.Write(t0.Add(time.Duration(i)*time.Minute), realisticFleetBatch(rng))
+		batch := realisticFleetBatch(rng)
+		if i%5 == 0 && os.Getenv("METRICSDB_MEASURE_WITHOUT_USAGE") == "" {
+			batch = append(batch, usageBatch(rng)...)
+		}
+		res, err := db.Write(t0.Add(time.Duration(i)*time.Minute), batch)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -105,6 +187,9 @@ func TestMeasureFleetFootprint(t *testing.T) {
 	t.Logf("%d minutes: file %.1f MB, %d series in %d owners, write avg %v max %v (no fsync), live heap %+.1f MB",
 		minutes, float64(st.SizeBytes)/1e6, st.Series, st.Owners, total/time.Duration(minutes), slowest,
 		float64(int64(heapAfter.HeapAlloc)-int64(heapBefore.HeapAlloc))/1e6)
+	if os.Getenv("METRICSDB_MEASURE_WITHOUT_USAGE") == "" {
+		checkSeriesBudget(t, db)
+	}
 	var projected float64
 	if err := db.bolt.View(func(tx *bolt.Tx) error {
 		for _, tier := range db.tiers {

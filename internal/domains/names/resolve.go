@@ -418,7 +418,7 @@ func (r *Resolver) step(w Way, z *Zone, rec Record, passed []string) ([]Way, boo
 		return one(w)
 	}
 	if rec.Type != "CNAME" {
-		return one(r.land(w, rec.Content, at))
+		return one(r.land(w, rec.Content, rec.Proxied && !z.Paused, at))
 	}
 	target := rec.Content
 	if id, ok := strings.CutSuffix(target, tunnelSuffix); ok {
@@ -482,7 +482,7 @@ func (r *Resolver) arrive(w Way, id string, port int, at time.Time) Way {
 }
 
 // land finds the machine with an address.
-func (r *Resolver) land(w Way, content string, at time.Time) Way {
+func (r *Resolver) land(w Way, content string, proxied bool, at time.Time) Way {
 	addr, ok := parseAddr(content)
 	ids := r.byAddr[addr]
 	w.Addr = addr
@@ -497,6 +497,9 @@ func (r *Resolver) land(w Way, content string, at time.Time) Way {
 		w.end(EndNotKnown, services.ReasonNodeSilent) // the machine can still have it
 	case private(addr):
 		w.end(EndNotKnown, ReasonAddressPrivate)
+	case proxied && cloudflareOriginless(addr):
+		w.outside(addr.String(), at)
+		w.end(EndOutside, ReasonHostElsewhere)
 	default:
 		r.leave(&w, addr, at)
 	}

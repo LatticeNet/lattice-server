@@ -6348,6 +6348,23 @@ func (s *Store) DeleteTraceSession(id string) error {
 	return s.Save()
 }
 
+// AddTraceSessionCounters increments a trace session's counters atomically
+// under the store lock if the session still exists. If the session was deleted
+// concurrently, it does nothing and never resurrects the deleted session.
+func (s *Store) AddTraceSessionCounters(id string, lines, records, dropped uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ts, ok := s.state.TraceSessions[id]
+	if !ok {
+		return nil
+	}
+	ts.Lines += lines
+	ts.Records += records
+	ts.Dropped += dropped
+	s.state.TraceSessions[id] = ts
+	return s.Save()
+}
+
 // UpsertNotifyChannel creates or updates a notification channel.
 func (s *Store) UpsertNotifyChannel(c model.NotifyChannel) error {
 	s.mu.Lock()

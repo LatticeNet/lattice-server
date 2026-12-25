@@ -170,6 +170,11 @@ func (s *Server) registerSovereignV3Routes(mux graph.RouteMux) {
 	mux.HandleFunc("/api/wireguard/networks", s.withAuth("", s.handleWGNetworks))
 	mux.HandleFunc("/api/wireguard/external-peers", s.withAuth("", s.handleWGExternalPeers))
 	mux.HandleFunc("/api/wireguard/external-peers/delete", s.withAuth("wireguard:admin", s.handleDeleteWGExternalPeer))
+
+	// Evidence pruning & maintenance: delete finished capture sessions, purge stored raw log lines, and prune debug/historical trace records
+	mux.HandleFunc("/api/trace/sessions/delete", s.withAuth("log:admin", s.handleTraceSessionDelete))
+	mux.HandleFunc("/api/trace/prune", s.withAuth("log:admin", s.handleTracePrune))
+	mux.HandleFunc("/api/logs/sources/purge", s.withAuth("log:admin", s.handlePurgeLogSource))
 }
 
 func (s *Server) requireBreakGlassStepUpAuthority(w http.ResponseWriter, p principal, grantID, action, scope string) bool {

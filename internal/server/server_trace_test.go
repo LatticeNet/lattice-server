@@ -1170,3 +1170,125 @@ func TestShedConnectionsAreAuditedAsAGap(t *testing.T) {
 		t.Fatalf("gap audits by shed count (value is dropped) = %v", seen)
 	}
 }
+
+func TestTraceSessionDeleteAndPruneRecords(t *testing.T) {
+	handler, st, ts := newTraceTestServer(t)
+	traceNode(t, st, "node-a")
+	traceNode(t, st, "node-b")
+	cookies, csrf := loginSession(t, handler)
+
+	now := time.Now().UTC()
+	sessA := model.TraceSession{
+		ID: "trace_a", Name: "debug-a", Level: model.TraceLevelDebug,
+		Filter:    model.TraceFilter{NodeIDs: []string{"node-a"}},
+		StartedAt: now.Add(-10 * time.Minute), ExpiresAt: now.Add(-5 * time.Minute),
+		State: model.TraceSessionStopped,
+	}
+	if err := st.UpsertTraceSession(sessA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.AppendRecords([]model.ConnRecord{
+		{NodeID: "node-a", CoreGeneration: 1, LogID: 1, StartedAt: now.Add(-9 * time.Minute), EndedAt: now.Add(-8 * time.Minute), CloseReason: model.CloseEOF, DstHost: "debug.example.com", SessionIDs: []string{"trace_a"}},
+		{NodeID: "node-a", CoreGeneration: 1, LogID: 2, StartedAt: now.Add(-4 * time.Minute), EndedAt: now.Add(-3 * time.Minute), CloseReason: model.CloseTimeout, DstHost: "keep.example.com"},
+		{NodeID: "node-b", CoreGeneration: 1, LogID: 3, StartedAt: now.Add(-2 * time.Minute), EndedAt: now.Add(-1 * time.Minute), CloseReason: model.CloseEOF, DstHost: "other.example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.AppendLines([]model.TraceLine{
+		{SessionID: "trace_a", NodeID: "node-a", At: now.Add(-9 * time.Minute), Level: "debug", LogID: 1, Message: "line 1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	delRes := doTrace(t, handler, http.MethodPost, "/api/trace/sessions/delete", cookies, csrf, map[string]any{"id": "trace_a"})
+	defer delRes.Body.Close()
+	if delRes.StatusCode != http.StatusOK {
+		t.Fatalf("delete session: %d", delRes.StatusCode)
+	}
+	var delOut struct {
+		OK             bool  `json:"ok"`
+		LinesDeleted   int64 `json:"lines_deleted"`
+		RecordsDeleted int64 `json:"records_deleted"`
+	}
+	if err := json.NewDecoder(delRes.Body).Decode(&delOut); err != nil {
+		t.Fatal(err)
+	}
+	if !delOut.OK || delOut.LinesDeleted != 1 || delOut.RecordsDeleted != 1 {
+		t.Fatalf("unexpected session delete result: %+v", delOut)
+	}
+	if _, ok := st.TraceSession("trace_a"); ok {
+		t.Fatal("session still exists after delete")
+	}
+
+	// Empty prune filter without all:true is rejected.
+	badPrune := doTrace(t, handler, http.MethodPost, "/api/trace/prune", cookies, csrf, map[string]any{})
+	badPrune.Body.Close()
+	if badPrune.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty prune filter answered %d, want 400", badPrune.StatusCode)
+	}
+
+	// all:true combined with filters is rejected.
+	mixedPrune := doTrace(t, handler, http.MethodPost, "/api/trace/prune", cookies, csrf, map[string]any{"all": true, "node_ids": []string{"node-a"}})
+	mixedPrune.Body.Close()
+	if mixedPrune.StatusCode != http.StatusBadRequest {
+		t.Fatalf("all:true with node_ids answered %d, want 400", mixedPrune.StatusCode)
+	}
+
+	// clear_rollups without all, before, or node_ids is rejected.
+	badRollupPrune := doTrace(t, handler, http.MethodPost, "/api/trace/prune", cookies, csrf, map[string]any{"close_reasons": []string{model.CloseTimeout}, "clear_rollups": true})
+	badRollupPrune.Body.Close()
+	if badRollupPrune.StatusCode != http.StatusBadRequest {
+		t.Fatalf("clear_rollups without node/time/all answered %d, want 400", badRollupPrune.StatusCode)
+	}
+
+	// Node-restricted token cannot run fleet-wide prune or delete a session on another node.
+	patA := createPAT(t, handler, cookies, csrf, []string{"log:admin"}, []string{"node-a"})
+	fleetDenied := doBearerJSON(t, handler, http.MethodPost, "/api/trace/prune", `{"all":true}`, patA)
+	fleetDenied.Body.Close()
+	if fleetDenied.StatusCode != http.StatusForbidden {
+		t.Fatalf("confined token fleet prune answered %d, want 403", fleetDenied.StatusCode)
+	}
+	sessB := model.TraceSession{
+		ID: "trace_b", Name: "debug-b", Level: model.TraceLevelDebug,
+		Filter:    model.TraceFilter{NodeIDs: []string{"node-b"}},
+		StartedAt: now.Add(-5 * time.Minute), ExpiresAt: now.Add(-1 * time.Minute),
+		State: model.TraceSessionStopped,
+	}
+	if err := st.UpsertTraceSession(sessB); err != nil {
+		t.Fatal(err)
+	}
+	delDenied := doBearerJSON(t, handler, http.MethodPost, "/api/trace/sessions/delete", `{"id":"trace_b"}`, patA)
+	delDenied.Body.Close()
+	if delDenied.StatusCode != http.StatusForbidden {
+		t.Fatalf("confined token deleting node-b session answered %d, want 403", delDenied.StatusCode)
+	}
+
+	// Targeted prune by node + close_reason removes only the matching record.
+	pruneRes := doTrace(t, handler, http.MethodPost, "/api/trace/prune", cookies, csrf, map[string]any{
+		"node_ids":      []string{"node-a"},
+		"close_reasons": []string{model.CloseTimeout},
+		"clear_rollups": true,
+	})
+	defer pruneRes.Body.Close()
+	if pruneRes.StatusCode != http.StatusOK {
+		t.Fatalf("prune records: %d", pruneRes.StatusCode)
+	}
+	var pruneOut struct {
+		OK             bool  `json:"ok"`
+		RecordsDeleted int64 `json:"records_deleted"`
+		RollupsDeleted int64 `json:"rollups_deleted"`
+	}
+	if err := json.NewDecoder(pruneRes.Body).Decode(&pruneOut); err != nil {
+		t.Fatal(err)
+	}
+	if !pruneOut.OK || pruneOut.RecordsDeleted != 1 || pruneOut.RollupsDeleted < 1 {
+		t.Fatalf("unexpected prune result: %+v", pruneOut)
+	}
+	stats, err := ts.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Records != 1 {
+		t.Fatalf("remaining records = %d, want 1 (node-b)", stats.Records)
+	}
+}

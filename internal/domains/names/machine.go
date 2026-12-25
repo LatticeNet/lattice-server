@@ -56,8 +56,19 @@ func (m *Machine) AddAddress(raw string, mesh bool) {
 	}
 }
 
-var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
+var (
+	carrierGradeNAT        = netip.MustParsePrefix("100.64.0.0/10")
+	cloudflareOriginlessV6 = netip.MustParseAddr("100::")
+	cloudflareOriginlessV4 = netip.MustParsePrefix("192.0.2.0/24")
+)
 
 func private(addr netip.Addr) bool {
 	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() || addr.IsMulticast() || carrierGradeNAT.Contains(addr)
+}
+
+// cloudflareOriginless reports the discard and documentation addresses
+// Cloudflare recommends for proxied records whose traffic is handled by a
+// Worker, Pages or Redirect Rule without an origin server.
+func cloudflareOriginless(addr netip.Addr) bool {
+	return addr == cloudflareOriginlessV6 || cloudflareOriginlessV4.Contains(addr)
 }

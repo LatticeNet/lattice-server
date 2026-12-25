@@ -413,6 +413,32 @@ func (s *Store) PurgeSource(sourceID string) error {
 	})
 }
 
+// PurgeLines drops a source's stored log chunks and time index while keeping its
+// sequence counter, rotation state, and last-ingest timestamp in meta.
+func (s *Store) PurgeLines(sourceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.Update(func(tx *bolt.Tx) error {
+		if b := tx.Bucket(dataBucketName(sourceID)); b != nil {
+			if err := tx.DeleteBucket(dataBucketName(sourceID)); err != nil {
+				return err
+			}
+		}
+		if tb := tx.Bucket(timeIdxBucketName(sourceID)); tb != nil {
+			_ = tx.DeleteBucket(timeIdxBucketName(sourceID))
+		}
+		mb := tx.Bucket([]byte(metaBucketName))
+		if mb == nil || mb.Get([]byte(sourceID)) == nil {
+			return nil
+		}
+		meta := s.readMeta(tx, sourceID)
+		meta.Lines = 0
+		meta.Bytes = 0
+		meta.FirstSeq = meta.LastSeq + 1
+		return s.writeMeta(tx, sourceID, meta)
+	})
+}
+
 func (s *Store) readMeta(tx *bolt.Tx, sourceID string) Meta {
 	var meta Meta
 	mb := tx.Bucket([]byte(metaBucketName))

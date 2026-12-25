@@ -1,7 +1,9 @@
 package tracestore
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -186,4 +188,176 @@ func (s *Store) reclaim() error {
 		return fmt.Errorf("tracestore: incremental vacuum: %w", err)
 	}
 	return nil
+}
+
+// PruneResult reports what an explicit prune call removed.
+type PruneResult struct {
+	RecordsDeleted int64 `json:"records_deleted"`
+	LinesDeleted   int64 `json:"lines_deleted"`
+	RollupsDeleted int64 `json:"rollups_deleted"`
+	Truncated      bool  `json:"truncated,omitempty"`
+}
+
+// deleteBatched deletes rows matching where in bounded batches of retainBatch,
+// releasing s.mu between batches so concurrent ingest is never stalled.
+func (s *Store) deleteBatched(ctx context.Context, table, where string, args []any, budget *int) (int64, error) {
+	query := "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table
+	if where != "" {
+		query += " WHERE " + where
+	}
+	query += " LIMIT ?)"
+	callArgs := append(append([]any(nil), args...), retainBatch)
+	var total int64
+	for *budget > 0 {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		s.mu.Lock()
+		out, err := s.db.ExecContext(ctx, query, callArgs...)
+		s.mu.Unlock()
+		if err != nil {
+			return total, err
+		}
+		n, err := out.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		*budget--
+		total += n
+		if n < retainBatch {
+			break
+		}
+	}
+	return total, nil
+}
+
+// PruneSessions deletes the raw lines and connection records that belong to the
+// named capture sessions in bounded batches, and reclaims freed pages.
+func (s *Store) PruneSessions(ctx context.Context, sessionIDs []string) (PruneResult, error) {
+	clause, args := inClause("session_id", sessionIDs)
+	if clause == "" {
+		return PruneResult{}, nil
+	}
+	var res PruneResult
+	budget := maxRetainBatches
+	n, err := s.deleteBatched(ctx, "trace_lines", clause, args, &budget)
+	if err != nil {
+		return res, fmt.Errorf("tracestore: prune session lines: %w", err)
+	}
+	res.LinesDeleted = n
+
+	csClause, csArgs := inClause("cs.session_id", sessionIDs)
+	recWhere := `EXISTS (
+		SELECT 1 FROM conn_record_sessions cs
+		WHERE cs.node_id = conn_records.node_id
+		  AND cs.core_generation = conn_records.core_generation
+		  AND cs.log_id = conn_records.log_id
+		  AND cs.started_at = conn_records.started_at
+		  AND ` + csClause + `)`
+	m, err := s.deleteBatched(ctx, "conn_records", recWhere, csArgs, &budget)
+	if err != nil {
+		return res, fmt.Errorf("tracestore: prune session records: %w", err)
+	}
+	res.RecordsDeleted = m
+	res.Truncated = budget <= 0
+	_ = s.reclaim()
+	return res, nil
+}
+
+// PruneFilter selects connection records (and optionally rollups) to delete.
+type PruneFilter struct {
+	Before       time.Time
+	NodeIDs      []string
+	SessionIDs   []string
+	CloseReasons []string
+	DstContains  string
+	All          bool
+	ClearRollups bool
+}
+
+// PruneRecords deletes connection records matching f in bounded batches and
+// reclaims freed pages.
+func (s *Store) PruneRecords(ctx context.Context, f PruneFilter) (PruneResult, error) {
+	where := []string{}
+	args := []any{}
+	if !f.All {
+		if !f.Before.IsZero() {
+			where = append(where, "started_at < ?")
+			args = append(args, nanos(f.Before))
+		}
+		addIn := func(column string, values []string) {
+			clause, in := inClause(column, values)
+			if clause == "" {
+				return
+			}
+			where = append(where, clause)
+			args = append(args, in...)
+		}
+		addIn("node_id", f.NodeIDs)
+		addIn("close_reason", f.CloseReasons)
+		if needle := strings.TrimSpace(f.DstContains); needle != "" {
+			where = append(where, `dst_host LIKE ? ESCAPE '\'`)
+			args = append(args, "%"+escapeLike(needle)+"%")
+		}
+		if clause, in := inClause("cs.session_id", f.SessionIDs); clause != "" {
+			where = append(where, `EXISTS (SELECT 1 FROM conn_record_sessions cs
+				WHERE cs.node_id = conn_records.node_id
+				  AND cs.core_generation = conn_records.core_generation
+				  AND cs.log_id = conn_records.log_id
+				  AND cs.started_at = conn_records.started_at
+				  AND `+clause+`)`)
+			args = append(args, in...)
+		}
+	}
+
+	var res PruneResult
+	budget := maxRetainBatches
+	n, err := s.deleteBatched(ctx, "conn_records", strings.Join(where, " AND "), args, &budget)
+	if err != nil {
+		return res, fmt.Errorf("tracestore: prune records: %w", err)
+	}
+	res.RecordsDeleted = n
+
+	if f.All {
+		m, err := s.deleteBatched(ctx, "trace_lines", "", nil, &budget)
+		if err != nil {
+			return res, fmt.Errorf("tracestore: prune lines: %w", err)
+		}
+		res.LinesDeleted = m
+	} else if lClause, lArgs := inClause("session_id", f.SessionIDs); lClause != "" {
+		lWhere := []string{lClause}
+		if nClause, nArgs := inClause("node_id", f.NodeIDs); nClause != "" {
+			lWhere = append(lWhere, nClause)
+			lArgs = append(lArgs, nArgs...)
+		}
+		m, err := s.deleteBatched(ctx, "trace_lines", strings.Join(lWhere, " AND "), lArgs, &budget)
+		if err != nil {
+			return res, fmt.Errorf("tracestore: prune session lines: %w", err)
+		}
+		res.LinesDeleted = m
+	}
+
+	if f.ClearRollups {
+		rWhere := []string{}
+		rArgs := []any{}
+		if !f.All {
+			if !f.Before.IsZero() {
+				rWhere = append(rWhere, "bucket_start < ?")
+				rArgs = append(rArgs, nanos(f.Before))
+			}
+			if clause, in := inClause("node_id", f.NodeIDs); clause != "" {
+				rWhere = append(rWhere, clause)
+				rArgs = append(rArgs, in...)
+			}
+		}
+		ro, err := s.deleteBatched(ctx, "rollups_5m", strings.Join(rWhere, " AND "), rArgs, &budget)
+		if err != nil {
+			return res, fmt.Errorf("tracestore: prune rollups: %w", err)
+		}
+		res.RollupsDeleted = ro
+	}
+
+	res.Truncated = budget <= 0
+	_ = s.reclaim()
+	return res, nil
 }

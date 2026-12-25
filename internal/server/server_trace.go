@@ -505,6 +505,197 @@ func (s *Server) handleTraceSessionStop(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, sess)
 }
 
+func (s *Server) handleTraceSessionDelete(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	if !s.traceStoreReady(w) {
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("id is required"))
+		return
+	}
+	sess, ok := s.store.TraceSession(req.ID)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines_deleted": 0, "records_deleted": 0})
+		return
+	}
+	for _, n := range sess.Filter.NodeIDs {
+		if !s.requireNodeScope(w, p, "log:admin", n) {
+			return
+		}
+	}
+	if len(sess.Filter.NodeIDs) == 0 && s.refuseConfinedFleetWrite(w, p, "trace.session.delete", "log:admin") {
+		return
+	}
+	now := s.now()
+	wasActive := sess.Active(now)
+	// Delete the session definition first so concurrent ingest rejects any late
+	// lines for this session instead of re-inserting or resurrecting it.
+	if err := s.store.DeleteTraceSession(req.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if wasActive {
+		s.pushTraceConfig(s.traceSessionNodes(sess))
+	}
+	res, err := s.traceStore.PruneSessions(r.Context(), []string{req.ID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:            id.New("audit"),
+		Action:        "trace.session.delete",
+		Scope:         "log:admin",
+		CorrelationID: sess.CorrelationID,
+		Metadata: map[string]string{
+			"session_id":      req.ID,
+			"lines_deleted":   strconv.FormatInt(res.LinesDeleted, 10),
+			"records_deleted": strconv.FormatInt(res.RecordsDeleted, 10),
+			"truncated":       strconv.FormatBool(res.Truncated),
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"lines_deleted":   res.LinesDeleted,
+		"records_deleted": res.RecordsDeleted,
+		"truncated":       res.Truncated,
+	})
+}
+
+func (s *Server) handleTracePrune(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	if !s.traceStoreReady(w) {
+		return
+	}
+	var req struct {
+		Before       string   `json:"before"`
+		NodeIDs      []string `json:"node_ids"`
+		SessionIDs   []string `json:"session_ids"`
+		CloseReasons []string `json:"close_reasons"`
+		Dst          string   `json:"dst"`
+		All          bool     `json:"all"`
+		ClearRollups bool     `json:"clear_rollups"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	var before time.Time
+	if raw := strings.TrimSpace(req.Before); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, errors.New("before must be RFC3339"))
+			return
+		}
+		before = t
+	}
+	nodes := cleanStrings(req.NodeIDs)
+	sessions := cleanStrings(req.SessionIDs)
+	reasons := cleanStrings(req.CloseReasons)
+	dst := strings.TrimSpace(req.Dst)
+	hasFilter := !before.IsZero() || len(nodes) > 0 || len(sessions) > 0 || len(reasons) > 0 || dst != ""
+	if !req.All && !hasFilter {
+		writeError(w, http.StatusBadRequest, errors.New("specify at least one prune filter or set all:true"))
+		return
+	}
+	if req.All && hasFilter {
+		writeError(w, http.StatusBadRequest, errors.New("all:true cannot be combined with individual filters"))
+		return
+	}
+	if req.ClearRollups && !req.All && before.IsZero() && len(nodes) == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("clear_rollups requires all:true, before, or node_ids"))
+		return
+	}
+	if len(nodes) > 0 {
+		for _, n := range nodes {
+			if !s.requireNodeScope(w, p, "log:admin", n) {
+				return
+			}
+		}
+	} else if s.refuseConfinedFleetWrite(w, p, "trace.store.prune", "log:admin") {
+		return
+	}
+	for _, sid := range sessions {
+		sess, ok := s.store.TraceSession(sid)
+		if !ok {
+			if len(nodes) == 0 {
+				continue
+			}
+			writeError(w, http.StatusNotFound, fmt.Errorf("trace session %q not found", sid))
+			return
+		}
+		for _, n := range sess.Filter.NodeIDs {
+			if !s.requireNodeScope(w, p, "log:admin", n) {
+				return
+			}
+		}
+		if len(sess.Filter.NodeIDs) == 0 && s.refuseConfinedFleetWrite(w, p, "trace.store.prune", "log:admin") {
+			return
+		}
+	}
+	res, err := s.traceStore.PruneRecords(r.Context(), tracestore.PruneFilter{
+		Before:       before,
+		NodeIDs:      nodes,
+		SessionIDs:   sessions,
+		CloseReasons: reasons,
+		DstContains:  dst,
+		All:          req.All,
+		ClearRollups: req.ClearRollups,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:     id.New("audit"),
+		Action: "trace.store.prune",
+		Scope:  "log:admin",
+		Metadata: map[string]string{
+			"all":             strconv.FormatBool(req.All),
+			"clear_rollups":   strconv.FormatBool(req.ClearRollups),
+			"before":          strings.TrimSpace(req.Before),
+			"nodes":           strings.Join(nodes, ","),
+			"sessions":        strings.Join(sessions, ","),
+			"close_reasons":   strings.Join(reasons, ","),
+			"dst":             dst,
+			"records_deleted": strconv.FormatInt(res.RecordsDeleted, 10),
+			"lines_deleted":   strconv.FormatInt(res.LinesDeleted, 10),
+			"rollups_deleted": strconv.FormatInt(res.RollupsDeleted, 10),
+			"truncated":       strconv.FormatBool(res.Truncated),
+		},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"records_deleted": res.RecordsDeleted,
+		"lines_deleted":   res.LinesDeleted,
+		"rollups_deleted": res.RollupsDeleted,
+		"truncated":       res.Truncated,
+	})
+}
+
+func cleanStrings(in []string) []string {
+	var out []string
+	for _, v := range in {
+		if s := strings.TrimSpace(v); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (s *Server) traceSessionNodes(sess model.TraceSession) []string {
 	if len(sess.Filter.NodeIDs) > 0 {
 		return sess.Filter.NodeIDs
@@ -1172,14 +1363,7 @@ func (s *Server) updateTraceSessionCounters(batch model.TraceBatch, records, lin
 		}
 	}
 	for id := range touched {
-		sess, ok := s.store.TraceSession(id)
-		if !ok {
-			continue
-		}
-		sess.Lines += perSessionLines[id]
-		sess.Records += perSessionRecords[id]
-		sess.Dropped += batch.Dropped
-		if err := s.store.UpsertTraceSession(sess); err != nil {
+		if err := s.store.AddTraceSessionCounters(id, perSessionLines[id], perSessionRecords[id], batch.Dropped); err != nil {
 			s.logger.Printf("trace: session counters for %s: %v", id, err)
 		}
 	}

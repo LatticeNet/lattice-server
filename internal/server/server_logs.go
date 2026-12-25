@@ -297,6 +297,47 @@ func (s *Server) handleDeleteLogSource(w http.ResponseWriter, r *http.Request, p
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handlePurgeLogSource(w http.ResponseWriter, r *http.Request, p principal) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		return
+	}
+	if !s.logStoreReady(w) {
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if !decodeClientJSON(w, r, &req) {
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("id is required"))
+		return
+	}
+	ls, ok := s.store.LogSource(req.ID)
+	if !ok {
+		writeError(w, http.StatusNotFound, errors.New("log source not found"))
+		return
+	}
+	if !s.requireNodeScope(w, p, "log:admin", ls.NodeID) {
+		return
+	}
+	if err := s.logStore.PurgeLines(req.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.recordPrincipalAudit(p, model.AuditEvent{
+		ID:       id.New("audit"),
+		NodeID:   ls.NodeID,
+		Action:   "log.source.purge",
+		Scope:    "log:admin",
+		Metadata: map[string]string{"source_id": req.ID, "path": ls.Path},
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleLogQuery(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))

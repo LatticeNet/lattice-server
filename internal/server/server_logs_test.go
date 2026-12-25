@@ -291,3 +291,63 @@ func TestLogSourceListMarksServerOwnedSourcesManaged(t *testing.T) {
 		}
 	}
 }
+
+func TestPurgeLogSourceClearsLinesAndKeepsSource(t *testing.T) {
+	handler, st := newLogServer(t)
+	cookies, csrf := loginSession(t, handler)
+	nodeID, token := enrollNode(t, handler, cookies, csrf)
+
+	sid := singBoxLogSourceID(nodeID)
+	if err := st.UpsertLogSource(model.LogSource{
+		ID: sid, Name: "sing-box", NodeID: nodeID,
+		Path: singBoxLogPathPrefix + nodeID, Enabled: true,
+		MaxLineBytes: singBoxLogMaxLineBytes, MaxBatchLines: singBoxLogMaxBatchLines,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := agentLogBody(t, nodeID, token, model.LogBatch{
+		SourceID: sid, Path: singBoxLogPathPrefix + nodeID, RotID: "r1", LastOff: 10,
+		Lines: []string{"line one", "line two"},
+	})
+	if rec := doAgentRaw(t, handler, http.MethodPost, "/api/agent/logs", body, token); rec.Code != http.StatusOK {
+		t.Fatalf("ingest: %d", rec.Code)
+	}
+
+	purge := doJSON(t, handler, http.MethodPost, "/api/logs/sources/purge", `{"id":"`+sid+`"}`, cookies, csrf)
+	purge.Body.Close()
+	if purge.StatusCode != http.StatusOK {
+		t.Fatalf("purge source: %d", purge.StatusCode)
+	}
+	if _, ok := st.LogSource(sid); !ok {
+		t.Fatal("purging lines must not delete the log source definition")
+	}
+	stRes := doJSON(t, handler, http.MethodGet, "/api/logs/stats?source_id="+sid, "", cookies, csrf)
+	defer stRes.Body.Close()
+	var sr struct {
+		Stats []logSourceStatsView `json:"stats"`
+	}
+	if err := json.NewDecoder(stRes.Body).Decode(&sr); err != nil {
+		t.Fatal(err)
+	}
+	if len(sr.Stats) != 1 || sr.Stats[0].Lines != 0 || sr.Stats[0].LastIngestAt.IsZero() {
+		t.Fatalf("expected 0 lines and preserved last_ingest_at after purge, got %+v", sr.Stats)
+	}
+	body2 := agentLogBody(t, nodeID, token, model.LogBatch{
+		SourceID: sid, Path: singBoxLogPathPrefix + nodeID, RotID: "r1", LastOff: 20,
+		Lines: []string{"line three"},
+	})
+	if rec := doAgentRaw(t, handler, http.MethodPost, "/api/agent/logs", body2, token); rec.Code != http.StatusOK {
+		t.Fatalf("ingest after purge: %d", rec.Code)
+	}
+	qRes := doJSON(t, handler, http.MethodGet, "/api/logs/query?source_id="+sid, "", cookies, csrf)
+	defer qRes.Body.Close()
+	var qr struct {
+		Lines []model.LogLine `json:"lines"`
+	}
+	if err := json.NewDecoder(qRes.Body).Decode(&qr); err != nil {
+		t.Fatal(err)
+	}
+	if len(qr.Lines) != 1 || qr.Lines[0].Seq != 2 {
+		t.Fatalf("expected seq 2 after purge and re-append, got %+v", qr.Lines)
+	}
+}
